@@ -28,7 +28,9 @@ These defaults are optimized for AI coding agents (and humans) working on apps t
 
 ## Shadscan
 
-Before creating any commit, use $shadscan-pre-commit. Establish the current score when work begins, run Shadscan immediately before each commit, and do not commit if the score is unassessed or below the task floor.
+Run `pnpm check:ui` when UI work begins and before committing. The pre-commit hook enforces the pinned scanner and score floor defined in `package.json`, failing on unassessed or partial coverage.
+
+For preview rollout state and release gates, read `docs/nutshell-webhook-receiver.md`. For native Chrome/macOS notification validation, use `docs/native-notification-validation.md`; browser notification events alone do not prove a visible OS banner.
 
 <!-- VERCEL BEST PRACTICES END -->
 

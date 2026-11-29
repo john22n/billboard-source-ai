@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, integration/lead-notifications]
 
 permissions:
   contents: read
@@ -180,6 +180,7 @@ jobs:
           pnpm lint
           pnpm typecheck
           pnpm exec vitest run
+          pnpm check:ui
 
   e2e:
     name: Playwright browser tests

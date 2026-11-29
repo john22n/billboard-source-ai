@@ -1,6 +1,34 @@
 # Nutshell webhook receiver
 
-## Preview release baseline — November 20
+## Current rollout record — reconciled November 29, 2026
+
+This section supersedes the historical rollout statements below. Configuration reflects the November 24 rollout recorded in PR #168, not a fresh inspection of live Vercel settings. GitHub checks were read again on November 29; no deployment, secret change, or shared database operation was performed during this reconciliation.
+
+| Item                                      | Last recorded state                                                                                                                                                                            |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| User-testing branch                       | `integration/lead-notifications`                                                                                                                                                               |
+| Stable protected preview                  | https://billboard-source-ai-git-integration-l-fc11fa-billboardsource-ai.vercel.app                                                                                                             |
+| Latest recorded pushed application commit | `a0822a70d26047526ea23b5cda5896491d316579`, also the verified head of PR #168 (`plan/web-lead-notifications`)                                                                                  |
+| Database                                  | Cloud SQL dev, `billboard_dev`; not production                                                                                                                                                 |
+| Notification configuration                | Notifications enabled, SSE enabled, recipient allowlist `*`, launch cutoff `2026-11-09T00:00:00Z`                                                                                              |
+| Intake                                    | Active Nutshell `preview (integration/lead-notifications)` subscription on the stable branch domain, with a branch-scoped receiver secret and dedicated Vercel automation bypass; SSO retained |
+| Existing subscriptions                    | Original `dev` and inactive Zapier subscriptions preserved; the November 19 temporary test callback/bypass were removed, not the later permanent preview configuration                         |
+| Production                                | Not authorized for rollout; production SSE remains ineligible                                                                                                                                  |
+
+Both Contact Us Page (`35-sources`) and Free Estimtes Form (`115-sources`, Nutshell's spelling) qualify. The latest UI includes denied-permission Chrome guidance, urgency-colored `/70` frosted cards, and `/favicon.ico` for desktop notifications. The owner reported live preview delivery working. That observation is not a deployed sustained-background or latency guarantee.
+
+PR #168's checks at the recorded commit passed lint/typecheck/unit tests, Playwright, disposable PostgreSQL migration rehearsal, and dependency security, with a successful Vercel status. Cloud SQL identity verification and migration jobs were **skipped**, not passed. A successful PR Vercel status alone does not identify the integration branch's deployment. The PR branch retains its earlier Neon preview configuration with SSE off; use the integration preview for user testing.
+
+### Required checks for each preview update
+
+1. Record the exact pushed integration SHA. CI runs quality, browser, security, and disposable migration checks on integration pushes as well as PRs targeting main. Shared Cloud SQL verification/migration jobs remain restricted to main pushes; passing integration CI does not execute them.
+2. Run `pnpm exec tsx scripts/check-notification-preview.ts <full-integration-sha>` with `VERCEL_TOKEN` supplied through the secret environment. The read-only command resolves the stable alias and requires the expected project, preview target, **Ready** state, integration branch, and exact SHA; it prints only the sanitized deployment ID/SHA/time record. It fails without credentials rather than silently passing. This is an operator-invoked release gate, not a CI assertion: no Vercel credential is provisioned by this change. A build on the PR branch is insufficient.
+3. With an authorized app session, verify the integration preview advertises SSE for the intended recipient, loads a silent baseline, and preserves Clear. Check database identity and effective configuration without exposing credentials. Configuration recorded above is not a replacement for runtime checks.
+4. Record each result as passed, failed, skipped, or unverified. Keep deployed sustained-background delivery, Cloud SQL/Vercel capacity, delayed-assignment retry scheduling, missed-webhook discovery, and unresolved vendor contracts open until directly evidenced. Preview has no automatic Vercel cron.
+
+Local native testing established a visible sustained-hidden banner on one Mac/Chrome combination. The later favicon test established delivery of a decoded 64×64 PNG into macOS `usernoted`, **not a visible popup screenshot with that icon**. Neither result establishes deployed platform behavior. Preserve silent recovery and no closed-app alerts.
+
+## Historical preview release baseline — November 20
 
 Before the November 20 preview update, the protected preview ran commit `b8e7749` with **SSE off**, Cloud SQL dev, and a Sky-only recipient allowlist. Commit `3c1d80b` fixes cross-tab session invalidation and mixed-transport Clear; the approved update carries those fixes and the validation evidence below to `integration/lead-notifications`, preserving the existing preview configuration. The prior preview's authenticated smoke check was blocked by an authentication redirect: its configured database was verified, not runtime database connectivity. Successful live delivery measurements below used the earlier preview. Verify the new deployment's build and smoke results separately; no production release or merge into main is implied.
 
@@ -16,7 +44,7 @@ The local implementation adds authoritative REST hydration, a durable processor,
 - Freeze the initial assignee before app-account lookup. A missing/ambiguous email match stays pending, so correction can deliver later without routing to a later owner. Non-production processing requires an explicit recipient email allowlist.
 - Each lead ID identifies one notification. Clearing preserves a durable acknowledgment; duplicate events and retries cannot resurrect it. Sign-out changes session access only. Opening the canonical Nutshell link in a new tab does not clear it.
 - Notifications appear directly as compact cards stacked in the upper-right of authenticated pages, oldest first, without a full-width banner, drawer, or persistent desktop-alert control. Long stacks scroll within the viewport. Elapsed time uses CRM creation time and includes nights/weekends. Urgency is green below one hour, yellow from one through exactly four hours, red above four hours, with text labels as well as color.
-- Ordinary polling refreshes durable state every 15 seconds and on focus/reconnection. First snapshots, reconnect snapshots, and snapshots after a suspended tab are silent. Failed refreshes retain the last list with a warning. Clear failures retain the entry. Eligible opt-in SSE uses ten-second server snapshots and 240-second connection rotations instead; its lifecycle is documented below. The deployed preview still uses polling.
+- Ordinary polling refreshes durable state every 15 seconds and on focus/reconnection. First snapshots, reconnect snapshots, and snapshots after a suspended tab are silent. Failed refreshes retain the last list with a warning. Clear failures retain the entry. Eligible opt-in SSE uses ten-second server snapshots and 240-second connection rotations instead; its lifecycle is documented below. See the current rollout record above for the integration preview's transport configuration.
 - A one-time dialog offers **Enable notifications** when browser permission is undecided. Its button invokes the native permission request from a user gesture. Allowing, blocking, or dismissing the prompt does not trigger repeated requests on refresh, sign-in, or other tabs; the answered marker is stored per browser/site, not per account. Existing granted permission enables alerts without another app opt-in; blocked permission must be changed in browser site settings. Web Locks and persisted notification IDs suppress repeat banners across tabs. Storage restrictions or lack of browser support do not disable in-app delivery. Separate browsers/devices may each alert. Chrome/macOS control presentation; automated browser mocks do not prove native banners.
 
 ## Configuration and retry scheduling
@@ -51,6 +79,8 @@ This retry loop only recovers events already in the inbox. **Missed-webhook reco
 - No app sign-in cookie is required. A session-based proxy or deployment login wall must not intercept the callback. Public network access must retain receiver authentication; do not disable protection for the entire app just to expose this endpoint.
 
 ## Local verification
+
+For native Chrome/macOS presentation, use the maintained [native notification harness and preflight](native-notification-validation.md). It separates browser requests, native `show` events, and title-matched OS captures; it does not infer popup success from browser events.
 
 Run `pnpm exec playwright test nutshell-webhook --workers=1` for real HTTP requests through Next.js against the existing disposable local PostgreSQL test setup. That setup applies the inbox SQL migration to the temporary database and destroys the database/server after testing. Live environment credentials are stripped. Run `pnpm exec vitest run app/api/webhooks/nutshell/route.test.ts lib/config-core.test.ts` for missing-secret and configuration checks.
 
@@ -133,9 +163,9 @@ Before any approved preview activation:
 
 For transport rollback, close old test pages and return to the previous protected deployment or redeploy with SSE disabled. Confirm the replacement advertises polling and loads a silent baseline. Environment changes do not change an older immutable deployment or instantly terminate its open streams. Keep old deployments protected. Do not delete notifications, acknowledgments or webhook inbox state to roll back transport.
 
-## Acceptance audit — November 20
+## Historical acceptance audit — November 20
 
-This maps the current implementation/evidence to tickets, rather than checking off whole tickets from aggregate test counts. Latest local regression runs passed 35 Playwright tests and 445 Vitest tests (eight skipped), typecheck, targeted ESLint, Fallow, formatting and normal commit hooks; Shadscan was 88/100. These tests use sanitized local fixtures, not production credentials.
+This maps the implementation/evidence available on November 20 to tickets, rather than checking off whole tickets from aggregate test counts. At that time, local regression runs passed 35 Playwright tests and 445 Vitest tests (eight skipped), typecheck, targeted ESLint, Fallow, formatting and normal commit hooks; Shadscan was 88/100. These tests use sanitized local fixtures, not production credentials. Later rollout and verification status is recorded at the top of this document; the table below is not the current deployment checklist.
 
 | Ticket / contract                 | Available evidence                                                                                                                                                               | Remaining acceptance gap                                                                                                                                                                                     |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
