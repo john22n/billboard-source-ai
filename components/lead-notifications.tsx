@@ -22,21 +22,21 @@ import { useNotificationPermission } from '@/hooks/useNotificationPermission'
 const urgencyLevels = [
   {
     label: 'Under 1 hour',
-    card: 'border-emerald-800/50 bg-emerald-700/70 text-white dark:border-emerald-400/40 dark:bg-emerald-700/70',
+    card: 'border-emerald-800/50 bg-emerald-700/75 text-white dark:border-emerald-400/40 dark:bg-emerald-700/75',
     muted: 'text-white/95',
     clearButton:
       'border-white/45 bg-black/20 text-white hover:bg-black/30 hover:text-white',
   },
   {
     label: '1–4 hours',
-    card: 'border-amber-600/60 bg-amber-500/70 text-amber-950 dark:border-amber-400/50 dark:bg-amber-500/70',
-    muted: 'text-amber-950/90',
+    card: 'border-yellow-600/60 bg-[#FFD800]/75 text-yellow-950 dark:border-yellow-400/50 dark:bg-[#FFD800]/75',
+    muted: 'text-yellow-950/90',
     clearButton:
-      'border-amber-950/35 bg-amber-950/10 text-amber-950 hover:bg-amber-950/20 hover:text-amber-950',
+      'border-yellow-950/35 bg-yellow-950/10 text-yellow-950 hover:bg-yellow-950/20 hover:text-yellow-950',
   },
   {
     label: 'Over 4 hours',
-    card: 'border-red-800/50 bg-red-700/70 text-white dark:border-red-400/40 dark:bg-red-700/70',
+    card: 'border-red-800/50 bg-red-700/75 text-white dark:border-red-400/40 dark:bg-red-700/75',
     muted: 'text-white/95',
     clearButton:
       'border-white/45 bg-black/20 text-white hover:bg-black/30 hover:text-white',
