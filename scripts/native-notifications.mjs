@@ -16,7 +16,7 @@ export function assessDelivery(events, samples, title) {
     nativeShowEvents: events.filter(
       (e) => e.type === 'show' && e.title === title,
     ).length,
-    visibleBanner: samples.some((s) => s.title === title && s.visible),
+    visibleBanner: samples.some((s) => s.observedTitles?.includes(title)),
   }
 }
 
@@ -186,8 +186,20 @@ async function watch(title) {
     const text = execFileSync(
       'osascript',
       [
+        '-l',
+        'JavaScript',
         '-e',
-        'tell application "System Events" to tell process "NotificationCenter" to get entire contents of every window',
+        `const center = Application('System Events').processes.byName('NotificationCenter');
+const titles = [];
+for (const window of center.windows()) {
+  for (const element of window.entireContents()) {
+    if (element.role() === 'AXStaticText') {
+      const value = element.value();
+      if (typeof value === 'string' && value) titles.push(value);
+    }
+  }
+}
+JSON.stringify(titles);`,
       ],
       { encoding: 'utf8' },
     )
@@ -195,8 +207,8 @@ async function watch(title) {
     execFileSync('screencapture', ['-x', screenshot])
     samples.push({
       at: Date.now(),
-      title,
-      visible: text.includes(title),
+      requestedTitle: title,
+      observedTitles: JSON.parse(text),
       screenshot,
     })
     await new Promise((resolve) => setTimeout(resolve, 500))

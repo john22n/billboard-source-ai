@@ -103,7 +103,6 @@ export function createLeadInboxClient({
   // Polling state
   let pollBusy = false
   let hasPollingBaseline = false
-  let lastPollSuccess = 0
   let pollInterval: ReturnType<typeof setInterval> | undefined
   let pollController = new AbortController()
 
@@ -115,7 +114,7 @@ export function createLeadInboxClient({
   let fallbackRequest: AbortController | undefined
   let focusRequest: AbortController | undefined
   let revalidatingSession = false
-  let pendingFocusFrame: Frame | null = null
+  let pendingFocusFrames: { frame: Frame; opened: number }[] = []
   let retryDelay = 1_000
   let streamEpoch = 0
   let connectionId = ''
@@ -131,24 +130,28 @@ export function createLeadInboxClient({
     onStateChange(state)
   }
 
-  function clockIsContinuous(now: number, tick: number) {
+  function clockIsContinuous(now: number, tick: number, maxGap = 30_000) {
     return (
-      now - wall < 30_000 &&
-      tick - monotonic < 30_000 &&
+      now - wall < maxGap &&
+      tick - monotonic < maxGap &&
       now >= wall &&
       Math.abs(now - wall - (tick - monotonic)) <= 2_000
     )
   }
 
   const desktopAlerts = createDesktopAlerts(userId, (id) => {
-    if (cleared.has(id) || !known.has(id)) return true
-    if (mode !== 'sse') return false
     const candidate = candidates.get(id)
+    candidates.delete(id)
+    if (cleared.has(id) || !known.has(id)) return true
     return (
       !candidate ||
       candidate.epoch !== streamEpoch ||
       Date.now() > candidate.expires ||
-      !clockIsContinuous(Date.now(), performance.now())
+      !clockIsContinuous(
+        Date.now(),
+        performance.now(),
+        mode === 'sse' ? 30_000 : 45_000,
+      )
     )
   })
 
@@ -175,6 +178,7 @@ export function createLeadInboxClient({
 
   function markDisconnected() {
     hasPollingBaseline = false
+    invalidateAlerts()
     if (!disposed && state.connection !== 'disconnected') {
       emit({ ...state, connection: 'disconnected' })
     }
@@ -204,7 +208,7 @@ export function createLeadInboxClient({
     source = null
     sequence = -1
     revalidatingSession = false
-    pendingFocusFrame = null
+    pendingFocusFrames = []
     focusRequest?.abort()
     focusRequest = undefined
     invalidateAlerts()
@@ -269,13 +273,20 @@ export function createLeadInboxClient({
 
   function announcePollingArrivals(items: LeadNotification[]) {
     // First/recovery snapshots are silent, including after a suspended tab.
+    const now = Date.now()
+    const tick = performance.now()
     const arrivals = items.filter((item) => !known.has(item.id))
-    const canAlert = hasPollingBaseline && Date.now() - lastPollSuccess < 45_000
+    const canAlert = hasPollingBaseline && clockIsContinuous(now, tick, 45_000)
+    if (!canAlert) invalidateAlerts()
     known = new Set(items.map((item) => item.id))
     hasPollingBaseline = true
-    lastPollSuccess = Date.now()
+    wall = now
+    monotonic = tick
     if (canAlert) {
-      for (const item of arrivals) void desktopAlerts.show(item)
+      for (const item of arrivals) {
+        candidates.set(item.id, { epoch: streamEpoch, expires: now + 45_000 })
+        void desktopAlerts.show(item)
+      }
     }
   }
 
@@ -375,7 +386,7 @@ export function createLeadInboxClient({
     }
     if (revalidatingSession) {
       // Hold frames silently until cookie revalidation confirms the session.
-      pendingFocusFrame = frame
+      pendingFocusFrames.push({ frame, opened })
       return
     }
     applyStreamFrame(frame, opened)
@@ -406,32 +417,9 @@ export function createLeadInboxClient({
     }
   }
 
-  function takePendingFocusFrame(): Frame | null {
-    const buffered = pendingFocusFrame
-    pendingFocusFrame = null
-    return buffered
-  }
-
-  function applyBufferedFocusFrame(buffered: Frame | null, snapshot: Snapshot) {
-    if (
-      !buffered ||
-      buffered.connectionId !== connectionId ||
-      buffered.sequence < sequence
-    ) {
-      publish(snapshot, 'connected')
-      return
-    }
-    sequence = buffered.sequence
-    wall = Date.now()
-    monotonic = performance.now()
-    known = new Set(buffered.notifications.map((item) => item.id))
-    clearTimeout(watchdogTimer)
-    watchdogTimer = setTimeout(recoverStream, 30_000)
-    publish(buffered, 'connected')
-  }
-
   function applyRevalidatedSnapshot(snapshot: Snapshot | null) {
-    const buffered = takePendingFocusFrame()
+    const buffered = pendingFocusFrames
+    pendingFocusFrames = []
     if (!snapshot) {
       signOut()
       return
@@ -440,13 +428,19 @@ export function createLeadInboxClient({
       switchToPolling(snapshot)
       return
     }
-    known = new Set(snapshot.notifications.map((item) => item.id))
+    publish(snapshot, 'connected')
     if (!source) {
-      publish(snapshot, 'connected')
+      known = new Set(snapshot.notifications.map((item) => item.id))
       connectStream()
       return
     }
-    applyBufferedFocusFrame(buffered, snapshot)
+    // HTTP refreshes cards, not the healthy stream's arrival frontier.
+    // Replay every held frame through the same continuity/freshness checks.
+    const current = source
+    for (const { frame, opened } of buffered) {
+      if (source !== current) break
+      applyStreamFrame(frame, opened)
+    }
   }
 
   function beginFocusRevalidation() {
@@ -454,7 +448,6 @@ export function createLeadInboxClient({
     const request = new AbortController()
     focusRequest = request
     revalidatingSession = true
-    pendingFocusFrame = null
     // Cancel any pre-focus queued banners while verifying the cookie session.
     invalidateAlerts()
     return request
@@ -476,7 +469,7 @@ export function createLeadInboxClient({
     } catch {
       if (isStale()) return
       revalidatingSession = false
-      pendingFocusFrame = null
+      pendingFocusFrames = []
       recoverStream()
     } finally {
       if (focusRequest === request) focusRequest = undefined
@@ -559,6 +552,7 @@ export function createLeadInboxClient({
       markDisconnected()
     } else {
       hasPollingBaseline = false
+      invalidateAlerts()
     }
   }
 

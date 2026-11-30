@@ -16,6 +16,24 @@ The harness creates a fresh disposable database under `.amp/in/orb-backup/`. Nor
 
 Start a Mac satellite forwarding port 3100 from the orb. Use Node 22 or newer and the repository's pinned Playwright version. Run commands from the mirrored repository. If full repository dependencies are unavailable, copy `scripts/native-notifications.mjs` into a Mac-only harness directory and install `playwright@1.63.0` there; `state`, `watch`, and `report` only need Node. Keep the script unchanged.
 
+Check the Notification Center launch agent before launching Chrome:
+
+```sh
+launchctl print-disabled gui/$(id -u) | grep notificationcenter
+launchctl print gui/$(id -u)/com.apple.notificationcenterui.agent
+```
+
+Some satellite images disable `com.apple.notificationcenterui.agent`. Opening NotificationCenter.app manually does not register its launch-agent service: Chrome can emit `show` and `usernoted` can log presentation without any visible banner. On a disposable test satellite only, enable and bootstrap the missing service, then verify it is running:
+
+```sh
+launchctl enable gui/$(id -u)/com.apple.notificationcenterui.agent
+launchctl bootstrap gui/$(id -u) /System/Library/LaunchAgents/com.apple.notificationcenterui.plist
+launchctl kickstart gui/$(id -u)/com.apple.notificationcenterui.agent
+launchctl print gui/$(id -u)/com.apple.notificationcenterui.agent
+```
+
+Bootstrap only when the service is missing; do not alter a user's own Mac preferences. Use a new control title after correcting the setup.
+
 Launch ordinary installed Google Chrome with a dedicated profile, not `chromium.launch()` or Playwright Test's browser. Playwright launch defaults change background scheduling. Example Mac command:
 
 ```sh
@@ -29,7 +47,7 @@ node scripts/native-notifications.mjs prepare
 
 Before measuring, verify these OS settings explicitly:
 
-- Chrome notifications enabled, banner delivery enabled, and Focus state recorded. Some Chrome builds appear twice in macOS notification settings; check both entries.
+- Chrome notifications enabled, banner delivery enabled, and Focus state recorded. Some Chrome builds appear twice in macOS notification settings; check both `com.google.Chrome` and `com.google.Chrome.framework.AlertNotificationService` entries.
 - Screen Recording and Accessibility access granted to the capture/automation process. A failed native-window query must fail the probe, not count as an absent banner.
 - If recording or sharing the screen, allow notifications during mirroring/sharing on this disposable Mac and read back the selected setting after the animation. Record the setting with a screenshot. Do not change a user's suppression preferences to force a pass.
 - Notification Center is closed. A visible history entry is not an automatic banner.
@@ -48,6 +66,8 @@ node scripts/native-notifications.mjs report 'AMP MAC TEST — control-20261129'
 
 Inspect a matching screenshot. A `show` event without a visible banner fails the presentation control. Diagnose OS settings before interpreting an app failure. Archive each case's output directory before the next case; filenames are reused. Use new fixture IDs/titles so deduplication and old banners cannot masquerade as new delivery.
 
+Each sample records `requestedTitle` separately from the actual Accessibility text values in `observedTitles`. The report requires an exact title match, not a substring in a window dump. Legacy samples containing only `title` and `visible` cannot establish identity and must be recaptured; they no longer count as visible-banner evidence. A matching Accessibility value still requires inspection of its screenshot, with Notification Center closed.
+
 ## Sustained-hidden measurement
 
 1. After the control, leave the same app document hidden for at least ten minutes and at least two completed SSE rotations. Do not drive or evaluate the browser during the waiting/arrival interval, including calling `state`; timers or streams must run on their own. OS-only capture is permitted.
@@ -57,6 +77,16 @@ Inspect a matching screenshot. A `show` event without a visible banner fails the
 5. For click-through, start recording before the click, use the real pointer, verify the synthetic `nativeClick` destination, and read the disposable database to confirm the notification remains uncleared. State whether the click came from an automatic banner or Notification Center history.
 
 Scratch logs/captures are under `.amp/in/orb-backup/native-notifications/` on the Mac. Copy inspected, synthetic-only evidence into `.amp/in/artifacts/` for review. Record the commit, Chrome/macOS versions, settings, hidden duration, rotations, and limits alongside the result. Browser `show`, icon delivery into `usernoted`, history visibility, and an automatic popup are distinct observations. Local cross-machine timestamps are samples, not vendor latency guarantees.
+
+## Diagnose native click-through independently
+
+A visible notification does not prove click-through. Require a real pointer click, a trusted JavaScript `click` event, the expected destination tab, and an unchanged notification acknowledgment. Record whether the clicked notification was an automatic banner or a history entry. Do not count a dispatched DOM event or a mocked Notification as native-click evidence.
+
+If macOS records a click but JavaScript receives none, compare with a plain `new Notification()` on a script-free, same-origin page (for example, the local favicon image document). Wait for that document to finish loading before creating the notification; an initial `about:blank` document is not a valid control. Retain the Notification object, listen for `show`, `click`, `close`, and `error`, and use the same native pointer procedure. This control must not run the inbox, subclass Notification, or invoke the application's click handler. Check both the browser event log and the destination URL.
+
+Use `/usr/bin/log` to correlate NotificationCenter's `notification clicked`, usernoted's contents response, and Chrome's receipt of that response. Those OS records still do not prove that Chrome delivered a JavaScript event. A failing plain control blocks native-click acceptance; it does not justify changing inbox recovery or adding a service worker. Compare another ordinary browser/profile or supported Mac environment before attributing the failure to application code. Verify that the comparison environment has a working display and native capture first.
+
+On 2026-11-30, local Chrome 156.0.8078.80 on macOS 27.2 reproduced the missing JavaScript click with both an unwrapped notification in the app and a plain notification in an image document. The isolated control recorded a trusted `show`, no `click`, and no destination tab after a native pointer click. A `requireInteraction` control also failed; it is not a verified workaround. The macOS 26.3.1 / Chrome 145.0.7632.160 comparison could not capture a display or complete Accessibility queries and supplies no click verdict. Native click-through remains unresolved; the earlier sustained-background presentation result does not close this gate.
 
 ## Cleanup and acceptance boundaries
 
