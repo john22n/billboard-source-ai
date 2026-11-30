@@ -473,3 +473,46 @@ it('alerts on contiguous polling arrivals while keeping initial backlog silent',
   await vi.advanceTimersByTimeAsync(15_000)
   expect(banners).toEqual(['Company live-poll'])
 })
+
+it.each(['offline', 'freeze', 'expired', 'clock jump', 'timely'] as const)(
+  'rechecks a lock-delayed polling alert when %s',
+  async (reason) => {
+    const pending: (() => void)[] = []
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      locks: {
+        request: async (_name: string, run: () => void) => {
+          pending.push(run)
+        },
+      },
+    })
+    let ids: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(Response.json(snapshot(ids, 'polling')))),
+    )
+    client = createLeadInboxClient({ userId: 'rep-1', onStateChange: () => {} })
+    await vi.advanceTimersByTimeAsync(0)
+    ids = ['queued']
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(pending).toHaveLength(1)
+    if (reason === 'offline') {
+      Object.assign(navigator, { onLine: false })
+      window.dispatchEvent(new Event('offline'))
+      Object.assign(navigator, { onLine: true })
+      window.dispatchEvent(new Event('online'))
+    } else if (reason === 'freeze') {
+      document.dispatchEvent(new Event('freeze'))
+      document.dispatchEvent(new Event('resume'))
+    } else if (reason === 'clock jump') {
+      vi.setSystemTime(Date.now() - 5_000)
+    } else {
+      await vi.advanceTimersByTimeAsync(reason === 'expired' ? 45_001 : 44_999)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    pending.splice(0).forEach((run) => run())
+    expect(banners).toEqual(reason === 'timely' ? ['Company queued'] : [])
+    if (reason !== 'timely')
+      expect(localStorage.getItem('lead-alerts:rep-1:shown')).toBeNull()
+  },
+)
