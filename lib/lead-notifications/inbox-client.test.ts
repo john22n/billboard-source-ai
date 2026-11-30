@@ -173,6 +173,48 @@ it('preserves a healthy SSE stream on focus without flashing disconnected', asyn
   ])
 })
 
+it.each(['before', 'during'] as const)(
+  'alerts once for continuous arrivals seen by HTTP %s their stream frames',
+  async (timing) => {
+    let finish!: (response: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve
+        }),
+    )
+    const { states } = await startSseClient(['old'], fetchMock)
+    const stream = Stream.current
+    stream.send(frame(0, ['old']))
+    await vi.advanceTimersByTimeAsync(5_000)
+    window.dispatchEvent(new Event('focus'))
+    if (timing === 'before') {
+      finish(Response.json(snapshot(['old', 'first', 'second'])))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(banners).toEqual([])
+    }
+    await vi.advanceTimersByTimeAsync(1_000)
+    stream.send(frame(1, ['old', 'first']))
+    await vi.advanceTimersByTimeAsync(1_000)
+    stream.send(frame(2, ['old', 'first', 'second']))
+    if (timing === 'during') {
+      expect(banners).toEqual([])
+      finish(Response.json(snapshot(['old', 'first', 'second'])))
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(banners).toEqual(['Company first', 'Company second'])
+    expect(states.at(-1)?.notifications.map((n) => n.id)).toEqual([
+      'old',
+      'first',
+      'second',
+    ])
+    expect(stream.closed).toBe(false)
+    await vi.advanceTimersByTimeAsync(10_000)
+    stream.send(frame(3, ['old', 'first', 'second']))
+    expect(banners).toEqual(['Company first', 'Company second'])
+  },
+)
+
 it('revalidates on focus and discards in-flight frames when the session expired', async () => {
   const fetchMock = vi
     .fn()
