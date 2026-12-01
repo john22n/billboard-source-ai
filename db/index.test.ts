@@ -164,41 +164,55 @@ it.each([
   },
 )
 
-it('accepts preview tokens only for this project and without a custom environment', async () => {
-  vi.stubEnv('VERCEL_TARGET_ENV', 'preview')
-  vi.stubEnv('CLOUD_SQL_VERCEL_ENVIRONMENT_ID', undefined)
-  const { getDb } = await import(entryPath)
-  await getDb()
-  external.token.mockResolvedValue('preview-token')
-  const previewClaims = {
-    ...claims,
-    environment: 'preview',
-    custom_environment_id: undefined,
-  }
-  for (const custom_environment_id of [undefined, null]) {
-    external.verify.mockResolvedValue({
-      payload: { ...previewClaims, custom_environment_id },
-    })
-    expect(await external.authClients[0].retrieveSubjectToken()).toBe(
-      'preview-token',
-    )
-  }
-  for (const override of [
-    { owner_id: 'other-owner' },
-    { project_id: 'other-project' },
-    { environment: 'production' },
-    { environment: 'staging' },
-    { environment: undefined },
-    { custom_environment_id: 'env_dev' },
-  ]) {
-    external.verify.mockResolvedValue({
-      payload: { ...previewClaims, ...override },
-    })
+it.each(['preview', 'production'] as const)(
+  'accepts %s tokens only for this project and without a custom environment',
+  async (environment) => {
+    vi.stubEnv('VERCEL_ENV', environment)
+    vi.stubEnv('VERCEL_TARGET_ENV', environment)
+    vi.stubEnv('CLOUD_SQL_VERCEL_ENVIRONMENT_ID', undefined)
+    vi.stubEnv('CLOUD_SQL_VERCEL_OWNER_ID', 'team_release')
+    vi.stubEnv('CLOUD_SQL_VERCEL_PROJECT_ID', 'prj_release')
+    const { getDb } = await import(entryPath)
+    await getDb()
+    external.token.mockResolvedValue('release-token')
+    const releaseClaims = {
+      owner_id: 'team_release',
+      project_id: 'prj_release',
+      environment,
+      custom_environment_id: undefined,
+    }
+    for (const custom_environment_id of [undefined, null]) {
+      external.verify.mockResolvedValue({
+        payload: { ...releaseClaims, custom_environment_id },
+      })
+      expect(await external.authClients[0].retrieveSubjectToken()).toBe(
+        'release-token',
+      )
+    }
+    for (const override of [
+      { owner_id: 'team_dev' },
+      { owner_id: undefined },
+      { project_id: 'prj_dev' },
+      { project_id: undefined },
+      { environment: environment === 'production' ? 'preview' : 'production' },
+      { environment: 'staging' },
+      { environment: 'development' },
+      { environment: undefined },
+      { custom_environment_id: 'env_dev' },
+    ]) {
+      external.verify.mockResolvedValue({
+        payload: { ...releaseClaims, ...override },
+      })
+      await expect(
+        external.authClients[0].retrieveSubjectToken(),
+      ).rejects.toThrow(`Cloud SQL ${environment} identity mismatch`)
+    }
+    external.verify.mockRejectedValueOnce(new Error('invalid token signature'))
     await expect(
       external.authClients[0].retrieveSubjectToken(),
-    ).rejects.toThrow('Cloud SQL preview identity mismatch')
-  }
-})
+    ).rejects.toThrow('invalid token signature')
+  },
+)
 
 it('does not retire a database handle still held by a caller after a long idle period', async () => {
   const { getDb } = await import(entryPath)

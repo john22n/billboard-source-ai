@@ -196,11 +196,45 @@ describe('server config', () => {
     })
   })
 
-  it('fails closed for invalid drivers and production overrides', () => {
+  it('selects production Cloud SQL only with consistent explicit deployment configuration', () => {
+    const productionEnv = {
+      ...cloudSqlEnv,
+      VERCEL_ENV: 'production',
+      VERCEL_TARGET_ENV: 'production',
+      CLOUD_SQL_VERCEL_ENVIRONMENT_ID: undefined,
+      CLOUD_SQL_DATABASE: 'billboard_prod',
+      CLOUD_SQL_USER: 'runtime-prod@project.iam',
+      GCP_SERVICE_ACCOUNT_EMAIL: 'runtime-prod@project.iam.gserviceaccount.com',
+    }
+    expect(createServerConfig(productionEnv).database.cloudSql).toMatchObject({
+      database: 'billboard_prod',
+      user: 'runtime-prod@project.iam',
+      federation: { environment: 'production', environmentId: null },
+    })
+    expect(
+      createServerConfig({ ...productionEnv, DATABASE_DRIVER: undefined })
+        .database.driver,
+    ).toBe('neon')
+    for (const override of [
+      { VERCEL_ENV: 'preview' },
+      { VERCEL_ENV: undefined },
+      { VERCEL_TARGET_ENV: 'staging' },
+      { VERCEL_TARGET_ENV: 'preview' },
+      { VERCEL_TARGET_ENV: undefined },
+      { CLOUD_SQL_VERCEL_ENVIRONMENT_ID: 'env_dev' },
+      { CLOUD_SQL_USER: 'migration@project.iam' },
+    ]) {
+      expect(
+        () =>
+          createServerConfig({ ...productionEnv, ...override }).database
+            .cloudSql,
+      ).toThrow(ConfigError)
+    }
+  })
+
+  it('fails closed for invalid drivers and direct production postgres', () => {
     for (const env of [
       { DATABASE_DRIVER: 'typo' },
-      { ...cloudSqlEnv, VERCEL_ENV: 'production' },
-      { ...cloudSqlEnv, VERCEL_TARGET_ENV: 'production' },
       { VERCEL: '1', VERCEL_ENV: 'production', DATABASE_DRIVER: 'postgres' },
     ]) {
       expect(() =>
