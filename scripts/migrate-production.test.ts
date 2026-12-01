@@ -299,6 +299,8 @@ test.runIf(enabled)(
 )
 
 async function clearDisposableTarget() {
+  await admin.query('ALTER DATABASE neondb ALLOW_CONNECTIONS false')
+  await admin.query(`ALTER ROLE "${runtime}" NOLOGIN`)
   const bootstrap = await connect('billboard_prod')
   try {
     await bootstrap.query(`DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA public CASCADE;
