@@ -406,6 +406,16 @@ test('CLI pins both endpoints and rejects source overrides before touching trans
     `
     import { Client } from 'pg';
     import { Connector } from '@google-cloud/cloud-sql-connector';
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    // Only the review/terminal boundary is synthetic; no real SQL is reachable.
+    childProcess.execFileSync = (command, args) => {
+      if (command === 'git' && args.join(' ') === 'rev-parse HEAD') return 'a'.repeat(40);
+      if (command === 'git' && args.join(' ') === 'status --porcelain') return '';
+      throw new Error('Unexpected command');
+    };
+    syncBuiltinESMExports();
+    Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Client.prototype.connect = async function () {
       const { host, database, user, options } = this.connectionParameters;
       console.log(JSON.stringify({ host, database, user, options }));
@@ -445,6 +455,41 @@ test('CLI pins both endpoints and rejects source overrides before touching trans
         'Import stopped before commit; inspect prerequisites. No automatic retry.',
       )
     }
+    const approval = {
+      releaseCommit: 'a'.repeat(40),
+      approvedBy: 'Test operator',
+      sourceConfigurationEvidence: 'Synthetic source verification',
+      sourceBackup: 'Synthetic source backup',
+      destinationBackup: 'Synthetic destination backup',
+      restoreEvidence: 'Synthetic restore verification',
+      callbackInterruptionAccepted: true,
+      callbackReconciliationPlan:
+        'Test operator reviews Nutshell and Twilio after reopening',
+      runtimeIdentityEvidence: 'Synthetic runtime identity verification',
+    }
+    const approvalPath = join(home, 'approval.json')
+    for (const candidate of [
+      { ...approval, callbackInterruptionAccepted: false },
+      { ...approval, callbackInterruptionAccepted: undefined },
+      { ...approval, callbackReconciliationPlan: '  ' },
+      { ...approval, callbackReconciliationPlan: undefined },
+      {
+        ...approval,
+        callbackInterruptionAccepted: undefined,
+        callbackReconciliationPlan: undefined,
+        callbackPreservationEvidence: 'Obsolete buffer plan',
+      },
+    ]) {
+      writeFileSync(approvalPath, JSON.stringify(candidate))
+      const denied = run(validUrl, ['--apply', '--approval', approvalPath])
+      expect(denied.status).toBe(1)
+      expect(denied.stdout).toBe('')
+    }
+    writeFileSync(approvalPath, JSON.stringify(approval))
+    const accepted = run(validUrl, ['--apply', '--approval', approvalPath])
+    // Reaches the synthetic transport, which refuses every query before writing.
+    expect(accepted.status).toBe(1)
+    expect(accepted.stdout).toContain(host)
     const valid = run(validUrl)
     expect(valid.status).toBe(1)
     expect(
@@ -483,4 +528,4 @@ test('CLI pins both endpoints and rejects source overrides before touching trans
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
-})
+}, 15000)
