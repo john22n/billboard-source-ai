@@ -105,7 +105,7 @@ export interface ServerConfig {
         serviceAccountEmail: string
         ownerId: string
         projectId: string
-        environment: 'staging' | 'preview'
+        environment: 'staging' | 'preview' | 'production'
         environmentId: string | null
       }
     } | null
@@ -233,9 +233,19 @@ const taskRouterActivityEnvKeys: Record<TaskRouterActivityName, string> = {
 
 function cloudSqlFederation(
   env: EnvSource,
-  environment: 'staging' | 'preview',
+  environment: 'staging' | 'preview' | 'production',
 ) {
   const path = 'serverConfig.database.cloudSql.federation'
+  if (
+    optionalString(env, 'VERCEL_ENV') !==
+    (environment === 'production' ? 'production' : 'preview')
+  ) {
+    throw new ConfigError({
+      path,
+      envKey: 'VERCEL_TARGET_ENV',
+      reason: 'must match the Vercel deployment environment',
+    })
+  }
   const projectNumber = requiredString(env, 'GCP_PROJECT_NUMBER', path)
   const poolId = requiredString(env, 'GCP_WORKLOAD_IDENTITY_POOL_ID', path)
   const providerId = requiredString(
@@ -243,6 +253,16 @@ function cloudSqlFederation(
     'GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID',
     path,
   )
+  if (
+    environment === 'production' &&
+    optionalString(env, 'CLOUD_SQL_VERCEL_ENVIRONMENT_ID') !== null
+  ) {
+    throw new ConfigError({
+      path,
+      envKey: 'CLOUD_SQL_VERCEL_ENVIRONMENT_ID',
+      reason: 'production cannot use a custom environment ID',
+    })
+  }
   return {
     audience: `//iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/${poolId}/providers/${providerId}`,
     serviceAccountEmail: requiredString(env, 'GCP_SERVICE_ACCOUNT_EMAIL', path),
@@ -611,13 +631,14 @@ export function createServerConfig(env: EnvSource): ServerConfig {
           })
         }
         if (
-          driver !== 'neon' &&
+          driver === 'postgres' &&
           (vercelEnv === 'production' || env.VERCEL_TARGET_ENV === 'production')
         ) {
           throw new ConfigError({
             path: 'serverConfig.database.driver',
             envKey: 'DATABASE_DRIVER',
-            reason: 'production must remain on Neon; no cutover is authorized',
+            reason:
+              'production requires Neon or explicit Cloud SQL IAM configuration',
           })
         }
         return driver
@@ -627,13 +648,15 @@ export function createServerConfig(env: EnvSource): ServerConfig {
         const environment = optionalString(env, 'VERCEL_TARGET_ENV')
         if (
           !isVercel ||
-          (environment !== 'staging' && environment !== 'preview')
+          (environment !== 'staging' &&
+            environment !== 'preview' &&
+            environment !== 'production')
         ) {
           throw new ConfigError({
             path: 'serverConfig.database.cloudSql',
             envKey: 'VERCEL_TARGET_ENV',
             reason:
-              'Cloud SQL requires Vercel preview or staging; use postgres with an app-identity proxy locally',
+              'Cloud SQL requires Vercel preview, staging or production; use postgres with an app-identity proxy locally',
           })
         }
         const federation = cloudSqlFederation(env, environment)
