@@ -145,6 +145,52 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it.each(['sse', 'polling'] as const)(
+  'suppresses discovered arrivals but preserves later live banners on %s',
+  async (transport) => {
+    const states: LeadInboxState[] = []
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => Response.json(snapshot([], transport)))
+    vi.stubGlobal('fetch', fetchMock)
+    client = createLeadInboxClient({
+      userId: 'rep-1',
+      onStateChange: (state) => states.push(state),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    if (transport === 'sse') Stream.current.send(frame(0))
+    const recovered = { ...item('recovered'), desktopEligible: false }
+    if (transport === 'sse')
+      Stream.current.send({ ...frame(1), notifications: [recovered] })
+    else {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          ...snapshot([], transport),
+          notifications: [recovered],
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(15_000)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    expect(states.at(-1)?.notifications).toMatchObject([{ id: 'recovered' }])
+    expect(banners).toEqual([])
+    const live = item('live')
+    if (transport === 'sse')
+      Stream.current.send({ ...frame(2), notifications: [recovered, live] })
+    else {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          ...snapshot([], transport),
+          notifications: [recovered, live],
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(15_000)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    expect(banners).toEqual(['Company live'])
+  },
+)
+
 it('preserves a healthy SSE stream on focus without flashing disconnected', async () => {
   const fetchMock = vi
     .fn()

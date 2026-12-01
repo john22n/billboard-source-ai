@@ -23,7 +23,9 @@ export function createDesktopAlerts(
     id: string
     companyName: string
     leadUrl: string
+    desktopEligible?: boolean
   }) {
+    if (item.desktopEligible === false) return
     const queuedGeneration = generation
     try {
       if (!supportsDesktopAlerts()) return

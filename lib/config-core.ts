@@ -169,6 +169,7 @@ export interface ServerConfig {
   leadNotifications: {
     inboxEnabled: boolean
     enabled: boolean
+    discoveryEnabled: boolean
     allowsRecipient: (email: string) => boolean
     canStream: (email: string, localOptIn?: boolean) => boolean
     launchCutoff: Date | null
@@ -683,6 +684,12 @@ export function createServerConfig(env: EnvSource): ServerConfig {
     voicemail,
     nutshell,
     leadNotifications: {
+      get discoveryEnabled() {
+        return (
+          this.enabled &&
+          optionalString(env, 'LEAD_NOTIFICATIONS_DISCOVERY_ENABLED') === 'true'
+        )
+      },
       get inboxEnabled() {
         return optionalString(env, 'NUTSHELL_NOTIFICATIONS_ENABLED') === 'true'
       },

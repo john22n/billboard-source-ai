@@ -45,6 +45,7 @@ export async function listNotifications(recipientId: string) {
       leadUrl: leadNotifications.leadUrl,
       leadCreatedAt: leadNotifications.leadCreatedAt,
       createdAt: leadNotifications.createdAt,
+      desktopEligible: leadNotifications.desktopEligible,
     })
     .from(leadNotifications)
     .where(

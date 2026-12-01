@@ -77,6 +77,18 @@ export default async function setup() {
       )
       await pool.query(
         readFileSync(
+          join(process.cwd(), 'drizzle/0013_lead_discovery.sql'),
+          'utf8',
+        ),
+      )
+      await pool.query(
+        readFileSync(
+          join(process.cwd(), 'drizzle/0014_lead_recovery_cooldown.sql'),
+          'utf8',
+        ),
+      )
+      await pool.query(
+        readFileSync(
           new URL(
             '../../drizzle/0010_art_wizard_image_prompts.sql',
             import.meta.url,

@@ -22,7 +22,9 @@ export async function GET(request: Request) {
   )
     return Response.json({ error: 'Unauthorized' }, { status: 401, headers })
   try {
-    return Response.json(await processLeadNotifications(), { headers })
+    return Response.json(await processLeadNotifications({ scheduled: true }), {
+      headers,
+    })
   } catch {
     return Response.json(
       { error: 'Retry unavailable' },

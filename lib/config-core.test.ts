@@ -7,6 +7,28 @@ import {
 } from './config-core'
 
 describe('server config', () => {
+  it('requires explicit discovery enablement and all processing prerequisites', () => {
+    const env = {
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-11-09T00:00:00Z',
+      NUTSHELL_API_KEY: 'test',
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'rep@example.test',
+    }
+    expect(createServerConfig(env).leadNotifications.discoveryEnabled).toBe(
+      false,
+    )
+    expect(
+      createServerConfig({
+        ...env,
+        LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+      }).leadNotifications.discoveryEnabled,
+    ).toBe(true)
+    expect(
+      createServerConfig({ LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true' })
+        .leadNotifications.discoveryEnabled,
+    ).toBe(false)
+  })
+
   it('limits SSE to explicitly enabled preview recipients or isolated local fixtures', () => {
     const env = {
       VERCEL_ENV: 'preview',

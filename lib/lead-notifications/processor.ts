@@ -1,6 +1,12 @@
 import { and, asc, eq, inArray, isNull, lte, sql } from 'drizzle-orm'
 import { serverConfig, type ServerConfig } from '@/lib/config'
-import { leadNotifications, nutshellWebhookInbox, user } from '@/db/schema'
+import {
+  leadDiscoveryState,
+  leadNotifications,
+  nutshellWebhookInbox,
+  user,
+} from '@/db/schema'
+import { discoverLeadNotifications, recoveryFetch } from './discovery'
 import {
   hydrateLead,
   type HydrationExclusionReason,
@@ -16,6 +22,7 @@ type ProcessingReason =
   | 'recipient_not_allowlisted'
   | 'app_identity_ambiguous'
   | 'app_identity_unmatched'
+  | 'discovery_cutoff_changed'
   | 'processing_unavailable'
 type ProcessingOutcome = {
   status: 'pending' | 'excluded' | 'processed'
@@ -102,11 +109,20 @@ async function processClaimedLead(
     .from(leadNotifications)
     .where(eq(leadNotifications.id, leadId))
   if (!snapshot) {
+    if (claimed.origin === 'discovery') {
+      const [scan] = await db
+        .select({ cutoff: leadDiscoveryState.cutoff })
+        .from(leadDiscoveryState)
+        .where(eq(leadDiscoveryState.id, 1))
+      if (!scan || scan.cutoff.getTime() !== cutoff.getTime())
+        return { status: 'pending', reason: 'discovery_cutoff_changed' }
+    }
     const result = await hydrateLead(leadId, {
       cutoff,
       email: settings.integrationEmail,
       apiKey: config.nutshell.requireApiKey(),
-      fetcher,
+      fetcher:
+        claimed.origin === 'discovery' ? recoveryFetch(db, fetcher) : fetcher,
       signal: AbortSignal.timeout(
         Math.max(1, Math.min(8000, deadline - Date.now())),
       ),
@@ -122,6 +138,13 @@ async function processClaimedLead(
         assigneeId: result.assigneeId,
         assigneeEmail: result.assigneeEmail,
         assignmentEventId: result.assignmentEventId,
+        desktopEligible:
+          claimed.origin === 'discovery'
+            ? false
+            : sql`not exists (
+          select 1 from ${nutshellWebhookInbox} where ${nutshellWebhookInbox.eventId} = ${`recovery:v1:${leadId}`}
+          and ${nutshellWebhookInbox.leadId} = ${leadId}
+        )`,
         companyName: result.companyName,
         leadUrl: result.leadUrl,
         leadCreatedAt: result.leadCreatedAt,
@@ -167,6 +190,7 @@ export async function processLeadNotifications(
     config?: ServerConfig
     fetcher?: typeof fetch
     leadIds?: string[]
+    scheduled?: boolean
   } = {},
 ) {
   const config = options.config ?? serverConfig
@@ -175,6 +199,10 @@ export async function processLeadNotifications(
   if (!settings.enabled || !cutoff) return { enabled: false, processed: 0 }
   const { getDb } = await import('@/db')
   const db = await getDb()
+  const discovery =
+    options.scheduled && options.leadIds === undefined
+      ? await discoverLeadNotifications(db, config, options.fetcher)
+      : undefined
   const deadline = Date.now() + 20_000
   const due = and(
     eq(nutshellWebhookInbox.status, 'pending'),
@@ -212,5 +240,5 @@ export async function processLeadNotifications(
     await recordProcessingOutcome(db, claimed, outcome)
     processed++
   }
-  return { enabled: true, processed }
+  return { enabled: true, processed, ...(discovery ? { discovery } : {}) }
 }

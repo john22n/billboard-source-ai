@@ -14,6 +14,7 @@ const notificationSchema = z.object({
     .refine((value) => /^https?:\/\//.test(value)),
   leadCreatedAt: timestamp,
   createdAt: timestamp,
+  desktopEligible: z.boolean().optional(),
 })
 const snapshotSchema = z.object({
   userId: z.string().min(1),

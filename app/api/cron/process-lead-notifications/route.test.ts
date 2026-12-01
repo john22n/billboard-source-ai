@@ -23,6 +23,7 @@ it('authenticates scheduled retries before invoking the processor', async () => 
     ).status,
   ).toBe(200)
   expect(process).toHaveBeenCalledOnce()
+  expect(process).toHaveBeenCalledWith({ scheduled: true })
 })
 it('fails closed with no configured scheduler secret', async () => {
   vi.stubEnv('CRON_SECRET', '')

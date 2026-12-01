@@ -1,8 +1,776 @@
 import { SignJWT } from 'jose'
 import { expect, test, type BrowserContext } from 'playwright/test'
 import { Pool } from 'pg'
+import { z } from 'zod'
 import { createServerConfig } from '../../lib/config-core'
 import { baseUrl, databaseUrl, jwtSecret, userId } from './environment'
+
+test('listing throttle pauses queued recovery hydration across invocations and webhook scopes', async () => {
+  process.env.DATABASE_URL = databaseUrl
+  process.env.DATABASE_DRIVER = 'postgres'
+  const { processLeadNotifications } =
+    await import('../../lib/lead-notifications/processor')
+  const pool = new Pool({ connectionString: databaseUrl })
+  const config = createServerConfig({
+    NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: new Date(
+      Date.now() - 3600_000,
+    ).toISOString(),
+    LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+    NUTSHELL_API_KEY: 'synthetic-local-test-key',
+  })
+  const requests: string[] = []
+  const fetcher: typeof fetch = async (input) => {
+    requests.push(new URL(String(input)).pathname)
+    return new Response('', { status: 429, headers: { 'Retry-After': '3600' } })
+  }
+  try {
+    await pool.query('DELETE FROM lead_discovery_state')
+    await pool.query(`INSERT INTO nutshell_webhook_inbox (event_id,lead_id,origin)
+      VALUES ('cooldown-test','78801-leads','discovery'), ('cooldown-frozen','78802-leads','discovery')`)
+    await pool.query(`INSERT INTO lead_notifications
+      (id,assignee_id,assignee_email,assignment_event_id,desktop_eligible,company_name,lead_url,lead_created_at)
+      VALUES ('78802-leads','301-users','creative-studio@example.test','101-events',false,'Frozen','https://app.nutshell.com/lead/78802',now())`)
+    await processLeadNotifications({ config, fetcher, scheduled: true })
+    expect(requests).toEqual(['/rest/leads'])
+    expect(
+      (
+        await pool.query(
+          "SELECT recipient_id FROM lead_notifications WHERE id='78802-leads'",
+        )
+      ).rows,
+    ).toEqual([{ recipient_id: userId }])
+    await (await import('../../db')).closeDb()
+    await pool.query(
+      "UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id='78801-leads'",
+    )
+    await processLeadNotifications({
+      config,
+      fetcher,
+      leadIds: ['78801-leads'],
+    })
+    await processLeadNotifications({ config, fetcher, scheduled: true })
+    expect(requests).toEqual(['/rest/leads'])
+  } finally {
+    await pool.query("DELETE FROM lead_notifications WHERE id='78802-leads'")
+    await pool.query(
+      "DELETE FROM nutshell_webhook_inbox WHERE lead_id IN ('78801-leads','78802-leads')",
+    )
+    await pool.query('DELETE FROM lead_discovery_state')
+    await pool.end()
+  }
+})
+
+for (const staleResponse of ['success', 'short-throttle'] as const)
+  test(`stale discovery ${staleResponse} cannot erase a newer API cooldown`, async () => {
+    process.env.DATABASE_URL = databaseUrl
+    process.env.DATABASE_DRIVER = 'postgres'
+    const { processLeadNotifications } =
+      await import('../../lib/lead-notifications/processor')
+    const pool = new Pool({ connectionString: databaseUrl })
+    const config = createServerConfig({
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: new Date(
+        Date.now() - 3600_000,
+      ).toISOString(),
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+      NUTSHELL_API_KEY: 'synthetic-local-test-key',
+    })
+    let entered!: () => void
+    let release!: (response: Response) => void
+    const started = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const fetcher: typeof fetch = async () => {
+      entered()
+      return new Promise<Response>((resolve) => {
+        release = resolve
+      })
+    }
+    try {
+      await pool.query('DELETE FROM lead_discovery_state')
+      const stale = processLeadNotifications({
+        config,
+        fetcher,
+        scheduled: true,
+      })
+      await started
+      await pool.query(
+        "UPDATE lead_discovery_state SET lease_until=now()-interval '1 second'",
+      )
+      let calls = 0
+      const newer: typeof fetch = async () => {
+        calls++
+        return new Response('', {
+          status: 503,
+          headers: { 'Retry-After': '7200' },
+        })
+      }
+      await processLeadNotifications({
+        config,
+        fetcher: newer,
+        scheduled: true,
+      })
+      const cooldown = (
+        await pool.query('SELECT api_cooldown_until FROM lead_discovery_state')
+      ).rows[0].api_cooldown_until
+      release(
+        staleResponse === 'success'
+          ? Response.json({ leads: [] })
+          : new Response('', { status: 429, headers: { 'Retry-After': '1' } }),
+      )
+      expect(await stale).toMatchObject({ discovery: { reason: 'lease_lost' } })
+      expect(
+        (
+          await pool.query(
+            'SELECT api_cooldown_until FROM lead_discovery_state',
+          )
+        ).rows[0].api_cooldown_until,
+      ).toEqual(cooldown)
+      await pool.query('UPDATE lead_discovery_state SET next_attempt_at=now()')
+      await processLeadNotifications({
+        config,
+        fetcher: newer,
+        scheduled: true,
+      })
+      expect(calls).toBe(1)
+    } finally {
+      await pool.query('DELETE FROM lead_discovery_state')
+      await pool.end()
+    }
+  })
+
+for (const throttle of ['lead', 'history'] as const)
+  test(`recovery ${throttle} throttle persists beyond the batch budget and resumes when due`, async () => {
+    process.env.DATABASE_URL = databaseUrl
+    process.env.DATABASE_DRIVER = 'postgres'
+    const { processLeadNotifications } =
+      await import('../../lib/lead-notifications/processor')
+    const pool = new Pool({ connectionString: databaseUrl })
+    const created = Math.floor(Date.now() / 1000) - 60
+    const config = createServerConfig({
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: new Date(
+        Date.now() - 3600_000,
+      ).toISOString(),
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+      NUTSHELL_API_KEY: 'synthetic-local-test-key',
+    })
+    const ids = Array.from({ length: 12 }, (_, i) => `${78810 + i}-leads`)
+    const requests: string[] = []
+    let throttled = true
+    const fetcher: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      requests.push(url.pathname)
+      if (url.pathname === '/rest/leads')
+        return Response.json({ leads: ids.map((id) => ({ id })) })
+      if (throttled && (throttle === 'lead' || url.pathname === '/rest/events'))
+        return new Response('', {
+          status: throttle === 'lead' ? 429 : 503,
+          headers: {
+            'Retry-After':
+              throttle === 'lead'
+                ? '7200'
+                : new Date(Date.now() + 3600_000).toUTCString(),
+          },
+        })
+      const id = url.pathname.startsWith('/rest/leads/')
+        ? url.pathname.split('/').at(-1)!
+        : url.searchParams.get('entity_id')!
+      if (url.pathname.startsWith('/rest/leads/'))
+        return Response.json({
+          leads: [
+            {
+              id,
+              name: 'Cooldown recovered',
+              htmlUrl: `https://app.nutshell.com/lead/${id.split('-')[0]}`,
+              createdTime: { timestamp: created },
+              links: { sources: ['115-sources'], accounts: [] },
+            },
+          ],
+        })
+      return Response.json({
+        meta: { previous: null },
+        events: [
+          {
+            id: '101-events',
+            createdTime: created,
+            payloadType: 'leads',
+            action: 'create',
+            links: { payloads: [id] },
+          },
+          {
+            id: '102-events',
+            createdTime: created + 1,
+            payloadType: 'assignments',
+            action: 'create',
+            links: { payloads: ['101-assignments'] },
+          },
+        ],
+        payloads: [
+          {
+            id: '101-assignments',
+            type: 'assignments',
+            links: {
+              assignmentEntity: id,
+              assigneeEntity: '301-users',
+              replacedEntityAssignment: null,
+            },
+          },
+        ],
+        assigneeEntity: [
+          {
+            id: '301-users',
+            type: 'users',
+            emails: ['creative-studio@example.test'],
+          },
+        ],
+      })
+    }
+    const dueInbox = () =>
+      pool.query(
+        'UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id = ANY($1)',
+        [ids],
+      )
+    try {
+      await pool.query('DELETE FROM lead_discovery_state')
+      await processLeadNotifications({ config, fetcher, scheduled: true })
+      const stoppedAt = throttle === 'lead' ? 2 : 3
+      expect(requests).toHaveLength(stoppedAt)
+      const saved = (
+        await pool.query('SELECT api_cooldown_until FROM lead_discovery_state')
+      ).rows[0].api_cooldown_until
+      expect(saved.getTime() - Date.now()).toBeGreaterThan(
+        throttle === 'lead' ? 7100_000 : 3500_000,
+      )
+      await (await import('../../db')).closeDb()
+      // Listing is due, but the longer vendor cooldown must still block it.
+      await pool.query('UPDATE lead_discovery_state SET next_attempt_at=now()')
+      await dueInbox()
+      await processLeadNotifications({ config, fetcher, scheduled: true })
+      await dueInbox()
+      await processLeadNotifications({ config, fetcher, leadIds: ids })
+      expect(requests).toHaveLength(stoppedAt)
+      // Conversely, an expired API cooldown permits hydration while the scan
+      // itself is paused. Twelve queued rows exceed the ten-item work budget.
+      await pool.query(
+        "UPDATE lead_discovery_state SET api_cooldown_until=now()-interval '1 second', next_attempt_at=now()+interval '1 day'",
+      )
+      throttled = false
+      await dueInbox()
+      await processLeadNotifications({ config, fetcher, scheduled: true })
+      await processLeadNotifications({ config, fetcher, scheduled: true })
+      expect(requests).toHaveLength(stoppedAt + 24)
+      expect(
+        (
+          await pool.query(
+            'SELECT recipient_id, desktop_eligible FROM lead_notifications WHERE id=ANY($1)',
+            [ids],
+          )
+        ).rows,
+      ).toEqual(
+        ids.map(() => ({ recipient_id: userId, desktop_eligible: false })),
+      )
+    } finally {
+      await pool.query('DELETE FROM lead_notifications WHERE id=ANY($1)', [ids])
+      await pool.query(
+        'DELETE FROM nutshell_webhook_inbox WHERE lead_id=ANY($1)',
+        [ids],
+      )
+      await pool.query('DELETE FROM lead_discovery_state')
+      await pool.end()
+    }
+  })
+
+for (const race of [false, true])
+  test(`scheduled discovery recovers silently and preserves Clear (webhook race: ${race})`, async ({
+    page,
+    context,
+    browser,
+  }) => {
+    process.env.DATABASE_URL = databaseUrl
+    process.env.DATABASE_DRIVER = 'postgres'
+    const { processLeadNotifications } =
+      await import('../../lib/lead-notifications/processor')
+    const cutoff = new Date(Date.now() - 3600_000).toISOString()
+    const created = Math.floor(Date.now() / 1000) - 60
+    const config = createServerConfig({
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: cutoff,
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+      NUTSHELL_API_KEY: 'synthetic-local-test-key',
+    })
+    const pool = new Pool({ connectionString: databaseUrl })
+    const other = await browser.newContext({ baseURL: baseUrl })
+    const leads: Record<
+      string,
+      { name: string; source: string; created: number }
+    > = {
+      '79001-leads': {
+        name: 'Recovered web lead',
+        source: '35-sources',
+        created,
+      },
+      '79002-leads': {
+        name: 'Before launch',
+        source: '35-sources',
+        created: created - 7200,
+      },
+      '79003-leads': { name: 'Other intake', source: '111-sources', created },
+      '79004-leads': { name: 'Live web lead', source: '115-sources', created },
+    }
+    let announceHydration!: () => void
+    let releaseHydration!: () => void
+    const hydrationStarted = new Promise<void>((resolve) => {
+      announceHydration = resolve
+    })
+    const hydrationReleased = new Promise<void>((resolve) => {
+      releaseHydration = resolve
+    })
+    let holdHydration = race
+    const webhook = async (leadId: string) =>
+      context.request.post(
+        '/api/webhooks/nutshell?token=playwright-nutshell-webhook-local-only',
+        {
+          data: {
+            events: [
+              {
+                id: leadId.replace('-leads', '-events'),
+                payloadType: 'leads',
+                action: 'create',
+                links: { payloads: [leadId] },
+              },
+            ],
+          },
+        },
+      )
+    const fetcher: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      expect(url.origin).toBe('https://app.nutshell.com')
+      if (holdHydration && url.pathname === '/rest/leads/79001-leads') {
+        holdHydration = false
+        announceHydration()
+        await hydrationReleased
+      }
+      if (url.pathname === '/rest/leads') {
+        expect(url.searchParams.get('page[page]')).toBe('0')
+        expect(url.searchParams.get('filter[createdTime]')).toContain(cutoff)
+        return Response.json({
+          leads: ['79001-leads', '79002-leads', '79003-leads'].map((id) => ({
+            id,
+          })),
+        })
+      }
+      const leadId = url.pathname.startsWith('/rest/leads/')
+        ? url.pathname.split('/').at(-1)!
+        : url.searchParams.get('entity_id')!
+      const number = leadId.split('-')[0]
+      if (url.pathname.startsWith('/rest/leads/'))
+        return Response.json({
+          leads: [
+            {
+              id: leadId,
+              name: leads[leadId].name,
+              htmlUrl: `https://app.nutshell.com/lead/${number}`,
+              createdTime: {
+                timestamp: leads[leadId].created,
+              },
+              links: {
+                sources: [leads[leadId].source],
+                accounts: [],
+              },
+            },
+          ],
+        })
+      expect(url.pathname).toBe('/rest/events')
+      return Response.json({
+        meta: { previous: null },
+        events: [
+          {
+            id: `${number}1-events`,
+            createdTime: created,
+            payloadType: 'leads',
+            action: 'create',
+            links: { payloads: [leadId] },
+          },
+          {
+            id: `${number}2-events`,
+            createdTime: created + 1,
+            payloadType: 'assignments',
+            action: 'create',
+            links: { payloads: [`${number}-assignments`] },
+          },
+        ],
+        payloads: [
+          {
+            id: `${number}-assignments`,
+            type: 'assignments',
+            links: {
+              assignmentEntity: leadId,
+              assigneeEntity: '301-users',
+              replacedEntityAssignment: null,
+            },
+          },
+        ],
+        assigneeEntity: [
+          {
+            id: '301-users',
+            type: 'users',
+            emails: ['creative-studio@example.test'],
+          },
+        ],
+      })
+    }
+    try {
+      await pool.query('DELETE FROM lead_discovery_state')
+      await signIn(context)
+      await signIn(other, 'e2e-studio-admin')
+      await context.addInitScript(() => {
+        Object.defineProperty(window, 'Notification', {
+          value: class {
+            static permission = 'granted'
+            constructor(title: string) {
+              localStorage.setItem('discovery-alert', title)
+            }
+            close() {}
+          },
+        })
+      })
+      await Promise.all([
+        page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === '/api/lead-notifications',
+        ),
+        page.goto('/issues'),
+      ])
+      // Discovery must be explicitly scheduled, never an immediate webhook side effect.
+      await processLeadNotifications({
+        config,
+        fetcher,
+        leadIds: ['79001-leads'],
+      })
+      expect(
+        (await (await context.request.get('/api/lead-notifications')).json())
+          .notifications,
+      ).toEqual([])
+      const recovery = processLeadNotifications({
+        config,
+        fetcher,
+        scheduled: true,
+      })
+      if (race) {
+        await hydrationStarted
+        expect((await webhook('79001-leads')).status()).toBe(202)
+        await processLeadNotifications({
+          config,
+          fetcher,
+          leadIds: ['79001-leads'],
+        })
+        releaseHydration()
+      }
+      await recovery
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await expect(
+        page.getByRole('link', { name: /Recovered web lead/ }),
+      ).toBeVisible()
+      expect(
+        await page.evaluate(() => localStorage.getItem('discovery-alert')),
+      ).toBeNull()
+      const inbox = await (
+        await context.request.get('/api/lead-notifications')
+      ).json()
+      expect(inbox.notifications).toMatchObject([
+        { id: '79001-leads', desktopEligible: false },
+      ])
+      expect(inbox.notifications).toHaveLength(1)
+      expect(
+        (await (await other.request.get('/api/lead-notifications')).json())
+          .notifications,
+      ).toEqual([])
+      // A later real event must not upgrade a recovered snapshot into a banner.
+      expect((await webhook('79001-leads')).status()).toBe(202)
+      await processLeadNotifications({
+        config,
+        fetcher,
+        leadIds: ['79001-leads'],
+      })
+      expect(
+        (await (await context.request.get('/api/lead-notifications')).json())
+          .notifications,
+      ).toMatchObject([{ desktopEligible: false }])
+      await page
+        .getByRole('button', { name: 'Clear Recovered web lead', exact: true })
+        .click()
+      await expect(
+        page.getByRole('link', { name: /Recovered web lead/ }),
+      ).toHaveCount(0)
+      await pool.query(
+        'UPDATE lead_discovery_state SET next_attempt_at = now()',
+      )
+      await processLeadNotifications({ config, fetcher, scheduled: true })
+      expect(
+        (await (await context.request.get('/api/lead-notifications')).json())
+          .notifications,
+      ).toEqual([])
+      expect((await webhook('79004-leads')).status()).toBe(202)
+      await processLeadNotifications({
+        config,
+        fetcher,
+        leadIds: ['79004-leads'],
+      })
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await expect(
+        page.getByRole('link', { name: /Live web lead/ }),
+      ).toBeVisible()
+      await expect
+        .poll(() =>
+          page.evaluate(() => localStorage.getItem('discovery-alert')),
+        )
+        .toBe('Live web lead')
+    } finally {
+      releaseHydration()
+      await other.close()
+      await pool.query(
+        "DELETE FROM lead_notifications WHERE id LIKE '7900%-leads'",
+      )
+      await pool.query(
+        "DELETE FROM nutshell_webhook_inbox WHERE lead_id LIKE '7900%-leads'",
+      )
+      await pool.query('DELETE FROM lead_discovery_state')
+      await pool.end()
+    }
+  })
+
+test('discovery resumes pagination, backs off without skipping, and fences overlapping workers', async () => {
+  process.env.DATABASE_URL = databaseUrl
+  process.env.DATABASE_DRIVER = 'postgres'
+  const { processLeadNotifications } =
+    await import('../../lib/lead-notifications/processor')
+  const pool = new Pool({ connectionString: databaseUrl })
+  const env = {
+    NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: new Date(
+      Date.now() - 3600_000,
+    ).toISOString(),
+    LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+    NUTSHELL_API_KEY: 'synthetic-local-test-key',
+  }
+  const config = createServerConfig(env)
+  let listing: (url: URL) => Promise<Response> = async () =>
+    Response.json({ leads: [] })
+  const pages: string[] = []
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/rest/leads') {
+      pages.push(url.searchParams.get('page[page]')!)
+      return listing(url)
+    }
+    // Listing is not authority for eligibility: these candidates are non-web sources.
+    return Response.json({
+      leads: [
+        {
+          id: url.pathname.split('/').at(-1),
+          name: 'Excluded',
+          htmlUrl: 'https://app.nutshell.com/lead/1',
+          createdTime: { timestamp: Math.floor(Date.now() / 1000) },
+          links: { sources: ['111-sources'], accounts: [] },
+        },
+      ],
+    })
+  }
+  const run = () =>
+    processLeadNotifications({ config, fetcher, scheduled: true })
+  const retryProgress = z.object({ nextAttemptAt: z.string().datetime() })
+  const due = () =>
+    pool.query(
+      'UPDATE lead_discovery_state SET next_attempt_at = now(), api_cooldown_until = now()',
+    )
+  try {
+    await pool.query('DELETE FROM lead_discovery_state')
+    listing = async () =>
+      Response.json({
+        leads: Array.from({ length: 100 }, (_, i) => ({
+          id: `${79100 + i}-leads`,
+        })),
+      })
+    expect(await run()).toMatchObject({
+      discovery: { page: 1, sweep: 0, reason: null },
+    })
+    expect(pages).toEqual(['0'])
+    await (await import('../../db')).closeDb()
+    const upper = (
+      await pool.query('SELECT upper_bound FROM lead_discovery_state')
+    ).rows[0].upper_bound
+    listing = async () =>
+      Response.json({ leads: [{ id: 'https://untrusted.test/' }] })
+    expect(await run()).toMatchObject({
+      discovery: { page: 1, reason: 'malformed_page', failures: 1 },
+    })
+    await run()
+    expect(pages).toEqual(['0', '1'])
+    await due()
+    listing = async () =>
+      new Response('', { status: 429, headers: { 'Retry-After': '3600' } })
+    const limited = await run()
+    expect(limited).toMatchObject({
+      discovery: { page: 1, reason: 'rate_limited', failures: 2 },
+    })
+    const limitedStatus = retryProgress.parse(limited.discovery)
+    expect(
+      Date.parse(limitedStatus.nextAttemptAt) - Date.now(),
+    ).toBeGreaterThan(3500_000)
+    await run()
+    expect(pages).toEqual(['0', '1', '1'])
+    await due()
+    const retryDate = new Date(Date.now() + 7200_000).toUTCString()
+    listing = async () =>
+      new Response('', { status: 503, headers: { 'Retry-After': retryDate } })
+    const unavailable = await run()
+    expect(unavailable).toMatchObject({
+      discovery: { page: 1, reason: 'rest_unavailable' },
+    })
+    const unavailableStatus = retryProgress.parse(unavailable.discovery)
+    expect(Date.parse(unavailableStatus.nextAttemptAt)).toBe(
+      Date.parse(retryDate),
+    )
+    await due()
+    listing = async () =>
+      new Response('', { status: 503, headers: { 'Retry-After': '-3600' } })
+    const invalidRetry = retryProgress.parse((await run()).discovery)
+    expect(Date.parse(invalidRetry.nextAttemptAt) - Date.now()).toBeLessThan(
+      900_001,
+    )
+    await due()
+    // A database write failure must roll back both the work and checkpoint.
+    await pool.query(
+      "ALTER TABLE nutshell_webhook_inbox ADD CONSTRAINT discovery_test_failure CHECK (lead_id <> '79998-leads')",
+    )
+    try {
+      listing = async () => Response.json({ leads: [{ id: '79998-leads' }] })
+      expect(await run()).toMatchObject({
+        discovery: { page: 1, sweep: 0, reason: 'checkpoint_unavailable' },
+      })
+    } finally {
+      await pool.query(
+        'ALTER TABLE nutshell_webhook_inbox DROP CONSTRAINT discovery_test_failure',
+      )
+    }
+    await due()
+    let release!: (response: Response) => void
+    let entered!: () => void
+    const started = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    listing = async () => {
+      entered()
+      return new Promise<Response>((resolve) => {
+        release = resolve
+      })
+    }
+    const held = run()
+    await started
+    expect(await run()).toMatchObject({
+      discovery: { page: 1, reason: 'leased' },
+    })
+    // Simulate an interrupted invocation whose lease expires before its IO returns.
+    await pool.query(
+      "UPDATE lead_discovery_state SET lease_until = now() - interval '1 second'",
+    )
+    listing = async () => Response.json({ leads: [] })
+    expect(await run()).toMatchObject({
+      discovery: { page: 0, sweep: 1, reason: null },
+    })
+    release(Response.json({ leads: [{ id: '79999-leads' }] }))
+    expect(await held).toMatchObject({ discovery: { reason: 'lease_lost' } })
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM nutshell_webhook_inbox WHERE lead_id='79999-leads'",
+        )
+      ).rowCount,
+    ).toBe(0)
+    expect(
+      (await pool.query('SELECT upper_bound FROM lead_discovery_state')).rows[0]
+        .upper_bound,
+    ).toEqual(upper)
+    const requests = pages.length
+    expect(
+      await processLeadNotifications({
+        config: createServerConfig({
+          ...env,
+          LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-01-01T00:00:00Z',
+        }),
+        fetcher,
+        scheduled: true,
+      }),
+    ).toMatchObject({ discovery: { reason: 'cutoff_changed' } })
+    expect(pages).toHaveLength(requests)
+    await due()
+    expect(await run()).toMatchObject({ discovery: { sweep: 2, reason: null } })
+    expect(pages.at(-1)).toBe('0')
+  } finally {
+    await pool.query(
+      "DELETE FROM nutshell_webhook_inbox WHERE lead_id LIKE '791%-leads' OR lead_id = '79999-leads'",
+    )
+    await pool.query('DELETE FROM lead_discovery_state')
+    await pool.end()
+  }
+})
+
+test('discovery advances fixed creation windows and revisits the launch window on later sweeps', async () => {
+  process.env.DATABASE_URL = databaseUrl
+  process.env.DATABASE_DRIVER = 'postgres'
+  const { processLeadNotifications } =
+    await import('../../lib/lead-notifications/processor')
+  const pool = new Pool({ connectionString: databaseUrl })
+  const cutoff = new Date(Date.now() - 8 * 86400_000)
+  const boundary = new Date(cutoff.getTime() + 7 * 86400_000).toISOString()
+  const config = createServerConfig({
+    NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+    LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: cutoff.toISOString(),
+    LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'creative-studio@example.test',
+    NUTSHELL_API_KEY: 'synthetic-local-test-key',
+  })
+  const windows: string[] = []
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input))
+    expect(url.pathname).toBe('/rest/leads')
+    expect(url.searchParams.get('page[page]')).toBe('0')
+    windows.push(url.searchParams.get('filter[createdTime]')!)
+    return Response.json({ leads: [] })
+  }
+  try {
+    await pool.query('DELETE FROM lead_discovery_state')
+    expect(
+      await processLeadNotifications({ config, fetcher, scheduled: true }),
+    ).toMatchObject({
+      discovery: { sweep: 0, windowStart: boundary, completedAt: null },
+    })
+    expect(windows).toEqual([`${cutoff.toISOString()} TO ${boundary}`])
+    const second = await processLeadNotifications({
+      config,
+      fetcher,
+      scheduled: true,
+    })
+    expect(second).toMatchObject({ discovery: { sweep: 1 } })
+    const progress = second.discovery
+    if (!progress || !('upperBound' in progress))
+      throw new Error('Missing discovery progress')
+    expect(windows[1]).toBe(`${boundary} TO ${progress.upperBound}`)
+    await pool.query('UPDATE lead_discovery_state SET next_attempt_at = now()')
+    await processLeadNotifications({ config, fetcher, scheduled: true })
+    expect(windows[2]).toBe(windows[0])
+  } finally {
+    await pool.query('DELETE FROM lead_discovery_state')
+    await pool.end()
+  }
+})
 
 test('scoped processing leaves older unrelated pending leads untouched', async () => {
   process.env.DATABASE_URL = databaseUrl

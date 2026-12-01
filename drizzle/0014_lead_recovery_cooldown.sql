@@ -1,0 +1,1 @@
+ALTER TABLE "lead_discovery_state" ADD COLUMN "api_cooldown_until" timestamp with time zone;
