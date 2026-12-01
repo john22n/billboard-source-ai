@@ -325,8 +325,9 @@ Use the normal branch/PR path; never commit or push directly to `main`.
 
 Schedule the maintenance interval after measuring rehearsal duration; do not
 promise a duration before measurement. The importer now enforces preconditions
-for persistent database fences, but no application maintenance gate or durable
-callback buffer has been installed. Verify those controls before live cutover.
+for persistent database fences. The application maintenance gate and independent
+callback capture/replay code are prepared locally, but are not deployed or
+provisioned. Verify the controls below before live cutover.
 
 1. Take and verify recoverable backups of both source and any existing destination
    data. Record backup identifiers, restore procedure and measured rehearsal results.
@@ -356,11 +357,124 @@ callback buffer has been installed. Verify those controls before live cutover.
 Record the first accepted production write to Cloud SQL. That is the rollback
 boundary; it is more important than the deployment's READY timestamp.
 
+## Maintenance and independent callback preservation
+
+`CUTOVER_MAINTENANCE=true` enables the root Next.js proxy for all paths, including
+pages, server actions, API mutations, cron and static assets. Ordinary requests
+receive a non-cacheable 503 and Retry-After. An unset/empty value or `false` retains
+normal behavior; an unrecognized nonempty value fails closed. There is no user
+or arbitrary-header bypass. This gate does not stop older deployments, already
+running handlers or existing streams; the database fences remain mandatory.
+The proxy buffer limit preserves the existing 35 MB action limit; callback bodies
+are independently limited to 1 MiB.
+
+Known callback paths authenticate without opening either SQL database:
+
+- Nutshell uses the existing bearer token and validates the complete batch before
+  capture. Only event/lead identifiers are stored, not embedded customer records.
+- Twilio validates the signature against the original request URL and form body.
+  Captures retain the form body and recognized operational query fields, but not
+  authorization headers or protection-bypass query credentials. These objects
+  contain sensitive caller/transcription information and require restricted access.
+- A successful capture is a create-only Cloud Storage object followed by a
+  checksum-validated readback. A duplicate is acknowledged only after verifying
+  the existing object. Storage, identity or integrity failures are not acknowledged.
+  No local disk, application table, in-memory queue or background promise is the
+  durable source of truth. A failed response still does not prove sender retry.
+- Asynchronous Twilio callbacks receive 204 after capture. TwiML/TaskRouter
+  call-control requests are captured but return 503: storage cannot answer a
+  real-time routing instruction. **Drain active calls and establish a separately
+  tested, database-independent inbound fallback before activation.** This code
+  does not provide a voicemail/call-routing fallback or guarantee uninterrupted calls.
+
+### Provisioning and live evidence still required
+
+Prepare the dedicated private bucket
+`billboard-prod-cutover-callbacks-789243463553` in the same GCP project, with uniform
+bucket-level access, enforced public-access prevention and versioning. Do not
+enable automatic expiry while reconciliation is outstanding. Choose and approve
+the sensitive-data retention period; delete only after reconciliation and the
+approved retention period, with a separately authorized operator identity.
+
+The code reuses the already-provisioned production service account
+`vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com`
+with storage-scoped tokens, not SQL credentials. Add only bucket-scoped Object
+Creator and Object Viewer permissions; do not add delete/overwrite, project
+administration or general storage administration. Existing SQL grants and
+production-only Vercel federation remain unchanged. SQL `NOLOGIN` does not
+disable GCP token exchange; verify storage access while SQL is fenced.
+The client independently verifies the existing owner/project and production
+claims; preview/staging/custom environments are refused. Do not broaden dev
+identities. No new service account, pool or key file is needed. The bucket and
+storage grants have not been provisioned by this code change.
+
+Use one unique `CUTOVER_RUN_ID` (1–80 ASCII letters/digits/hyphens, starting with a
+letter/digit), retained across both maintenance deployments and any retries.
+Objects live under `cutover/<run>/captures/<sha256>.json`; receipts are separate
+`replayed` objects. Never change the run ID to conceal an outstanding backlog.
+Verify actual Vercel token exchange, create/read/list, denied overwrite/delete,
+denied preview access and synthetic callback capture under the deployed URL
+before fencing SQL. A local simulated storage transport does not prove bucket
+IAM, cloud durability, ingress availability or Vercel signature URL fidelity.
+
+### Explicit replay and reconciliation
+
+Keep maintenance enabled after the final import and target readback. After
+explicitly authorizing destination writes, enable the target runtime login and
+set `CUTOVER_REPLAY_ENABLED=true` with a new server-only `CUTOVER_REPLAY_SECRET`
+of at least 32 characters. This is a restricted operator credential, not a user
+session or the webhook secret. Retire it after reconciliation. Deploying these
+settings does not authorize using the endpoint without the cutover approval.
+
+With `Authorization: Bearer <operator-secret>`, GET `/api/admin/cutover/replay`
+lists at most 100 capture IDs and an optional `nextPageToken`. Pass that token as
+`pageToken` until exhausted. POST the same path with `id=<capture-id>` to replay
+one selected object. Never put the operator secret in a query or logs.
+
+Replay checks the exact Cloud SQL instance/configuration and the actual SQL
+database/user before inserting. Neon and arbitrary destinations are refused.
+Nutshell references insert atomically with `ON CONFLICT DO NOTHING`; existing
+processed rows, attempt counts, notifications and Clear state are untouched.
+New rows use the existing silent recovery path (`origin=discovery`) and the
+original vendor event ID. No hydration, external email or desktop alert is sent
+by replay. A receipt is written only after SQL succeeds. If SQL succeeds but the
+receipt response is lost, retrying the same capture is safe; neither captures
+nor SQL rows are deleted. Retained capture IDs may be listed again after replay.
+
+Twilio returns `manual-review-required` without replaying actions or marking the
+capture complete. Review captured event timestamps/IDs against current Twilio
+call, recording and task state; explicitly reconcile missed counters, worker
+state or email work. Do not replay old routing instructions, worker-state updates
+or side effects merely in timestamp order. Record each reviewed capture and
+resolution in the restricted cutover log. Outstanding Twilio captures are an
+open reconciliation requirement, not successful automated recovery.
+
+During maintenance, watch callback 5xx/401/403 rates, capture timestamps/counts,
+oldest unreconciled capture and replay failures. Any authenticated capture failure
+or call-control request is a stop/investigate signal; preserve evidence and do
+not assume the sender will retry. Confirm intake with an approved synthetic
+callback after each deployment. Drain/retire old maintenance deployments, then
+repeat a complete listing from the beginning: arrivals during paginated scans
+may precede an earlier cursor. Reopen traffic only after reconciling the final
+inventory or recording an explicitly approved remaining backlog and operator.
+Callback monitoring/alert delivery is an operational requirement, not provisioned
+by this code. The unresolved vendor guarantees remain unresolved.
+
+Local checks: `BILLBOARD_CUTOVER_TEST=1 pnpm exec vitest run proxy.test.ts
+lib/cutover/callbacks.test.ts` with PostgreSQL tools on PATH. The HTTP boundary
+tests include blocked mutations/cron, scoped operator access and Neon refusal.
+The capture/replay tests replace the external object-storage transport and use
+real disposable PostgreSQL for interrupted/concurrent replay and preserved
+processed/Clear state. They do not contact production or prove live cloud IAM.
+
 ## Rollback changes after the first Cloud SQL write
 
 Before accepting new destination writes, a failed validation can return to the
 unchanged Neon source: gate traffic, restore the known Neon deployment/config,
-confirm identity, remove the source write fence, and replay buffered events once.
+confirm identity and remove the source write fence. The prepared replay endpoint
+intentionally refuses Neon; the inspected Neon source has no webhook inbox.
+Retain the callback buffer for manual reconciliation or a later approved Cloud
+SQL retry, rather than claiming automatic replay into the old deployment.
 Retain failed destination evidence; do not drop databases.
 
 After new production writes reach Cloud SQL, **do not simply switch back to Neon**.
