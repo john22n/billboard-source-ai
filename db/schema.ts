@@ -134,7 +134,11 @@ export const nutshellLeads = pgTable('nutshell_leads', {
   id: serial('id').primaryKey(),
   nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
   description: text('description'),
-  status: integer('status').notNull().default(0), // 0=Open, 1=Won, 2=Lost, 3=Canceled
+  status: integer('status').notNull().default(0), // Nutshell: 0=Open, 1=Pending, 10=Won, 11=Lost, 12=Canceled
+  stageName: text('stage_name'),
+  // First observed Won + Complete in the current qualifying period, not CRM close time.
+  saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
+  callTranscript: text('call_transcript'),
   value: numeric('value', { precision: 12, scale: 2 }),
   currency: varchar('currency', { length: 3 }).default('USD'),
   assigneeEmail: text('assignee_email'),

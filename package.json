@@ -21,7 +21,7 @@
     "db:migrate:dev": "tsx scripts/migrate-dev.ts",
     "db:migrate:production": "node scripts/migrate-production.mjs",
     "test": "vitest",
-    "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts",
+    "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts lib/dal.test.ts",
     "test:db": "BILLBOARD_MIGRATION_TEST=1 vitest run scripts/migrate-dev.test.ts",
     "test:db:production": "BILLBOARD_PRODUCTION_MIGRATION_TEST=1 vitest run scripts/migrate-production.test.ts",
     "test:e2e": "playwright test",

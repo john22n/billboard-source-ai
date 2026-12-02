@@ -243,6 +243,45 @@ SLACK_AMP_USER_ID=
 
 For Slack, add the `chat:write` **User Token Scope** to an internal Slack app, reinstall it as the Slack user linked to Amp, and use its user OAuth token for `SLACK_USER_TOKEN`. Add `@Amp` to the Slack channel that should receive issue reports, then use that channel's `C...` or `G...` ID for `SLACK_AMP_CHANNEL_ID`. This integration rejects direct-message `D...` IDs because Amp documents channel and thread mentions as its supported trigger. `SLACK_AMP_USER_ID` is the installed Amp app's `U...` member ID. Keep the token server-only and never commit or print it. Slack attributes each automated report to the user who authorized the token.
 
+## Weekly lead outcomes for future win prediction
+
+A confirmed sale requires Nutshell's **Won status (`10`) and the stage named
+`Complete`**, matched exactly. Pending (`1`) is not Won. `nutshell_leads.value`
+stores Nutshell's lead value, with its currency, even before the lead qualifies.
+`sale_confirmed_at` records when a sync first observes both conditions; it is
+not the actual close date (`closed_at`). Reopening or leaving Complete clears
+confirmation, while value corrections update the current amount. The admin's
+USD revenue total excludes other currencies and unknown amounts; zero is retained.
+
+`GET /api/cron/sync-lead-sales` refreshes all locally tracked leads, including
+old and closed leads, every Monday at 05:00 UTC: Sunday at 10 PM Mountain
+Standard Time or 11 PM Mountain Daylight Time. It requires `CRON_SECRET` bearer
+authentication and `NUTSHELL_API_KEY`, using the existing Sky integration identity.
+Vercel runs this cron only on Production, not Preview. It fetches ten details at
+a time, preserves records on upstream failures, and returns 503 plus counts if
+any lead fails or the twelve-minute work budget expires. Check Vercel logs and
+rerun the authenticated endpoint after resolving failures; there is no automatic
+retry guarantee. The function requires a plan supporting its 800-second limit.
+
+New app-created leads retain their submitted call transcript and original app
+user ID. CRM sync does not overwrite that transcript or original user when the
+current assignee changes. Transcripts are not included in the admin summary
+response. This stores one submitted transcript per lead, not every follow-up
+call. Historical transcripts are not backfilled from Nutshell, and the weekly
+job does not discover leads missing from the local database. The existing admin
+import still discovers Call (GPP2) leads modified in the last 90 days.
+
+Apply additive migration `0015_lead_sales_outcomes.sql` through the approved
+database rollout before deploying. Existing leads have no stage/confirmation
+until refreshed; do not infer these from their old status alone. Shared migration
+and deployment require separate approval. Validate with `pnpm test:db:runtime`
+(disposable PostgreSQL) and `pnpm test:db` (full migration rehearsal).
+
+This collects outcome labels for later evaluation; it does not predict wins yet.
+Open/pending and Won-but-incomplete leads are unresolved, not negative training
+examples. Use transcripts captured before the outcome, and evaluate predictions
+on later, held-out leads to avoid learning from information added after a sale.
+
 ## Billboard market data
 
 Vercel syncs billboard market pricing from the Market Intel API every Sunday at 11:00 PM Central. Configure these server-only environment variables in Vercel:
