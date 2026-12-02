@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Call } from '@twilio/voice-sdk'
 import { useOpenAITranscription } from './useOpenAITranscription'
+import { TranscriptView } from '@/components/sales-call/TranscriptView'
 
 const channels: Array<{
   onopen?: () => void
@@ -48,9 +49,10 @@ it('keeps overlapping speakers separate and orders late completions by speech st
   let hook!: ReturnType<typeof useOpenAITranscription>
   function Harness() {
     hook = useOpenAITranscription()
-    return null
+    return createElement(TranscriptView, { ...hook, twilioReady: true })
   }
-  const root = createRoot(document.createElement('div'))
+  const container = document.createElement('div')
+  const root = createRoot(container)
   const stream = { getAudioTracks: () => [{}] }
   const call = {
     getRemoteStream: () => stream,
@@ -89,6 +91,10 @@ it('keeps overlapping speakers separate and orders late completions by speech st
     )
     expect(hook.interimTranscript).toBe('Which city?')
     expect(hook.interimSpeaker).toBe('agent')
+    expect(container.textContent).toContain('I need ')
+    expect(container.textContent).toContain('Which city?')
+    expect(container.textContent).toContain('Sales Rep')
+    expect(container.textContent).toContain('Caller')
     await emit(
       1,
       'conversation.item.input_audio_transcription.completed',
@@ -97,6 +103,8 @@ it('keeps overlapping speakers separate and orders late completions by speech st
     )
     expect(hook.interimTranscript).toBe('I need ')
     expect(hook.interimSpeaker).toBe('caller')
+    expect(container.textContent?.match(/Which city\?/g)).toHaveLength(1)
+    expect(container.textContent).toContain('I need ')
     await emit(
       0,
       'conversation.item.input_audio_transcription.completed',
