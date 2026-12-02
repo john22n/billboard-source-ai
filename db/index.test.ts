@@ -269,7 +269,8 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
           '-l',
           resolve(directory, 'server.log'),
           '-o',
-          `-h 127.0.0.1 -p ${port} -k ${directory}`,
+          // CI checkout paths can exceed PostgreSQL's Unix-socket path limit.
+          `-h 127.0.0.1 -p ${port} -k ''`,
           '-w',
           'start',
         ],
