@@ -83,7 +83,9 @@ beforeAll(async () => {
   for (const m of readMigrationFiles({ migrationsFolder: 'drizzle' })) {
     for (const sql of m.sql) await source.query(sql)
   }
-  await source.query(`DROP TABLE call_assessments,lead_notifications,nutshell_webhook_inbox,nutshell_lead_summary_snapshot,lead_discovery_state;
+  // The historical Neon source does not contain post-cutover tables.
+  await source.query(`DROP TABLE call_assessments,lead_tracking_history,lead_tracking_inbox,lead_tracking_state;
+    DROP TABLE lead_notifications,nutshell_webhook_inbox,nutshell_lead_summary_snapshot,lead_discovery_state;
     ALTER TABLE art_wizard_settings DROP COLUMN image_settings;
     INSERT INTO "User"(id,email,calls_accepted,calls_missed) VALUES ('a','a@example.invalid',7,19),('B','b@example.invalid',2,11);
     INSERT INTO "Passkey"(id,user_id,credential_id,public_key,counter,created_at) VALUES ('pass','a','credential','key',13,'2026-01-02 03:04:05.123456');
