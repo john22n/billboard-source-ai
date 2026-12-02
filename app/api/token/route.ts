@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createPendingLog } from '@/lib/dal'
-import { REALTIME_TRANSCRIPTION_MODEL } from '@/lib/openai-pricing'
-import { aiModels } from '@/lib/ai-models'
+import { callTranscriptionOptions } from '@/lib/call-transcription'
 import {
   configErrorResponseBody,
   isMissingConfig,
@@ -11,17 +10,6 @@ import {
 import { rateLimit } from '@/lib/rate-limit'
 
 export async function GET() {
-  const instructions = `
-You are transcribing a live sales call in real time.
-Your tasks:
-- Accurately transcribe everything said by both speakers.
-- Identify and label speakers clearly (e.g., "Sales Rep:", "Customer:").
-- Update form fields dynamically as the conversation progresses, based on what is being discussed.
-- Use JSON updates to represent progress (e.g., {"field": "customer_needs", "value": "They are interested in premium support"}).
-- Do NOT summarize — keep context incremental.
-- Use Spanish ("es") for transcription text if the call is in Spanish.
-`.trim()
-
   try {
     const session = await getSession()
     if (!session?.userId) {
@@ -56,11 +44,7 @@ Your tasks:
             type: 'transcription',
             audio: {
               input: {
-                transcription: {
-                  language: 'en',
-                  model: aiModels.transcription,
-                  prompt: instructions,
-                },
+                transcription: callTranscriptionOptions,
                 noise_reduction: {
                   type: 'near_field',
                 },
@@ -86,7 +70,7 @@ Your tasks:
     const logEntry = await createPendingLog(
       session.userId,
       sessionId,
-      REALTIME_TRANSCRIPTION_MODEL,
+      callTranscriptionOptions.model,
     )
 
     // Return the correct structure
@@ -94,7 +78,7 @@ Your tasks:
       value: data.value,
       session_id: sessionId,
       logId: logEntry.id,
-      model: REALTIME_TRANSCRIPTION_MODEL,
+      model: callTranscriptionOptions.model,
       expires_at: data.expires_at,
     })
   } catch (error) {

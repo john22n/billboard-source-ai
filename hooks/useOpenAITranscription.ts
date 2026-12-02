@@ -3,8 +3,7 @@
 import { useRef, useState, useCallback } from 'react'
 import { Call } from '@twilio/voice-sdk'
 import type { TranscriptItem } from '@/types/sales-call'
-import { REALTIME_TRANSCRIPTION_MODEL } from '@/lib/openai-pricing'
-import { aiModels } from '@/lib/ai-models'
+import { callTranscriptionOptions } from '@/lib/call-transcription'
 
 interface UseOpenAITranscriptionOptions {
   onStatusChange?: (status: string) => void
@@ -160,7 +159,7 @@ async function fetchTranscriptionToken(
 }
 
 function getTokenModel(model: unknown) {
-  return typeof model === 'string' ? model : REALTIME_TRANSCRIPTION_MODEL
+  return typeof model === 'string' ? model : callTranscriptionOptions.model
 }
 
 function describeStream(stream: MediaStream | null | undefined) {
@@ -199,10 +198,12 @@ export function useOpenAITranscription(
   const [pendingAssessments, setPendingAssessments] = useState(0)
 
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([])
-  const [interimTranscript, setInterimTranscript] = useState('')
-  const [interimSpeaker, setInterimSpeaker] = useState<
-    'agent' | 'caller' | null
-  >(null)
+  const [partials, setPartials] = useState<TranscriptItem[]>([])
+  // History and extraction still use the latest partial as an activity signal.
+  // The transcript view receives every pending utterance in speech-start order.
+  const { text: interimTranscript, speaker: interimSpeaker } = partials.at(
+    -1,
+  ) ?? { text: '', speaker: null }
 
   const reportStatus = useCallback(
     (status: string) => {
@@ -256,12 +257,7 @@ export function useOpenAITranscription(
               audio: {
                 input: {
                   format: { type: 'audio/pcm', rate: 24000 },
-                  transcription: {
-                    model: aiModels.fileTranscription,
-                    language: 'en',
-                    prompt:
-                      'Billboard, billboard advertising, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, LED, Nutshell, Billboard Source',
-                  },
+                  transcription: callTranscriptionOptions,
                   turn_detection: {
                     type: 'server_vad',
                     threshold: 0.5,
@@ -277,19 +273,35 @@ export function useOpenAITranscription(
         }
 
         dc.onmessage = (event) => {
+          // Keep accepting final turns during hangup drain, but never let an
+          // older call update the current call's display.
           if (capture.closed) return
           try {
             const message = JSON.parse(event.data)
+            const id = `${speaker}:${message.item_id}`
+            if (capture.turns.has(id)) return
             recordCaptureEvent(capture, speaker, message)
             const isCurrent = activeCapture.current === capture
+            const timestamp = capture.starts.get(id) ?? Date.now()
 
             if (
               message.type ===
                 'conversation.item.input_audio_transcription.delta' &&
               isCurrent
             ) {
-              setInterimTranscript((prev) => prev + message.delta)
-              setInterimSpeaker(speaker)
+              capture.starts.set(id, timestamp)
+              setPartials((prev) => [
+                ...prev.filter((item) => item.id !== id),
+                {
+                  id,
+                  text:
+                    (prev.find((item) => item.id === id)?.text ?? '') +
+                    message.delta,
+                  isFinal: false,
+                  timestamp,
+                  speaker,
+                },
+              ])
             }
 
             if (
@@ -306,8 +318,7 @@ export function useOpenAITranscription(
                   finalized,
                 ].sort((a, b) => a.timestamp - b.timestamp),
               )
-              setInterimTranscript('')
-              setInterimSpeaker(null)
+              setPartials((prev) => prev.filter((item) => item.id !== id))
             }
           } catch (error) {
             capture.incomplete = true
@@ -409,8 +420,7 @@ export function useOpenAITranscription(
       if (capture.assessmentsEnabled)
         setPendingAssessments((count) => count + 1)
       setTranscripts([])
-      setInterimTranscript('')
-      setInterimSpeaker(null)
+      setPartials([])
       try {
         reportStatus('Connecting transcription...')
         costLogs.current = []
@@ -463,6 +473,7 @@ export function useOpenAITranscription(
     if (!capture || capture.stopping) return
     capture.stopping = true
     transcriptionGeneration.current += 1
+    setPartials([])
     const endedAt = Date.now()
     const logsToUpdate = costLogs.current
     costLogs.current = []
@@ -519,15 +530,13 @@ export function useOpenAITranscription(
 
     await saving
     if (activeCapture.current === capture) {
-      setInterimTranscript('')
-      setInterimSpeaker(null)
+      setPartials([])
     }
   }, [reportStatus])
 
   const clearTranscripts = useCallback(() => {
     setTranscripts([])
-    setInterimTranscript('')
-    setInterimSpeaker(null)
+    setPartials([])
   }, [])
 
   const addTranscript = useCallback((transcript: TranscriptItem) => {
@@ -537,6 +546,7 @@ export function useOpenAITranscription(
   return {
     isSavingAssessment: pendingAssessments > 0,
     transcripts,
+    partialTranscripts: [...partials].sort((a, b) => a.timestamp - b.timestamp),
     interimTranscript,
     interimSpeaker,
     startTranscription,

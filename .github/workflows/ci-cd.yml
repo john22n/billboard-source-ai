@@ -45,7 +45,10 @@ jobs:
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
       - run: pnpm exec drizzle-kit check
       - run: pnpm test:db
-      - run: pnpm test:db:runtime
+      - name: Verify PostgreSQL runtime with a non-owner role
+        run: pnpm test:db:runtime
+      - name: Rehearse guarded production import on disposable databases
+        run: pnpm test:db:production
 
   verify-dev:
     name: Verify Cloud SQL dev identity (read-only)

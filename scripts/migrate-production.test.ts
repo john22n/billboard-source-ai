@@ -11,6 +11,7 @@ const migration = 'amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const runtime = 'vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const vectorFixture =
   '[' + Array.from({ length: 512 }, (_, i) => (i - 255) / 1024).join(',') + ']'
+const port = 54340
 let directory: string
 let started = false
 const clients: Client[] = []
@@ -19,7 +20,7 @@ let source: Client
 let destination: Client
 
 async function connect(database: string, user = 'postgres') {
-  const client = new Client({ host: directory, database, user })
+  const client = new Client({ host: '127.0.0.1', port, database, user })
   await client.connect()
   clients.push(client)
   return client
@@ -52,7 +53,8 @@ beforeAll(async () => {
       '-l',
       join(directory, 'server.log'),
       '-o',
-      `-h '' -k ${directory}`,
+      // CI checkout paths can exceed PostgreSQL's Unix-socket path limit.
+      `-h 127.0.0.1 -p ${port} -k ''`,
       '-w',
       'start',
     ],

@@ -35,6 +35,24 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
 vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
     transcripts: mocks.transcripts,
+    partialTranscripts: mocks.interimTranscript.trim()
+      ? [
+          {
+            id: 'live-caller',
+            text: mocks.interimTranscript,
+            speaker: 'caller',
+            isFinal: false,
+            timestamp: 1,
+          },
+          {
+            id: 'live-agent',
+            text: 'Which part of Denver?',
+            speaker: 'agent',
+            isFinal: false,
+            timestamp: 2,
+          },
+        ]
+      : [],
     interimTranscript: mocks.interimTranscript,
     interimSpeaker: 'caller',
     clearTranscripts: mocks.clear,
@@ -209,6 +227,8 @@ it('opens the live transcript from the sidebar without clearing the lead or leav
     )!
     expect(panel.textContent).toContain('Looking for billboards.')
     expect(panel.textContent).toContain('Near Denver')
+    expect(panel.textContent).toContain('Which part of Denver?')
+    expect(panel.textContent).toContain('Sales Rep')
     expect(mocks.closeSidebar).toHaveBeenCalledWith(false)
     expect(mocks.closeMobileSidebar).toHaveBeenCalledWith(false)
     await act(async () => {
