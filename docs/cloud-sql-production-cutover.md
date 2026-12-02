@@ -1,20 +1,70 @@
 # Production Cloud SQL cutover
 
-John authorized moving production to Cloud SQL and preparing a safe migration on
-December 1, 2026. This is a single cutover for all users, not a
-pilot. **Production identities are provisioned and the migration identity's SQL
-connection is verified. The approved vector installation and SQL migration grants
-are committed and verified. A full data-copy rehearsal passed and rolled back;
-no application data or schema was retained and production traffic is unchanged.**
+## Recorded production release — December 2, 2026 UTC
 
-**Current owner decision:** use an after-hours cutover after 7 PM Central
-(`America/Chicago`) without a callback buffer. John explicitly accepted brief
-callback interruption and possible missed events, followed by manual
-reconciliation. No callback bucket, storage grants or replay service will be
-provisioned. This acceptance does not waive database integrity checks or authorize
-an immediate deployment or production import.
+**Production is on Cloud SQL for all users.** This release record supersedes the
+historical preparation and rehearsal observations below; it is not a continuous
+health check. John authorized and accepted an after-hours cutover without callback
+buffering, including possible missed events and manual reconciliation.
 
-## Collation-preserving rollback rehearsal passed
+| Item                 | Verified release state                                                                                                                                                                                                  |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Production URL       | https://billboard-source-ai.vercel.app                                                                                                                                                                                  |
+| Merged release       | [PR #168](https://github.com/john22n/billboard-source-ai/pull/168), commit [`c9638bee955aee3411f8e1ce2229eee92d20d728`](https://github.com/john22n/billboard-source-ai/commit/c9638bee955aee3411f8e1ce2229eee92d20d728) |
+| Main deployment      | `dpl_Ey5PLEFhHEGxaS4GaSNucVaW98h6`, READY                                                                                                                                                                               |
+| Database             | `billboard_prod` on `billboard-source-db-prod`, `us-central1`                                                                                                                                                           |
+| Runtime identity     | `vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam`                                                                                                                                                              |
+| Configuration        | `DATABASE_DRIVER=cloudsql`, `CUTOVER_MAINTENANCE=false`                                                                                                                                                                 |
+| Maintenance interval | December 2, 02:49:38.343–02:56:39.220 UTC; December 1, 8:49–8:56 PM Central                                                                                                                                             |
+| Retired source       | Neon `neondb` retained with `ALLOW_CONNECTIONS=false`                                                                                                                                                                   |
+
+The guarded importer at reviewed commit `ca13566388eca20a64e634d3bc606194e0afcaa7`
+returned **`committed-and-verified`**: 32,169 rows across nine tables, full mapped-row
+SHA256 checksums and fresh-connection readback, with schema, migration journal,
+runtime privileges, C.UTF-8 collation and sequence allocations verified. This
+included 14 accounts, 16 passkeys, 30,356 locations and 1,641 leads. Source and
+destination fences were verified before commit. The destination runtime login
+was subsequently re-enabled; the source fence remains in place.
+
+The source backup at
+`gs://billboard-prod-migration-backups-789243463553/neon/20261202T022634084Z.dump`
+(generation `1796178421239914`) was restored into a disposable database and all
+nine tables' counts and full-row digests matched. The restore database was removed.
+Destination backup `1796162400000` succeeded; PITR and deletion protection were
+enabled. No customer dump was stored in the orb. Future recovery must recheck
+backup availability and retention rather than assume these dated backups remain.
+
+Actual Vercel production federation and SQL identity passed. Post-cutover checks
+passed 28 authenticated API reads across all 14 accounts, signed-out rejection,
+passkey-options generation and Playwright-rendered login. Password sign-in and
+physical passkeys were not exercised. [Merged-main CI](https://github.com/john22n/billboard-source-ai/actions/runs/46798895990)
+passed, including guarded dev migrations. At that release, the production-import
+and PostgreSQL-runtime suites were run manually; CI now runs `test:db`,
+`test:db:runtime` and `test:db:production` sequentially on disposable PostgreSQL
+18/pgvector in the migration-test job. Those tests require no live credentials
+and do not perform a shared production migration.
+
+**Rollback boundary has been crossed:** Cloud SQL accepted application writes
+after reopening, including discovery checkpoints. Do not reopen Neon or promote
+the old Neon-only deployment as a rollback. Gate traffic and use a Cloud
+SQL-compatible application rollback, or separately rehearse reverse reconciliation.
+Do not rerun the completed importer against the populated destination.
+
+The overlapping 02:39:38–03:00:45 UTC reconciliation read returned zero visible
+new Nutshell leads and zero Twilio calls; active call/task checks were also empty.
+This is bounded evidence, not proof of vendor completeness or assignment-history
+coverage. [Notification activation and delivery evidence](nutshell-webhook-receiver.md#production-notification-activation--december-2-2026-utc)
+records the subsequent real webhook and durable Clear test. Vendor guarantees and
+native desktop behavior remain separate limitations accepted for this launch.
+
+Detailed metadata and approvals are recorded in the
+[release evidence](https://ampcode.com/artifacts/web-leads-release-readiness-8bc093a1-9f4d-4e95-97fa-8d7aa0ae9dec)
+(Amp workspace access required). Scratch reports under
+`.amp/in/orb-backup/production-iam/` are session-local evidence, not a prerequisite
+for interpreting this runbook. The procedures below describe the completed
+cutover and future recovery planning; they are not authorization to repeat it.
+
+## Historical collation-preserving rollback rehearsal
 
 On December 1, 2026, the successful rehearsal ran from 20:09:51.006 to
 20:13:41.010 UTC (230.004 seconds), copying **32,176 rows** across all nine source
@@ -92,11 +142,8 @@ Working scripts and metadata-only evidence are under
 `.amp/in/orb-backup/production-iam/`: `rehearse.mjs`, `run-live-rehearsal.mjs`,
 `test-rehearsal.mjs`, and `collation-rehearsal-report.json`. These are one-off rehearsal
 tools. The repository importer described below supersedes them for further work;
-no permanent production import has run. Final work still includes
-deployment of the opt-in runtime support and live production identity verification,
-source-to-live-deployment confirmation, backup restore proof, writer freeze and
-the approved after-hours interruption/reconciliation plan, and a final snapshot
-copy with post-commit readback.
+the permanent import and post-commit checks are recorded above. These rehearsal
+results predate that import and must not be mistaken for the current target state.
 
 ## Verified infrastructure and initial source inspection
 
@@ -271,7 +318,8 @@ attended terminal and an approval JSON file with these nonempty evidence referen
 **References are operator attestations, not machine-verified proof.** Do not fill
 them with placeholders or claim that their presence proves a backup, a vendor
 guarantee, or recovery of interrupted callbacks. Store only metadata in this file, never
-credentials or records. These evidence requirements remain incomplete.
+credentials or records. The completed release's evidence is recorded above;
+any future operation requires its own reviewed, current evidence.
 
 After opening its two connections, apply mode prints their backend PIDs and
 waits for the operator to type `APPLY`. Before doing so, a separate administrator
@@ -303,14 +351,15 @@ Never rerun to discover whether COMMIT worked: a populated destination is refuse
 not erased. Treat interruption without a conclusive outcome as uncertain too.
 There is no automatic retry, source write, runtime activation or traffic switch.
 
-## Runtime support is opt-in and not activated
+## Runtime configuration and identity boundaries
 
-The local release supports production through the existing Cloud SQL connector
+The release supports production through the existing Cloud SQL connector
 and federation path. Neon remains the Vercel default when `DATABASE_DRIVER` is
 unset. Explicit Cloud SQL selection requires both `VERCEL_ENV=production` and
 `VERCEL_TARGET_ENV=production`, no custom-environment ID, and a SQL username
 matching the impersonated service account. Direct postgres remains disallowed
-for production. No deployed configuration has changed.
+for production. The recorded production deployment explicitly selects Cloud SQL;
+the Neon code default is not the current production configuration.
 
 Configuration tests cover the default and conflicting environment/identity
 settings. Database initialization/credential-refresh tests accept the configured
