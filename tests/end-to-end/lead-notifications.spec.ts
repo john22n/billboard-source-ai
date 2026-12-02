@@ -1,4 +1,5 @@
 import { SignJWT } from 'jose'
+import { mock } from 'node:test'
 import { expect, test, type BrowserContext } from 'playwright/test'
 import { Pool } from 'pg'
 import { z } from 'zod'
@@ -237,7 +238,14 @@ for (const throttle of ['lead', 'history'] as const)
       )
     try {
       await pool.query('DELETE FROM lead_discovery_state')
-      await processLeadNotifications({ config, fetcher, scheduled: true })
+      // PostgreSQL assigns enqueue timestamps. Due work must not depend on the
+      // application's clock being ahead of the database's higher precision clock.
+      mock.timers.enable({ apis: ['Date'], now: Date.now() - 1000 })
+      try {
+        await processLeadNotifications({ config, fetcher, scheduled: true })
+      } finally {
+        mock.timers.reset()
+      }
       const stoppedAt = throttle === 'lead' ? 2 : 3
       expect(requests).toHaveLength(stoppedAt)
       const saved = (
