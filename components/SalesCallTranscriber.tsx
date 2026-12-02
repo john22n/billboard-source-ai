@@ -1398,8 +1398,10 @@ function TranscriberContent({
 
 export default function SalesCallTranscriber({
   sessionIssuedAt,
+  assessmentsEnabled = false,
 }: {
   sessionIssuedAt: number
+  assessmentsEnabled?: boolean
 }) {
   useMockupSession()
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -1409,6 +1411,7 @@ export default function SalesCallTranscriber({
   const twilio = useTwilioContext()
   const transcription = useOpenAITranscription({
     onStatusChange: twilio.updateStatus,
+    assessmentsEnabled,
   })
   const callSession = useCallSessionProtection(
     sessionIssuedAt,
@@ -1439,6 +1442,7 @@ export default function SalesCallTranscriber({
     sessionIssuedAt,
     callSession.hasActiveCall ||
       callSession.hasPendingSubmission ||
+      transcription.isSavingAssessment ||
       nutshell.isSubmittingNutshell,
   )
   const isProcessing = isTranscriberProcessing(

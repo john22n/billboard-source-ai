@@ -1,5 +1,6 @@
 import { InferSelectModel, sql } from 'drizzle-orm'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
+import type { CallAssessment, CallTranscript } from '@/lib/call-assessment'
 import {
   pgTable,
   serial,
@@ -351,3 +352,38 @@ export const reportedIssues = pgTable(
 )
 
 export type ReportedIssue = InferSelectModel<typeof reportedIssues>
+
+export const callAssessments = pgTable(
+  'call_assessments',
+  {
+    callSid: varchar('call_sid', { length: 34 }).primaryKey(),
+    userId: varchar('user_id', { length: 21 })
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }).notNull(),
+    transcript: jsonb('transcript').$type<CallTranscript>().notNull(),
+    rubricVersion: text('rubric_version').notNull(),
+    model: text('model').notNull(),
+    status: text('status').notNull().default('pending'),
+    assessment: jsonb('assessment').$type<CallAssessment>(),
+    reason: text('reason'),
+    attempts: integer('attempts').notNull().default(0),
+    leaseToken: text('lease_token'),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    assessedAt: timestamp('assessed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('call_assessments_user_date_idx').on(table.userId, table.startedAt),
+    index('call_assessments_queue_idx').on(table.status, table.nextAttemptAt),
+    check(
+      'call_assessments_status_check',
+      sql`${table.status} IN ('pending', 'processing', 'completed', 'failed', 'not_assessable')`,
+    ),
+  ],
+)

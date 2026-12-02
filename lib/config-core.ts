@@ -166,6 +166,9 @@ export interface ServerConfig {
     requireApiKey: () => string
     webhookSecret: string | null
   }
+  callAssessments: {
+    enabled: boolean
+  }
   leadNotifications: {
     inboxEnabled: boolean
     enabled: boolean
@@ -706,6 +709,11 @@ export function createServerConfig(env: EnvSource): ServerConfig {
     email,
     voicemail,
     nutshell,
+    callAssessments: {
+      get enabled() {
+        return optionalString(env, 'CALL_ASSESSMENTS_ENABLED') === 'true'
+      },
+    },
     leadNotifications: {
       get discoveryEnabled() {
         return (

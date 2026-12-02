@@ -13,15 +13,25 @@ import {
   it,
   vi,
 } from 'vitest'
-import { nutshellLeads, user } from '@/db/schema'
+import { callAssessments, nutshellLeads, openaiLogs, user } from '@/db/schema'
 
+const model = vi.hoisted(() => ({ parse: vi.fn() }))
+vi.mock('openai', () => ({
+  default: class {
+    chat = { completions: { parse: model.parse } }
+  },
+}))
+
+vi.mock('server-only', () => ({}))
 vi.mock('@/db', () => ({ getDb: async () => database }))
 vi.mock('@/lib/auth', () => ({
   getSession: async () => ({ role: 'admin', userId: 'rep' }),
 }))
 vi.mock('@/lib/config', () => ({
   serverConfig: {
+    callAssessments: { enabled: true },
     nutshell: { requireApiKey: () => 'test-only' },
+    openai: { requireApiKey: () => 'test-only' },
     cron: { secret: 'test-cron-secret' },
   },
   isMissingConfig: () => false,
@@ -67,7 +77,12 @@ beforeAll(async () => {
   database = drizzle(pool)
   for (const statement of await generateMigration(
     generateDrizzleJson({}),
-    generateDrizzleJson({ user, nutshellLeads }),
+    generateDrizzleJson({
+      user,
+      nutshellLeads,
+      callAssessments,
+      openaiLogs,
+    }),
   ))
     await pool.query(statement)
 }, 30_000)
@@ -75,6 +90,164 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (enabled) await pool.query('TRUNCATE nutshell_leads, "User" CASCADE')
 })
+
+it.runIf(enabled)(
+  'retries invalid model output and persists the scored profile and coaching for its user',
+  async () => {
+    const { processCallAssessments } = await import('./call-assessment-worker')
+    const { saveCallAssessment, getCallAssessment } =
+      await import('./call-assessment-store')
+    await database.insert(user).values({ id: 'rep', email: 'rep@example.test' })
+    const callSid = `CA${'3'.repeat(32)}`
+    await saveCallAssessment({
+      callSid,
+      userId: 'rep',
+      startedAt: new Date(),
+      endedAt: new Date(),
+      transcript: {
+        turns: [
+          { id: '1', speaker: 'caller', text: 'When will you update me?' },
+          { id: '2', speaker: 'agent', text: 'When I hear back.' },
+        ],
+        incomplete: false,
+      },
+    })
+    model.parse.mockResolvedValueOnce({
+      model: 'gpt-5.4-2026-03-05',
+      choices: [{ message: { parsed: { invalid: true } } }],
+    })
+    expect(await processCallAssessments(callSid)).toBe(0)
+    expect((await getCallAssessment('rep', callSid))?.status).toBe('pending')
+    expect((await getCallAssessment('rep', callSid))?.model).toBe(
+      'gpt-5.4-2026-03-05',
+    )
+    expect((await getCallAssessment('rep', callSid))?.assessment).toBeNull()
+    // Move retry time, not application state, to exercise the durable retry path.
+    await pool.query(
+      "UPDATE call_assessments SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE call_sid = $1",
+      [callSid],
+    )
+    const na = {
+      anchor: 'not_applicable',
+      explanation: 'Outside the narrow inquiry.',
+      evidence: [],
+    }
+    model.parse.mockResolvedValueOnce({
+      model: 'gpt-5.4-2026-03-05',
+      choices: [
+        {
+          message: {
+            parsed: {
+              callPurpose: 'initial_inquiry',
+              inquiryScope: 'specific_board',
+              assessable: true,
+              reason: null,
+              limitations: ['Short inquiry'],
+              dimensions: {
+                purposeLocation: na,
+                feasibilityApproval: na,
+                costsTradeoffs: na,
+                inventoryConstraints: na,
+                nextStep: {
+                  anchor: 'incomplete_handoff',
+                  explanation: 'No update deadline.',
+                  evidence: [{ turnId: '2' }],
+                },
+              },
+              strength: null,
+              recommendations: [
+                {
+                  focus: 'agree_follow_up',
+                  evidence: [{ turnId: '2' }],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    })
+    expect(await processCallAssessments(callSid)).toBe(1)
+    const saved = await getCallAssessment('rep', callSid)
+    expect(saved?.status).toBe('completed')
+    expect(saved?.assessment?.dimensions.nextStep.score).toBe(1)
+    expect(saved?.assessment?.dimensions.costsTradeoffs.score).toBeNull()
+    expect(saved?.assessment?.recommendations[0].text).toBe(
+      'Preserve any agreed update window, establish one if missing, and confirm what happens after the customer receives the options.',
+    )
+    expect(saved?.assessment?.recommendations[0].evidence).toEqual([
+      { turnId: '2', quote: 'When I hear back.' },
+    ])
+    expect(saved?.rubricVersion).toBe('initial-call-v4')
+    expect(saved?.model).toBe('gpt-5.4-2026-03-05')
+    expect(saved?.assessedAt).toBeInstanceOf(Date)
+    expect(saved?.attempts).toBe(2)
+    expect(await processCallAssessments(callSid)).toBe(0)
+  },
+)
+
+it.runIf(enabled)(
+  'persists independent calls per user, deduplicates retries, and fences concurrent assessment workers',
+  async () => {
+    const modulePath = './call-assessment-store'
+    const {
+      saveCallAssessment,
+      getCallAssessment,
+      claimCallAssessment,
+      finishCallAssessment,
+    } = await import(modulePath)
+    await database.insert(user).values([
+      { id: 'rep', email: 'rep@example.test' },
+      { id: 'other', email: 'other@example.test' },
+    ])
+    const input = {
+      callSid: `CA${'1'.repeat(32)}`,
+      userId: 'rep',
+      startedAt: new Date(),
+      endedAt: new Date(),
+      transcript: {
+        turns: [{ id: 'a', speaker: 'caller', text: 'A billboard please' }],
+        incomplete: false,
+      },
+    }
+    await Promise.all([saveCallAssessment(input), saveCallAssessment(input)])
+    await saveCallAssessment({ ...input, callSid: `CA${'2'.repeat(32)}` })
+    expect(await getCallAssessment('other', input.callSid)).toBeNull()
+    expect(
+      (await getCallAssessment('rep', input.callSid)).transcript.turns[0].text,
+    ).toBe('A billboard please')
+    const claims = await Promise.all([
+      claimCallAssessment(input.callSid),
+      claimCallAssessment(input.callSid),
+    ])
+    expect(claims.filter(Boolean)).toHaveLength(1)
+    const claim = claims.find(Boolean)
+    expect(
+      await finishCallAssessment(
+        { ...claim, leaseToken: 'stale' },
+        {
+          status: 'not_assessable',
+          assessment: null,
+          reason: 'Both speakers must be captured.',
+        },
+      ),
+    ).toBe(false)
+    expect(
+      await finishCallAssessment(claim, {
+        status: 'not_assessable',
+        assessment: null,
+        reason: 'Both speakers must be captured.',
+      }),
+    ).toBe(true)
+    await saveCallAssessment(input)
+    expect((await getCallAssessment('rep', input.callSid)).status).toBe(
+      'not_assessable',
+    )
+    expect(await claimCallAssessment(input.callSid)).toBeNull()
+    expect((await getCallAssessment('rep', `CA${'2'.repeat(32)}`)).status).toBe(
+      'pending',
+    )
+  },
+)
 
 afterEach(() => {
   vi.restoreAllMocks()

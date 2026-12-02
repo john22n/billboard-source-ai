@@ -8,6 +8,7 @@ export const aiModels = {
   // Extraction, summaries, location lookup, diagnostics, and voice text/chat.
   text: 'gpt-4o-mini',
   salesAnalysis: 'gpt-4o',
+  callAssessment: 'gpt-5.4-2026-03-05',
   // Mockup chat, PDF search, and vision-based artwork cropping.
   mockup: 'gpt-5.4-mini',
   image: 'gpt-image-2.5-sunburst',
