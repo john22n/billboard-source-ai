@@ -7,6 +7,13 @@ connection is verified. The approved vector installation and SQL migration grant
 are committed and verified. A full data-copy rehearsal passed and rolled back;
 no application data or schema was retained and production traffic is unchanged.**
 
+**Current owner decision:** use an after-hours cutover after 7 PM Central
+(`America/Chicago`) without a callback buffer. John explicitly accepted brief
+callback interruption and possible missed events, followed by manual
+reconciliation. No callback bucket, storage grants or replay service will be
+provisioned. This acceptance does not waive database integrity checks or authorize
+an immediate deployment or production import.
+
 ## Collation-preserving rollback rehearsal passed
 
 On December 1, 2026, the successful rehearsal ran from 20:09:51.006 to
@@ -88,7 +95,8 @@ tools. The repository importer described below supersedes them for further work;
 no permanent production import has run. Final work still includes
 deployment of the opt-in runtime support and live production identity verification,
 source-to-live-deployment confirmation, backup restore proof, writer freeze and
-callback preservation, and a final snapshot copy with post-commit readback.
+the approved after-hours interruption/reconciliation plan, and a final snapshot
+copy with post-commit readback.
 
 ## Verified infrastructure and initial source inspection
 
@@ -254,12 +262,15 @@ attended terminal and an approval JSON file with these nonempty evidence referen
 - `sourceConfigurationEvidence`: match the pinned source against the live app.
 - `sourceBackup`, `destinationBackup`: recoverable backup identifiers.
 - `restoreEvidence`: actual restore verification, not just backup status.
-- `callbackPreservationEvidence`: tested buffering/replay or verified sender pause.
+- `callbackInterruptionAccepted`: literal `true`, recording the approved risk of
+  interrupted callbacks and potentially unrecoverable events without buffering.
+- `callbackReconciliationPlan`: reference to the operator, planned after-hours
+  window, and post-cutover Nutshell/Twilio review procedure below.
 - `runtimeIdentityEvidence`: actual Vercel production IAM/SQL verification.
 
 **References are operator attestations, not machine-verified proof.** Do not fill
 them with placeholders or claim that their presence proves a backup, a vendor
-guarantee, or callback preservation. Store only metadata in this file, never
+guarantee, or recovery of interrupted callbacks. Store only metadata in this file, never
 credentials or records. These evidence requirements remain incomplete.
 
 After opening its two connections, apply mode prints their backend PIDs and
@@ -323,11 +334,12 @@ Use the normal branch/PR path; never commit or push directly to `main`.
 
 ## Freeze all writers, then perform one final copy
 
-Schedule the maintenance interval after measuring rehearsal duration; do not
-promise a duration before measurement. The importer now enforces preconditions
-for persistent database fences. The application maintenance gate and independent
-callback capture/replay code are prepared locally, but are not deployed or
-provisioned. Verify the controls below before live cutover.
+Plan the window after 7 PM Central and use measured rehearsal duration rather
+than promising an untested outage length. Confirm human users and active calls
+are clear: the nightly job sets human TaskRouter workers offline, excludes the
+voicemail worker, and does not revoke every app session. App logout uses a
+ten-hour session lifetime. The maintenance gate and persistent database fences
+remain required; no buffer or replay infrastructure is part of this release.
 
 1. Take and verify recoverable backups of both source and any existing destination
    data. Record backup identifiers, restore procedure and measured rehearsal results.
@@ -336,150 +348,87 @@ provisioned. Verify the controls below before live cutover.
    in-flight work. Inspect database sessions and use verified database permissions
    or equivalent enforcement so old clients cannot keep writing after the freeze.
    A new environment variable alone does not stop already-running deployments.
-3. Preserve incoming callbacks in a tested durable buffer with replay/deduplication,
-   or pause the sender using a verified retention/replay procedure. A 200 response
-   without durable storage loses data; a 503 response alone does not prove vendor
-   retry. If callbacks cannot be preserved, stop before the freeze and resolve that
-   gap. Best-effort discovery does not prove coverage of all missed events.
+3. Record the maintenance start time, approving owner, reconciliation operator
+   and accepted interruption risk. Return 503 to incoming callbacks during the
+   window; do not acknowledge receipt or claim buffering. Calls and web events
+   can still arrive after hours. Vendor retries and complete recovery are not
+   guaranteed, and some missed events may be unrecoverable. This is the owner's
+   accepted tradeoff, not a callback-preservation gate requiring new infrastructure.
 4. Under the enforced freeze, take the final consistent source snapshot and copy
    with the reviewed runner. Verify full mapped counts/checksums, sequences, schema,
    permissions and journal through a fresh connection. Fail closed on mismatch.
-5. Deploy the exact tested release with the production Cloud SQL configuration
-   while traffic remains gated. Confirm server-side database identity and IAM login,
-   authentication for existing accounts/passkeys, access isolation, and reads.
-   Track any synthetic smoke-test writes explicitly; do not create live leads
-   or send user notifications merely to test connectivity.
-6. Once smoke checks pass, open traffic for **all users**, resume jobs and replay
-   buffered callbacks with idempotency checks. Keep the retired Neon writers
-   fenced. Reload clients before enabling discovery so recovered backlog remains
-   silent. Keep the launch cutoff fixed and preserve Clear state.
+5. Keep the public production alias in maintenance. Use an access-restricted
+   release deployment with maintenance off for application smoke checks; the
+   maintenance proxy itself has no operator bypass. Verify deployment protection
+   before enabling the target runtime login. Confirm server-side database identity
+   and IAM login, authentication for existing accounts/passkeys, access isolation,
+   and reads. Authentication may write session state: record the first target write
+   as the rollback boundary even before reopening. Do not create live leads or
+   send user notifications merely to test connectivity.
+6. Once smoke checks pass, open traffic for **all users**, resume jobs and record
+   the maintenance end time. Review Nutshell and Twilio activity for the interrupted
+   window using the procedure below. Keep the retired Neon writers fenced. Reload
+   clients before enabling discovery so recovered backlog remains silent. Keep
+   the launch cutoff fixed and preserve Clear state.
 
 Record the first accepted production write to Cloud SQL. That is the rollback
 boundary; it is more important than the deployment's READY timestamp.
 
-## Maintenance and independent callback preservation
+## After-hours maintenance without a callback buffer
 
 `CUTOVER_MAINTENANCE=true` enables the root Next.js proxy for all paths, including
-pages, server actions, API mutations, cron and static assets. Ordinary requests
+pages, server actions, API mutations, callbacks, cron and static assets. All requests
 receive a non-cacheable 503 and Retry-After. An unset/empty value or `false` retains
 normal behavior; an unrecognized nonempty value fails closed. There is no user
 or arbitrary-header bypass. This gate does not stop older deployments, already
 running handlers or existing streams; the database fences remain mandatory.
-The proxy buffer limit preserves the existing 35 MB action limit; callback bodies
-are independently limited to 1 MiB.
+The Next.js request-body buffer limit remains 35 MB to preserve existing upload
+behavior when maintenance is off; it is not durable callback storage. The former
+Cloud Storage capture code and operator replay endpoint have been removed.
+No bucket, new IAM grants, replay secret or run-ID configuration is required.
 
-Known callback paths authenticate without opening either SQL database:
+Keep the window short and staffed by the cutover operator. Schedule it after
+7 PM Central, but verify the actual date/window and staff availability before
+starting; this document does not create a schedule. Verify no active calls or
+user work remain, including voicemail/AI calls, rather than treating workers'
+offline status as proof that integrations stopped. Unexpected active work means
+wait or obtain a specific decision before interrupting it. Incoming calls during
+the approved window can fail; uninterrupted call handling is not promised.
 
-- Nutshell uses the existing bearer token and validates the complete batch before
-  capture. Only event/lead identifiers are stored, not embedded customer records.
-- Twilio validates the signature against the original request URL and form body.
-  Captures retain the form body and recognized operational query fields, but not
-  authorization headers or protection-bypass query credentials. These objects
-  contain sensitive caller/transcription information and require restricted access.
-- A successful capture is a create-only Cloud Storage object followed by a
-  checksum-validated readback. A duplicate is acknowledged only after verifying
-  the existing object. Storage, identity or integrity failures are not acknowledged.
-  No local disk, application table, in-memory queue or background promise is the
-  durable source of truth. A failed response still does not prove sender retry.
-- Asynchronous Twilio callbacks receive 204 after capture. TwiML/TaskRouter
-  call-control requests are captured but return 503: storage cannot answer a
-  real-time routing instruction. **Drain active calls and establish a separately
-  tested, database-independent inbound fallback before activation.** This code
-  does not provide a voicemail/call-routing fallback or guarantee uninterrupted calls.
+### Manual reconciliation after reopening
 
-### Provisioning and live evidence still required
+Record start/end timestamps in UTC and Central time. The named operator reviews
+Nutshell leads created or assigned during that interval, with overlap on both
+sides, and Twilio call/task/recording activity and delivery errors for the same
+interval. Check all visible pages and unresolved work, not only current owners.
+Compare known eligible leads with pending, delivered and cleared app state;
+missing cards may already have been cleared. Notify the correct representative
+or supervisor through the approved internal channel for leads needing attention.
+Do not guess original ownership, reset Clear, manufacture events or blindly
+replay Twilio actions. Record discrepancies, follow-up owners and outcomes in
+the restricted cutover log; repeat the review at the next staffed opening.
 
-Prepare the dedicated private bucket
-`billboard-prod-cutover-callbacks-789243463553` in the same GCP project, with uniform
-bucket-level access, enforced public-access prevention and versioning. Do not
-enable automatic expiry while reconciliation is outstanding. Choose and approve
-the sensitive-data retention period; delete only after reconciliation and the
-approved retention period, with a separately authorized operator identity.
+Best-effort discovery and vendor retries may recover some events, but neither
+they nor manual review prove completeness. Retention, visibility and quota
+guarantees remain unresolved. The owner explicitly accepts this residual risk
+for the after-hours window. Watch for failures outside that window; accepted
+maintenance downtime does not excuse ongoing failures after reopening.
 
-The code reuses the already-provisioned production service account
-`vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com`
-with storage-scoped tokens, not SQL credentials. Add only bucket-scoped Object
-Creator and Object Viewer permissions; do not add delete/overwrite, project
-administration or general storage administration. Existing SQL grants and
-production-only Vercel federation remain unchanged. SQL `NOLOGIN` does not
-disable GCP token exchange; verify storage access while SQL is fenced.
-The client independently verifies the existing owner/project and production
-claims; preview/staging/custom environments are refused. Do not broaden dev
-identities. No new service account, pool or key file is needed. The bucket and
-storage grants have not been provisioned by this code change.
-
-Use one unique `CUTOVER_RUN_ID` (1–80 ASCII letters/digits/hyphens, starting with a
-letter/digit), retained across both maintenance deployments and any retries.
-Objects live under `cutover/<run>/captures/<sha256>.json`; receipts are separate
-`replayed` objects. Never change the run ID to conceal an outstanding backlog.
-Verify actual Vercel token exchange, create/read/list, denied overwrite/delete,
-denied preview access and synthetic callback capture under the deployed URL
-before fencing SQL. A local simulated storage transport does not prove bucket
-IAM, cloud durability, ingress availability or Vercel signature URL fidelity.
-
-### Explicit replay and reconciliation
-
-Keep maintenance enabled after the final import and target readback. After
-explicitly authorizing destination writes, enable the target runtime login and
-set `CUTOVER_REPLAY_ENABLED=true` with a new server-only `CUTOVER_REPLAY_SECRET`
-of at least 32 characters. This is a restricted operator credential, not a user
-session or the webhook secret. Retire it after reconciliation. Deploying these
-settings does not authorize using the endpoint without the cutover approval.
-
-With `Authorization: Bearer <operator-secret>`, GET `/api/admin/cutover/replay`
-lists at most 100 capture IDs and an optional `nextPageToken`. Pass that token as
-`pageToken` until exhausted. POST the same path with `id=<capture-id>` to replay
-one selected object. Never put the operator secret in a query or logs.
-
-Replay checks the exact Cloud SQL instance/configuration and the actual SQL
-database/user before inserting. Neon and arbitrary destinations are refused.
-Nutshell references insert atomically with `ON CONFLICT DO NOTHING`; existing
-processed rows, attempt counts, notifications and Clear state are untouched.
-New rows use the existing silent recovery path (`origin=discovery`) and the
-original vendor event ID. No hydration, external email or desktop alert is sent
-by replay. A receipt is written only after SQL succeeds. If SQL succeeds but the
-receipt response is lost, retrying the same capture is safe; neither captures
-nor SQL rows are deleted. Retained capture IDs may be listed again after replay.
-
-Twilio returns `manual-review-required` without replaying actions or marking the
-capture complete. Review captured event timestamps/IDs against current Twilio
-call, recording and task state; explicitly reconcile missed counters, worker
-state or email work. Do not replay old routing instructions, worker-state updates
-or side effects merely in timestamp order. Record each reviewed capture and
-resolution in the restricted cutover log. Outstanding Twilio captures are an
-open reconciliation requirement, not successful automated recovery.
-
-During maintenance, watch callback 5xx/401/403 rates, capture timestamps/counts,
-oldest unreconciled capture and replay failures. Any authenticated capture failure
-or call-control request is a stop/investigate signal; preserve evidence and do
-not assume the sender will retry. Confirm intake with an approved synthetic
-callback after each deployment. Drain/retire old maintenance deployments, then
-repeat a complete listing from the beginning: arrivals during paginated scans
-may precede an earlier cursor. Reopen traffic only after reconciling the final
-inventory or recording an explicitly approved remaining backlog and operator.
-Callback monitoring/alert delivery is an operational requirement, not provisioned
-by this code. The unresolved vendor guarantees remain unresolved.
-
-Local checks: `BILLBOARD_CUTOVER_TEST=1 pnpm exec vitest run proxy.test.ts
-lib/cutover/callbacks.test.ts` with PostgreSQL tools on PATH. The HTTP boundary
-tests include blocked mutations/cron, scoped operator access and Neon refusal.
-The capture/replay tests replace the external object-storage transport and use
-real disposable PostgreSQL for interrupted/concurrent replay and preserved
-processed/Clear state. They do not contact production or prove live cloud IAM.
+Local maintenance checks: `pnpm exec vitest run proxy.test.ts`. The regression
+checks include callback rejection and refusal of former replay credentials.
 
 ## Rollback changes after the first Cloud SQL write
 
 Before accepting new destination writes, a failed validation can return to the
 unchanged Neon source: gate traffic, restore the known Neon deployment/config,
-confirm identity and remove the source write fence. The prepared replay endpoint
-intentionally refuses Neon; the inspected Neon source has no webhook inbox.
-Retain the callback buffer for manual reconciliation or a later approved Cloud
-SQL retry, rather than claiming automatic replay into the old deployment.
+confirm identity and remove the source write fence. Record the interruption
+window and perform the same manual Nutshell/Twilio reconciliation after rollback.
+There is no buffered-event replay into either deployment.
 Retain failed destination evidence; do not drop databases.
 
 After new production writes reach Cloud SQL, **do not simply switch back to Neon**.
 That would lose new data and resurrect old acknowledgment/inbox state. Gate
-traffic again, preserve callbacks and both database states, and prefer a compatible
+traffic again, record the further callback interruption, preserve both database states, and prefer a compatible
 application rollback that still uses Cloud SQL. The old Neon-only deployment is
 not such a rollback. A database rollback requires a rehearsed reverse reconciliation
 of inserts, updates, deletes, sequences and journal compatibility before reopening.
@@ -489,7 +438,7 @@ writes. PITR is disaster recovery, not an automatic cross-platform merge.
 ## Release evidence and stop conditions
 
 Stop on mismatched identity, schema/journal drift, unexplained destination data,
-checksum differences, unpreserved callbacks, failed production token exchange,
+checksum differences, failed production token exchange,
 cross-user visibility, lost Clear state or application write errors. Keep the
 database move distinct from the unresolved Chrome background/click-through and
 Nutshell completeness/visibility/retention/quota guarantees.
@@ -502,6 +451,7 @@ isolation failure requires immediately gating traffic; repeated connector failur
 require maintenance and diagnosis, not a blind switch to stale Neon.
 
 Completion requires a recorded release SHA/deployment, verified database identity,
-source/target inventory and checksums, backup/restore evidence, freeze/replay
-evidence, smoke-test results and the rollback boundary. None is replaced by a
+source/target inventory and checksums, backup/restore evidence, write-fence
+evidence, callback-risk acceptance and reconciliation records, smoke-test results
+and the rollback boundary. None is replaced by a
 RUNNABLE instance or passing local tests.

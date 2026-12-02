@@ -111,7 +111,8 @@ function approvedMode(args) {
       sourceBackup: reference,
       destinationBackup: reference,
       restoreEvidence: reference,
-      callbackPreservationEvidence: reference,
+      callbackInterruptionAccepted: z.literal(true),
+      callbackReconciliationPlan: reference,
       runtimeIdentityEvidence: reference,
     })
     .strict()
@@ -146,7 +147,7 @@ async function confirmFences(source, destination) {
     `Source importer PID ${sourcePid}; destination importer PID ${targetPid}.`,
   )
   console.error(
-    'Keep these sessions. Using separate administrator connections, fence neondb connections, drain other sessions, and disable the destination runtime login. Keep maintenance and callback preservation active.',
+    'Keep these sessions. Using separate administrator connections, fence neondb connections, drain other sessions, and disable the destination runtime login. Keep after-hours maintenance active; callbacks are interrupted without buffering under the reviewed risk acceptance.',
   )
   const terminal = createInterface({
     input: process.stdin,
