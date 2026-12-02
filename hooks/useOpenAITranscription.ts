@@ -3,8 +3,7 @@
 import { useRef, useState, useCallback } from 'react'
 import { Call } from '@twilio/voice-sdk'
 import type { TranscriptItem } from '@/types/sales-call'
-import { REALTIME_TRANSCRIPTION_MODEL } from '@/lib/openai-pricing'
-import { aiModels } from '@/lib/ai-models'
+import { callTranscriptionOptions } from '@/lib/call-transcription'
 
 interface UseOpenAITranscriptionOptions {
   onStatusChange?: (status: string) => void
@@ -46,7 +45,7 @@ async function fetchTranscriptionToken(
 }
 
 function getTokenModel(model: unknown) {
-  return typeof model === 'string' ? model : REALTIME_TRANSCRIPTION_MODEL
+  return typeof model === 'string' ? model : callTranscriptionOptions.model
 }
 
 function describeStream(stream: MediaStream | null | undefined) {
@@ -83,10 +82,12 @@ export function useOpenAITranscription(
   const transcriptionGeneration = useRef(0)
 
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([])
-  const [interimTranscript, setInterimTranscript] = useState('')
-  const [interimSpeaker, setInterimSpeaker] = useState<
-    'agent' | 'caller' | null
-  >(null)
+  const [partials, setPartials] = useState<TranscriptItem[]>([])
+  // History and extraction still use the latest partial as an activity signal.
+  // The transcript view receives every pending utterance in speech-start order.
+  const interim = partials.at(-1)
+  const interimTranscript = interim?.text ?? ''
+  const interimSpeaker = interim?.speaker ?? null
 
   const reportStatus = useCallback(
     (status: string) => {
@@ -100,7 +101,10 @@ export function useOpenAITranscription(
       stream: MediaStream,
       speaker: 'agent' | 'caller',
       ephemeralKey: string,
+      generation: number,
     ): Promise<TranscriptionSession | null> => {
+      const startedAt = new Map<string, number>()
+      const completed = new Set<string>()
       try {
         const pc = new RTCPeerConnection()
         const audioTrack = stream.getAudioTracks()[0]
@@ -125,12 +129,7 @@ export function useOpenAITranscription(
               audio: {
                 input: {
                   format: { type: 'audio/pcm', rate: 24000 },
-                  transcription: {
-                    model: aiModels.fileTranscription,
-                    language: 'en',
-                    prompt:
-                      'Billboard, billboard advertising, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, LED, Nutshell, Billboard Source',
-                  },
+                  transcription: callTranscriptionOptions,
                   turn_detection: {
                     type: 'server_vad',
                     threshold: 0.5,
@@ -146,31 +145,57 @@ export function useOpenAITranscription(
         }
 
         dc.onmessage = (event) => {
+          if (generation !== transcriptionGeneration.current) return
           try {
             const message = JSON.parse(event.data)
+            const id = `${generation}:${speaker}:${message.item_id}`
+            if (completed.has(id)) return
+            const timestamp = startedAt.get(id) ?? Date.now()
+
+            if (message.type === 'input_audio_buffer.speech_started') {
+              // The two sessions have separate audio clocks. Use the local
+              // speech-start notification time, not completion arrival time.
+              startedAt.set(id, timestamp)
+            }
 
             if (
               message.type ===
               'conversation.item.input_audio_transcription.delta'
             ) {
-              setInterimTranscript((prev) => prev + message.delta)
-              setInterimSpeaker(speaker)
+              startedAt.set(id, timestamp)
+              setPartials((prev) => [
+                ...prev.filter((item) => item.id !== id),
+                {
+                  id,
+                  text:
+                    (prev.find((item) => item.id === id)?.text ?? '') +
+                    message.delta,
+                  isFinal: false,
+                  timestamp,
+                  speaker,
+                },
+              ])
             }
 
             if (
               message.type ===
               'conversation.item.input_audio_transcription.completed'
             ) {
+              completed.add(id)
               const newTranscript: TranscriptItem = {
-                id: message.item_id,
+                id,
                 text: message.transcript,
                 isFinal: true,
-                timestamp: Date.now(),
+                timestamp,
                 speaker,
               }
-              setTranscripts((prev) => [...prev, newTranscript])
-              setInterimTranscript('')
-              setInterimSpeaker(null)
+              startedAt.delete(id)
+              setTranscripts((prev) =>
+                [...prev, newTranscript].sort(
+                  (a, b) => a.timestamp - b.timestamp,
+                ),
+              )
+              setPartials((prev) => prev.filter((item) => item.id !== id))
             }
 
             if (message.type === 'error') {
@@ -222,15 +247,18 @@ export function useOpenAITranscription(
     async (
       stream: MediaStream,
       speaker: 'agent' | 'caller',
+      generation: number,
     ): Promise<TranscriptionSession | null> => {
+      if (generation !== transcriptionGeneration.current) return null
       reportStatus(`Fetching OpenAI token for ${speaker}...`)
       const token = await fetchTranscriptionToken(speaker)
-      if (!token) return null
+      if (!token || generation !== transcriptionGeneration.current) return null
 
       const transcriptionSession = await createTranscriptionSession(
         stream,
         speaker,
         token.value,
+        generation,
       )
 
       if (transcriptionSession && typeof token.logId === 'number') {
@@ -264,7 +292,8 @@ export function useOpenAITranscription(
             { stream: remoteStream, speaker: 'caller' },
             { stream: localStream, speaker: 'agent' },
           ],
-          createTrackedTranscriptionSession,
+          (stream, speaker) =>
+            createTrackedTranscriptionSession(stream, speaker, generation),
         )
 
         // A short-lived Twilio leg can disconnect while token/session setup is
@@ -291,6 +320,7 @@ export function useOpenAITranscription(
 
   const stopTranscription = useCallback(async () => {
     transcriptionGeneration.current += 1
+    setPartials([])
     const endedAt = Date.now()
     const logsToUpdate = costLogs.current
     costLogs.current = []
@@ -335,15 +365,11 @@ export function useOpenAITranscription(
         console.error('Cost error:', error)
       }
     }
-
-    setInterimTranscript('')
-    setInterimSpeaker(null)
   }, [])
 
   const clearTranscripts = useCallback(() => {
     setTranscripts([])
-    setInterimTranscript('')
-    setInterimSpeaker(null)
+    setPartials([])
   }, [])
 
   const addTranscript = useCallback((transcript: TranscriptItem) => {
@@ -352,6 +378,7 @@ export function useOpenAITranscription(
 
   return {
     transcripts,
+    partialTranscripts: [...partials].sort((a, b) => a.timestamp - b.timestamp),
     interimTranscript,
     interimSpeaker,
     startTranscription,

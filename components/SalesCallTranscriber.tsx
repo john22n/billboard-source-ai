@@ -538,8 +538,7 @@ type TabbedBodyProps = {
   onClearAll: () => void
   currentMarketLocation: MarketLocation
   scrollRef: React.RefObject<HTMLDivElement | null>
-  interimTranscript: TranscriptionState['interimTranscript']
-  interimSpeaker: TranscriptionState['interimSpeaker']
+  partialTranscripts: TranscriptionState['partialTranscripts']
   twilioReady: boolean
 }
 
@@ -693,8 +692,7 @@ function TabbedBody(props: TabbedBodyProps) {
     onClearAll,
     currentMarketLocation,
     scrollRef,
-    interimTranscript,
-    interimSpeaker,
+    partialTranscripts,
     twilioReady,
   } = props
   return (
@@ -912,8 +910,7 @@ function TabbedBody(props: TabbedBodyProps) {
               key={`transcript-${resetTrigger}`}
               ref={scrollRef}
               transcripts={transcripts}
-              interimTranscript={interimTranscript}
-              interimSpeaker={interimSpeaker}
+              partialTranscripts={partialTranscripts}
               twilioReady={twilioReady}
             />
           </div>
@@ -1386,8 +1383,7 @@ function TranscriberContent({
             onClearAll={nutshell.clearAllWithValidation}
             currentMarketLocation={currentMarketLocation}
             scrollRef={scrollRef}
-            interimTranscript={transcription.interimTranscript}
-            interimSpeaker={transcription.interimSpeaker}
+            partialTranscripts={transcription.partialTranscripts}
             twilioReady={twilio.twilioReady}
           />
         </Card>
