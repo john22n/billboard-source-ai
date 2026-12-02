@@ -7,6 +7,130 @@ import {
 } from './config-core'
 
 describe('server config', () => {
+  it('requires explicit discovery enablement and all processing prerequisites', () => {
+    const env = {
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-11-09T00:00:00Z',
+      NUTSHELL_API_KEY: 'test',
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'rep@example.test',
+    }
+    expect(createServerConfig(env).leadNotifications.discoveryEnabled).toBe(
+      false,
+    )
+    expect(
+      createServerConfig({
+        ...env,
+        LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true',
+      }).leadNotifications.discoveryEnabled,
+    ).toBe(true)
+    expect(
+      createServerConfig({ LEAD_NOTIFICATIONS_DISCOVERY_ENABLED: 'true' })
+        .leadNotifications.discoveryEnabled,
+    ).toBe(false)
+  })
+
+  it('limits SSE to explicitly enabled preview recipients or isolated local fixtures', () => {
+    const env = {
+      VERCEL_ENV: 'preview',
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_SSE_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: ' Sky@BillboardSource.com ',
+    }
+    const eligible = (
+      overrides = {},
+      email = 'sky@billboardsource.com',
+      local = false,
+    ) =>
+      createServerConfig({ ...env, ...overrides }).leadNotifications.canStream(
+        email,
+        local,
+      )
+    expect(eligible()).toBe(true)
+    expect(eligible({}, 'other@example.test')).toBe(false)
+    expect(
+      eligible(
+        { LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: '*' },
+        'other@example.test',
+      ),
+    ).toBe(true)
+    expect(
+      eligible({ LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: '*' }, '   '),
+    ).toBe(false)
+    expect(
+      eligible(
+        {
+          VERCEL_ENV: 'production',
+          LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: '*',
+        },
+        'other@example.test',
+      ),
+    ).toBe(false)
+    for (const overrides of [
+      {
+        VERCEL_ENV: 'production',
+        NODE_ENV: 'development',
+        PLAYWRIGHT_TEST: '1',
+      },
+      { VERCEL_ENV: undefined },
+      { LEAD_NOTIFICATIONS_SSE_ENABLED: undefined },
+      { LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: '' },
+      { NUTSHELL_NOTIFICATIONS_ENABLED: 'false' },
+    ])
+      expect(eligible(overrides)).toBe(false)
+    const fixture = {
+      VERCEL_ENV: '',
+      VERCEL: '',
+      NODE_ENV: 'development',
+      PLAYWRIGHT_TEST: '1',
+      LEAD_NOTIFICATIONS_SSE_ENABLED: '',
+    }
+    expect(eligible(fixture)).toBe(false)
+    expect(eligible(fixture, 'sky@billboardsource.com', true)).toBe(true)
+    expect(
+      eligible(
+        { ...fixture, VERCEL_ENV: 'production' },
+        'sky@billboardsource.com',
+        true,
+      ),
+    ).toBe(false)
+    expect(
+      eligible({ ...fixture, VERCEL: '1' }, 'sky@billboardsource.com', true),
+    ).toBe(false)
+  })
+
+  it('keeps notification processing off without explicit enablement and an absolute cutoff', () => {
+    expect(createServerConfig({}).leadNotifications.enabled).toBe(false)
+    expect(
+      createServerConfig({ NUTSHELL_NOTIFICATIONS_ENABLED: 'true' })
+        .leadNotifications.enabled,
+    ).toBe(false)
+    expect(
+      createServerConfig({ NUTSHELL_NOTIFICATIONS_ENABLED: 'true' })
+        .leadNotifications.inboxEnabled,
+    ).toBe(true)
+    const config = createServerConfig({
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-11-09T00:00:00Z',
+      NUTSHELL_API_KEY: 'test',
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: ' Rep@Example.test ',
+    }).leadNotifications
+    expect(config.enabled).toBe(true)
+    expect(config.allowsRecipient('rep@example.test')).toBe(true)
+    expect(config.allowsRecipient('other@example.test')).toBe(false)
+    expect(config.integrationEmail).toBe('sky@billboardsource.com')
+    expect(config.recipientAllowlist).toEqual(['rep@example.test'])
+
+    const wildcard = createServerConfig({
+      NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+      LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-11-09T00:00:00Z',
+      NUTSHELL_API_KEY: 'test',
+      LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: '*',
+    }).leadNotifications
+    expect(wildcard.enabled).toBe(true)
+    expect(wildcard.allowsRecipient('anyone@billboardsource.com')).toBe(true)
+    expect(wildcard.allowsRecipient('')).toBe(false)
+  })
+
   const cloudSqlEnv = {
     VERCEL: '1',
     VERCEL_ENV: 'preview',
@@ -72,11 +196,45 @@ describe('server config', () => {
     })
   })
 
-  it('fails closed for invalid drivers and production overrides', () => {
+  it('selects production Cloud SQL only with consistent explicit deployment configuration', () => {
+    const productionEnv = {
+      ...cloudSqlEnv,
+      VERCEL_ENV: 'production',
+      VERCEL_TARGET_ENV: 'production',
+      CLOUD_SQL_VERCEL_ENVIRONMENT_ID: undefined,
+      CLOUD_SQL_DATABASE: 'billboard_prod',
+      CLOUD_SQL_USER: 'runtime-prod@project.iam',
+      GCP_SERVICE_ACCOUNT_EMAIL: 'runtime-prod@project.iam.gserviceaccount.com',
+    }
+    expect(createServerConfig(productionEnv).database.cloudSql).toMatchObject({
+      database: 'billboard_prod',
+      user: 'runtime-prod@project.iam',
+      federation: { environment: 'production', environmentId: null },
+    })
+    expect(
+      createServerConfig({ ...productionEnv, DATABASE_DRIVER: undefined })
+        .database.driver,
+    ).toBe('neon')
+    for (const override of [
+      { VERCEL_ENV: 'preview' },
+      { VERCEL_ENV: undefined },
+      { VERCEL_TARGET_ENV: 'staging' },
+      { VERCEL_TARGET_ENV: 'preview' },
+      { VERCEL_TARGET_ENV: undefined },
+      { CLOUD_SQL_VERCEL_ENVIRONMENT_ID: 'env_dev' },
+      { CLOUD_SQL_USER: 'migration@project.iam' },
+    ]) {
+      expect(
+        () =>
+          createServerConfig({ ...productionEnv, ...override }).database
+            .cloudSql,
+      ).toThrow(ConfigError)
+    }
+  })
+
+  it('fails closed for invalid drivers and direct production postgres', () => {
     for (const env of [
       { DATABASE_DRIVER: 'typo' },
-      { ...cloudSqlEnv, VERCEL_ENV: 'production' },
-      { ...cloudSqlEnv, VERCEL_TARGET_ENV: 'production' },
       { VERCEL: '1', VERCEL_ENV: 'production', DATABASE_DRIVER: 'postgres' },
     ]) {
       expect(() =>

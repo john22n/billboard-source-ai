@@ -32,4 +32,34 @@ cd "$repo_root"
 step "Install pinned Node.js and pnpm" "$mise_bin" install --yes
 step "Install repository dependencies" "$mise_bin" exec -- pnpm install --frozen-lockfile
 
+if [[ ! -x /usr/lib/postgresql/18/bin/initdb ]]; then
+  step "Refresh system package index" sudo apt-get update
+  step "Install PostgreSQL repository helper" sudo apt-get install -y postgresql-common
+  step "Enable PostgreSQL packages" sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+  step "Install PostgreSQL 18" sudo apt-get install -y postgresql-18
+fi
+
+if [[ ! -f /usr/share/postgresql/18/extension/vector--0.8.5.sql ]]; then
+  step "Install pgvector build tools" sudo apt-get install -y build-essential postgresql-server-dev-18
+  vector_dir="$repo_root/.amp/in/orb-backup/setup-pgvector-0.8.5"
+  if [[ ! -d "$vector_dir/.git" ]]; then
+    mkdir -p "$(dirname "$vector_dir")"
+    step "Fetch pinned pgvector" git clone --branch v0.8.5 --depth 1 https://github.com/pgvector/pgvector.git "$vector_dir"
+  fi
+  step "Build pgvector" make -C "$vector_dir" PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+  step "Install pgvector" sudo make -C "$vector_dir" PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
+fi
+
+profile_marker="# billboard-source-ai PostgreSQL test tools"
+if ! grep -Fqx "$profile_marker" "$HOME/.bash_profile"; then
+  cat >> "$HOME/.bash_profile" <<'EOF'
+
+# billboard-source-ai PostgreSQL test tools
+export PATH="/usr/lib/postgresql/18/bin:$PATH"
+EOF
+fi
+
+step "Install Playwright Chromium and OS dependencies" "$mise_bin" exec -- pnpm exec playwright install --with-deps chromium
+step "Verify PostgreSQL tools" /usr/lib/postgresql/18/bin/initdb --version
+
 printf '\nOrb setup complete.\n'

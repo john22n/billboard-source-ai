@@ -1,4 +1,4 @@
-import { InferSelectModel } from 'drizzle-orm'
+import { InferSelectModel, sql } from 'drizzle-orm'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
 import {
   pgTable,
@@ -12,6 +12,8 @@ import {
   varchar,
   vector,
   unique,
+  boolean,
+  check,
 } from 'drizzle-orm/pg-core'
 
 // Your existing tables
@@ -176,6 +178,7 @@ export const leadNotifications = pgTable(
     assigneeId: varchar('assignee_id', { length: 80 }).notNull(),
     assigneeEmail: text('assignee_email').notNull(),
     assignmentEventId: varchar('assignment_event_id', { length: 80 }).notNull(),
+    desktopEligible: boolean('desktop_eligible').default(true).notNull(),
     companyName: text('company_name').notNull(),
     leadUrl: text('lead_url').notNull(),
     leadCreatedAt: timestamp('lead_created_at', {
@@ -201,6 +204,7 @@ export const nutshellWebhookInbox = pgTable(
     id: serial('id').primaryKey(),
     eventId: varchar('event_id', { length: 80 }).notNull(),
     leadId: varchar('lead_id', { length: 80 }).notNull(),
+    origin: varchar('origin', { length: 20 }).default('webhook').notNull(),
     status: varchar('status', { length: 20 }).default('pending').notNull(),
     receivedAt: timestamp('received_at', { withTimezone: true })
       .defaultNow()
@@ -221,6 +225,29 @@ export const nutshellWebhookInbox = pgTable(
       table.nextAttemptAt,
     ),
   }),
+)
+
+// One durable, fenced discovery cursor. Network requests never hold its lock.
+export const leadDiscoveryState = pgTable(
+  'lead_discovery_state',
+  {
+    id: integer('id').primaryKey().default(1),
+    cutoff: timestamp('cutoff', { withTimezone: true }).notNull(),
+    upperBound: timestamp('upper_bound', { withTimezone: true }).notNull(),
+    windowStart: timestamp('window_start', { withTimezone: true }).notNull(),
+    page: integer('page').default(0).notNull(),
+    sweep: integer('sweep').default(0).notNull(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    leaseToken: text('lease_token'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    apiCooldownUntil: timestamp('api_cooldown_until', { withTimezone: true }),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    failures: integer('failures').default(0).notNull(),
+    lastReason: text('last_reason'),
+  },
+  (table) => [check('lead_discovery_singleton', sql`${table.id} = 1`)],
 )
 
 // App-wide singleton metrics (Feature 2). One fixed row (id = 1), no unbounded
