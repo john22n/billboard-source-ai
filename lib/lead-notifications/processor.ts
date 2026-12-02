@@ -206,7 +206,7 @@ export async function processLeadNotifications(
   const deadline = Date.now() + 20_000
   const due = and(
     eq(nutshellWebhookInbox.status, 'pending'),
-    lte(nutshellWebhookInbox.nextAttemptAt, new Date()),
+    lte(nutshellWebhookInbox.nextAttemptAt, sql`now()`),
     options.leadIds === undefined
       ? undefined
       : inArray(nutshellWebhookInbox.leadId, options.leadIds),
