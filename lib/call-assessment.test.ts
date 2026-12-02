@@ -1,4 +1,50 @@
 import { expect, it, vi } from 'vitest'
+import { zodResponseFormat } from 'openai/helpers/zod'
+
+it('constrains generated evidence to this transcript without guessing malformed IDs', async () => {
+  const modulePath = './call-assessment'
+  const { assessmentDraftSchemaFor } = await import(modulePath)
+  const input = {
+    ...transcript,
+    turns: [
+      ...transcript.turns,
+      {
+        id: 'turn.[34]+',
+        speaker: 'agent' as const,
+        text: 'A separate valid turn.',
+      },
+    ],
+  }
+  const schema = assessmentDraftSchemaFor(input)
+  expect(schema.safeParse(profile).success).toBe(true)
+  for (const id of ['2-', '2"},{"turnId":"1', 'missing', 'turnX34', '2\n']) {
+    for (const field of ['dimension', 'strength', 'recommendation']) {
+      const draft = structuredClone(profile)
+      const item =
+        field === 'dimension'
+          ? draft.dimensions.nextStep
+          : field === 'strength'
+            ? draft.strength
+            : draft.recommendations[0]
+      item.evidence = [{ turnId: id }]
+      expect(schema.safeParse(draft).success).toBe(false)
+    }
+  }
+  const literal = structuredClone(profile)
+  literal.strength.evidence = [{ turnId: 'turn.[34]+' }]
+  expect(schema.safeParse(literal).success).toBe(true)
+  const wire = zodResponseFormat(schema, 'call_assessment')
+  expect(JSON.stringify(wire.json_schema.schema)).toContain('pattern')
+  expect(wire.$parseRaw(JSON.stringify(literal))).toEqual(literal)
+  expect(() =>
+    wire.$parseRaw(
+      JSON.stringify({
+        ...literal,
+        strength: { ...literal.strength, evidence: [{ turnId: '2-' }] },
+      }),
+    ),
+  ).toThrow()
+})
 
 it('withholds scores for a one-sided transcript rather than treating absent rep speech as zero', async () => {
   const modulePath = './call-assessment'
