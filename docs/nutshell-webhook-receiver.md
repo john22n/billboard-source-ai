@@ -1,6 +1,40 @@
 # Nutshell webhook receiver
 
-## Release preparation — December 1, 2026
+## Production notification activation — December 2, 2026 UTC
+
+**Notifications are enabled for all production users under the owner's accepted
+best-effort launch policy.** The authoritative deployment, database migration and
+rollback record is [Production Cloud SQL cutover](cloud-sql-production-cutover.md#recorded-production-release--december-2-2026-utc).
+The dated preview observations below are historical, not instructions to disable
+the now-approved production release.
+
+| Setting                   | Recorded production value                                                                                             |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Notifications             | `NUTSHELL_NOTIFICATIONS_ENABLED=true`                                                                                 |
+| Recipients                | `LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST=*`                                                                            |
+| Fixed launch cutoff       | `2026-12-02T02:49:38.343Z`                                                                                            |
+| Recovery                  | `LEAD_NOTIFICATIONS_DISCOVERY_ENABLED=true`                                                                           |
+| Transport                 | Polling; `LEAD_NOTIFICATIONS_SSE_ENABLED=false`; production SSE remains ineligible                                    |
+| Retry/discovery scheduler | Authenticated production cron, once per minute                                                                        |
+| Intake                    | Owner saved/enabled the production Nutshell webhook; production-only secret; existing preview subscriptions unchanged |
+
+Real production delivery passed for the owner's test lead `97222-leads`: the
+webhook arrived at 04:06:11.814 UTC and its first processing attempt created the
+notification at 04:06:12.143 UTC, **329 ms after receipt**. The intended recipient's
+authenticated inbox API returned the card; another account's API excluded it.
+John confirmed the card appeared and stayed cleared after refresh. A read-only
+database check confirmed `cleared_at=2026-12-02T04:09:00.028Z`. No manual webhook
+replay was used. Recovery had completed 40 sweeps without recorded failures.
+
+These checks establish one real delivery and durable acknowledgment, not a general
+60-second assignment-to-visible guarantee or exhaustive recovery. Vendor visibility,
+history retention/completeness and quota guarantees remain unresolved. John reported
+a Safari notification in Notification Center while Focus was on; automatic banner
+presentation with Focus off was not retested, and native click-through remains
+unresolved. The owner accepted moving on without further desktop-alert changes.
+Keep silent first-load/recovery behavior and the existing cards/permission modal.
+
+## Historical release preparation — December 1, 2026
 
 Read-only Vercel inspection resolved the integration preview to `dpl_DMs3SoaLnxg4CrKmH3635M47vHYj`, READY, preview target, branch `integration/lead-notifications`, at PR #168 head `06fd254c8f0b2a5a6b3b25ae8114cc677fe26f20`. This establishes deployment identity, not authenticated behavior, database connectivity, effective environment settings, or capacity. The configuration record below remains historical. No production activation, shared migration, or merge into main was performed.
 
@@ -8,9 +42,9 @@ The owner explicitly accepted the existing stacked cards and one-time permission
 
 The latest native click-through investigation remains unresolved: an OS click reached Chrome but did not dispatch a JavaScript notification click or open the destination. A plain retained Notification reproduced this without inbox code. Historical click-through passes below do not supersede that result; see `docs/native-notification-validation.md`. Production SSE, authenticated deployed background/load checks, and vendor-contract acceptance remain separate release gates.
 
-## Current rollout record — reconciled November 29, 2026
+## Historical preview rollout — reconciled November 29, 2026
 
-This section supersedes the historical rollout statements below. Configuration reflects the November 24 rollout recorded in PR #168, not a fresh inspection of live Vercel settings. GitHub checks were read again on November 29; no deployment, secret change, or shared database operation was performed during this reconciliation.
+This section records the earlier preview rollout, superseded for production by the activation record above. Configuration reflects the November 24 rollout recorded in PR #168, not a fresh inspection of live Vercel settings. GitHub checks were read again on November 29; no deployment, secret change, or shared database operation was performed during that reconciliation.
 
 | Item                                      | Last recorded state                                                                                                                                                                            |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -72,7 +106,7 @@ The webhook schedules processing with Next.js `after()` only after durable intak
 
 `GET /api/cron/process-lead-notifications` requires `Authorization: Bearer <CRON_SECRET>`. `vercel.json` prepares a once-per-minute production cron, requiring a Vercel plan supporting that frequency. **Vercel does not run this cron on Preview**: dev validation needs separately authorized invocations/scheduling. No persistent daemon runs inside a Function.
 
-With discovery disabled, this retry loop only recovers events already in the inbox. The opt-in discovery pass below can enqueue omitted webhooks' leads, but does not establish exhaustive recovery. The one-minute retry schedule plus browser polling does not guarantee the 60-second assignment-to-display target, particularly for delayed assignment or throttled background tabs. End-to-end notification delivery, recovery scheduling, measured latency, native Chrome/macOS presentation, and the vendor delivery/retention contract remain release gates. Production stays disabled until those gates are resolved.
+With discovery disabled, this retry loop only recovers events already in the inbox. The opt-in discovery pass below can enqueue omitted webhooks' leads, but does not establish exhaustive recovery. The one-minute retry schedule plus browser polling does not guarantee the 60-second assignment-to-display target, particularly for delayed assignment or throttled background tabs. Production activation and bounded delivery/scheduler evidence are recorded above; unresolved vendor/native behavior remains an accepted limitation, not a claim that all original acceptance gates passed.
 
 ### Best-effort discovery and safe activation
 
@@ -88,7 +122,7 @@ Discovery-created snapshots carry `desktop_eligible=false`, exposed as `desktopE
 
 The authenticated cron response includes safe progress fields: cutoff, upper bound, window start/page, sweep count, last completion, next retry, API cooldown deadline, failure count, and reason. Monitor repeated failures, expired leases, sweeps that stop advancing, and increasing pending inbox ages; do not treat a completed sweep as a completeness guarantee. Changing the configured cutoff pauses the existing scan with `cutoff_changed`; pending discovery hydration without a matching frozen cutoff stays pending. Restore the original cutoff or separately review a state migration rather than deleting checkpoints or widening the launch range casually.
 
-Before activation, separately approve the destination database and migration, deploy compatible server/client code with discovery off, and require existing browser pages to reload. Older clients ignore `desktopEligible`; mixed-version backlog silence is not guaranteed. Then approve enabling discovery and its scheduler against the intended environment/recipient scope. A preview still needs an explicitly approved scheduler because Vercel cron does not run there. No discovery flag, shared migration, or live sweep was activated by this implementation.
+For a new environment's activation, separately approve the destination database and migration, deploy compatible server/client code with discovery off, and require existing browser pages to reload. Older clients ignore `desktopEligible`; mixed-version backlog silence is not guaranteed. Then approve enabling discovery and its scheduler against the intended environment/recipient scope. A preview still needs an explicitly approved scheduler because Vercel cron does not run there. The production activation recorded above has already completed; do not reset its cutoff or discovery state to repeat setup.
 
 To stop new discovery, disable `LEAD_NOTIFICATIONS_DISCOVERY_ENABLED` and redeploy with approval. This does not remove or stop retrying already-enqueued work. To stop all notification processing/access, disable `NUTSHELL_NOTIFICATIONS_ENABLED` as well. Preserve discovery state, inbox rows, frozen snapshots, and Clear acknowledgments. Do not roll back to old client code with discovery enabled; a rollback that cannot honor the silent marker must first disable notifications and close/reload existing pages.
 
@@ -171,7 +205,7 @@ The [list-item endpoint](https://developers.nutshell.com/reference/3b3fb3c15cb2f
 
 ### Rollout and rollback controls
 
-Keep production disabled while these gates remain open. A future rollout must record the approved deployment, database, launch cutoff, recipient scope, callback configuration, and retry scheduler before activation. Verify pending reasons and retry ages as well as visible notifications; Preview has no automatic Vercel cron.
+The owner accepted production activation with the limitations recorded above; the earlier unresolved gates are not instructions to disable the live release. A future rollout must record the approved deployment, database, launch cutoff, recipient scope, callback configuration, and retry scheduler before activation. Verify pending reasons and retry ages as well as visible notifications; Preview has no automatic Vercel cron.
 
 To stop processing and notification access, disable `NUTSHELL_NOTIFICATIONS_ENABLED` in the affected deployment and redeploy with approval. This does not revoke webhook intake: deactivate the relevant subscription or remove its receiver secret separately if intake must stop. Preserve inbox rows, frozen assignment data, and cleared acknowledgments. Do not drop tables, reset the launch cutoff, or clear deduplication state as rollback steps. Re-enabling processing may deliver queued records, so review the allowlist and backlog before restart. Every shared configuration change, scheduler activation, or production deployment requires its own authorization.
 
