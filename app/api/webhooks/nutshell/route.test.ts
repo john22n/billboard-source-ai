@@ -51,3 +51,25 @@ it('does not schedule failed intake', async () => {
   expect((await POST(request())).status).toBe(503)
   expect(mocks.after).not.toHaveBeenCalled()
 })
+
+it('durably accepts lead changes for tracking independently of notifications', async () => {
+  vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'true')
+  vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'false')
+  const changed = new Request(request(), {
+    body: JSON.stringify({
+      events: [
+        {
+          id: '2-events',
+          payloadType: 'leads',
+          action: 'update',
+          createdTime: 1796212800,
+          links: { payloads: ['101-leads'] },
+        },
+      ],
+    }),
+  })
+  const response = await POST(changed)
+  expect(response.status).toBe(202)
+  expect(await response.json()).toMatchObject({ trackingAccepted: 1 })
+  expect(mocks.after).toHaveBeenCalledOnce()
+})
