@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import {
   refreshTrackedLead,
   readTrackedLead,
@@ -51,12 +52,20 @@ beforeAll(async () => {
   started = true
   pool = new Pool({ host: directory, user: 'postgres', database: 'postgres' })
   db = drizzle(pool)
-  await pool.query(readFileSync('drizzle/0015_lead_tracking.sql', 'utf8'))
+  await pool.query('CREATE EXTENSION vector')
+  for (const migration of readMigrationFiles({ migrationsFolder: 'drizzle' }))
+    for (const sql of migration.sql) await pool.query(sql)
   vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'true')
   vi.stubEnv('NUTSHELL_COMPLETE_PIPELINE_ID', '7')
   vi.stubEnv('NUTSHELL_COMPLETE_STAGE_ID', '19')
   vi.stubEnv('NUTSHELL_API_KEY', 'synthetic')
 }, 30000)
+
+beforeEach(async () => {
+  if (enabled)
+    await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state;
+    INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
+})
 
 afterAll(async () => {
   vi.unstubAllGlobals()
@@ -69,8 +78,70 @@ afterAll(async () => {
 })
 
 it.skipIf(!enabled)(
+  'ignores leads without a platform creation record before reading Nutshell',
+  async () => {
+    await pool.query(`INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)
+      VALUES (999, 'legacy', '{"status":"won"}', now() - interval '2 hours');
+      INSERT INTO lead_tracking_inbox (key, lead_id) VALUES ('legacy-999', 999)`)
+    const fetcher = vi.fn(() => {
+      throw new Error('Unrelated lead must not be fetched')
+    })
+    vi.stubGlobal('fetch', fetcher)
+    await refreshTrackedLead(999)
+    expect(await readTrackedLead(999)).toEqual({ current: null, history: [] })
+    expect(await processLeadTracking(true)).toMatchObject({
+      processed: 1,
+      pending: 0,
+    })
+    expect(fetcher).not.toHaveBeenCalled()
+  },
+)
+
+it.skipIf(!enabled)(
+  'schedules a newly created platform lead even when its creation webhook was missed',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (404, now())',
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, options) => {
+        const request = JSON.parse(options.body)
+        expect(request.method).toBe('getLead')
+        expect(request.params.leadId).toBe(404)
+        return Response.json({
+          result: {
+            id: 404,
+            rev: 'first',
+            status: 0,
+            milestone: null,
+            stageset: null,
+            assignee: null,
+            value: null,
+            sources: [],
+          },
+        })
+      }),
+    )
+    expect(await processLeadTracking(true)).toMatchObject({
+      processed: 0,
+      pending: 1,
+    })
+    expect(await processLeadTracking(true)).toMatchObject({
+      processed: 1,
+      failed: 0,
+    })
+    expect((await readTrackedLead(404)).current?.snapshot.status).toBe('open')
+    expect(await readTrackedLead(999)).toEqual({ current: null, history: [] })
+  },
+)
+
+it.skipIf(!enabled)(
   'tracks Complete and Won independently, preserving baseline and reopening without invented dates',
   async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (101, now())',
+    )
     const lead = {
       id: 101,
       rev: 'initial',
@@ -161,6 +232,9 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'rejects a stale in-flight fetch instead of undoing a newer win',
   async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (202, now())',
+    )
     const lead = {
       id: 202,
       rev: 'a',
@@ -214,6 +288,9 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'reconciles missing webhooks and handles duplicate change deliveries through protected endpoints',
   async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (303, now())',
+    )
     const { POST: webhook } = await import('../app/api/webhooks/nutshell/route')
     vi.stubEnv('CRON_SECRET', 'synthetic-cron')
     vi.stubEnv('NUTSHELL_WEBHOOK_SECRET', 's'.repeat(32))
@@ -232,9 +309,9 @@ it.skipIf(!enabled)(
       .fn()
       .mockImplementation(async (_url: string, options: RequestInit) => {
         const body = JSON.parse(String(options.body))
-        return Response.json({
-          result: body.method === 'findLeads' ? [{ id: 303 }] : lead,
-        })
+        expect(body.method).toBe('getLead')
+        expect(body.params.leadId).toBe(303)
+        return Response.json({ result: lead })
       })
     vi.stubGlobal('fetch', fetcher)
     const reconciliation = () =>
@@ -280,7 +357,7 @@ it.skipIf(!enabled)(
                 payloadType: 'leads',
                 action: 'update',
                 createdTime: 1796212800,
-                links: { payloads: ['303-leads'] },
+                links: { payloads: ['303-leads', '999-leads'] },
               },
             ],
           }),
@@ -329,6 +406,9 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'failed recovery leads do not starve later stale leads',
   async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) SELECT id, now() FROM generate_series(601,606) id',
+    )
     // Disposable fixture: six equally old leads exceed one five-lead recovery batch.
     await pool.query(
       'TRUNCATE lead_tracking_history, lead_tracking_inbox, lead_tracking_state',
