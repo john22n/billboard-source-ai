@@ -6,7 +6,7 @@ import {
 import { getVercelOidcToken, verifyVercelOidcToken } from '@vercel/oidc'
 import { attachDatabasePool } from '@vercel/functions'
 import { IdentityPoolClient } from 'google-auth-library'
-import { Pool } from 'pg'
+import { RecoveringPool } from './connection-recovery'
 import type { ServerConfig } from '@/lib/config'
 
 type CloudSqlConfig = NonNullable<ServerConfig['database']['cloudSql']>
@@ -55,7 +55,7 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
   })
   // Do not close a failed initial refresh: connector 1.13 close() creates an
   // unhandled rejection in that case. No pool or refresh timer exists yet.
-  const pool = new Pool({
+  const pool = new RecoveringPool({
     ...options,
     user: config.user,
     database: config.database,
