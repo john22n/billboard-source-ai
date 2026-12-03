@@ -3,6 +3,7 @@ import { getSession } from './auth'
 import { serverConfig } from './config'
 import { and, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm'
 import { cache } from 'react'
+import { logAuthenticationFailure } from '@/lib/auth-diagnostics'
 import {
   openaiLogs,
   user,
@@ -49,8 +50,8 @@ export const getUserByEmail = cache(async (email: string) => {
     const db = await getDb()
     const result = await db.select().from(user).where(eq(user.email, email))
     return result[0] || null
-  } catch {
-    console.error('Error getting user by email')
+  } catch (error) {
+    logAuthenticationFailure('account.lookup', error)
     return null
   }
 })

@@ -11,6 +11,10 @@ import {
 import { getUserByEmail } from '@/lib/dal'
 import { redirect } from 'next/navigation'
 import {
+  logAuthenticationFailure,
+  type AuthenticationStage,
+} from '@/lib/auth-diagnostics'
+import {
   rateLimit,
   resetRateLimit,
   unauthenticatedRateLimitIdentities,
@@ -126,6 +130,7 @@ async function completeSignIn(
 }
 
 export async function signIn(formData: FormData): Promise<ActionResponse> {
+  let stage: AuthenticationStage = 'password.input'
   try {
     // extract data from form
     const data = {
@@ -133,19 +138,24 @@ export async function signIn(formData: FormData): Promise<ActionResponse> {
       password: formData.get('password') as string,
     }
 
+    stage = 'password.source-limit'
     await enforceSignInSourceLimit()
+    stage = 'password.validation'
     const validatedData = parseSignInData(data)
+    stage = 'password.account-limit'
     const accountIdentity = await enforceSignInAccountLimit(validatedData.email)
 
+    stage = 'password.authenticate'
     const user = await authenticatePassword(validatedData)
     if (!user) {
       return INVALID_CREDENTIALS_RESPONSE
     }
 
-    return completeSignIn(user, accountIdentity)
+    stage = 'password.complete'
+    return await completeSignIn(user, accountIdentity)
   } catch (error) {
     if (error instanceof SignInFailure) return error.response
-    console.error('Sign in failed')
+    logAuthenticationFailure(stage, error)
     return {
       success: false,
       message: 'An error occured while signing in ',
