@@ -3,7 +3,7 @@ import type { IdentityPoolClient } from 'google-auth-library'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { Pool } from 'pg'
+import { Client, Pool } from 'pg'
 import { sql } from 'drizzle-orm'
 import { user } from './schema'
 
@@ -410,6 +410,35 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       const { rateLimit } = await import('../lib/rate-limit')
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(true)
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(false)
+      // A failed connection handshake must not restart this healthy request or
+      // replay the rate-limit write. Use the real pg pool and disposable server.
+      const healthy = await db.$client.connect()
+      try {
+        const connect = vi.spyOn(Client.prototype, 'connect')
+        connect.mockImplementationOnce((callback) => {
+          ;(callback as (error: Error) => void)(
+            Object.assign(new Error('temporary reset'), { code: 'ECONNRESET' }),
+          )
+        })
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        connect.mockRestore()
+        expect((await healthy.query('SELECT 29::int AS answer')).rows).toEqual([
+          { answer: 29 },
+        ])
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          false,
+        )
+      } finally {
+        healthy.release()
+      }
       await db.transaction(async (transaction: typeof db) => {
         await transaction.execute(
           sql`INSERT INTO parents (name) VALUES ('committed')`,
