@@ -7,6 +7,7 @@ import * as jose from 'jose'
 import { cache } from 'react'
 import { serverConfig } from '@/lib/config'
 import { eq } from 'drizzle-orm'
+import { logAuthenticationFailure } from '@/lib/auth-diagnostics'
 
 //JWT types
 interface JWTPayload {
@@ -115,8 +116,8 @@ export async function createSession(
     await setAuthCookie(token)
 
     return true
-  } catch {
-    console.error('Error creating session')
+  } catch (error) {
+    logAuthenticationFailure('session.create', error)
     return false
   }
 }

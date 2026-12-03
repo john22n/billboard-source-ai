@@ -4,6 +4,10 @@ import { serverConfig } from '@/lib/config'
 import { generatePasskeyAuthenticationOptions } from '@/lib/passkey'
 import { rateLimit, unauthenticatedRateLimitIdentities } from '@/lib/rate-limit'
 import { z } from 'zod'
+import {
+  logAuthenticationFailure,
+  type AuthenticationStage,
+} from '@/lib/auth-diagnostics'
 
 const requestSchema = z.object({}).strict()
 
@@ -57,14 +61,18 @@ async function enforceSourceLimit() {
  * Body: {}
  */
 export async function POST(request: NextRequest) {
+  let stage: AuthenticationStage = 'passkey.input'
   try {
     // An empty body is valid for discoverable-credential authentication.
     await validateRequestBody(request)
+    stage = 'passkey.source-limit'
     await enforceSourceLimit()
     // Generate authentication options
+    stage = 'passkey.options'
     const options = await generatePasskeyAuthenticationOptions()
 
     // Store challenge in cookie for verification
+    stage = 'passkey.challenge'
     const cookieStore = await cookies()
     cookieStore.set({
       name: 'passkey_auth_challenge',
@@ -79,7 +87,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(options)
   } catch (error) {
     if (error instanceof AuthOptionsError) return error.response
-    console.error('Error generating authentication options')
+    logAuthenticationFailure(stage, error)
     return NextResponse.json(
       { error: 'Failed to generate authentication options' },
       { status: 500 },
