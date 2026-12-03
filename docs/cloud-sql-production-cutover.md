@@ -525,7 +525,8 @@ This hardening does not establish the cause of the December 3 login incident.
 
 Administrators can GET `/api/admin/database-health` using their existing session.
 It returns a non-cacheable `connected` result, an opaque `probeId`, `startedAt`
-and `checkedAt` timestamps. It reads only `SELECT 1`, never application tables.
+and `checkedAt` timestamps. The measurement reads only `SELECT 1`; existing admin
+authorization separately reads the current account and role, without logging them.
 A separate lazy pool uses the same production connector factory and runtime
 identity; concurrent probes share one measurement. Every probe connection is
 discarded afterward so the next sample requires a new TLS/IAM handshake, while
@@ -536,8 +537,9 @@ For a live renewal check, collect successful samples initially, at 30 minutes,
 after 65 minutes, and after another 10 idle minutes. Require the **same probeId
 and startedAt** across all samples. Changed identity, missing samples or a recycled
 Vercel process mean **inconclusive**, not successful long-lived renewal. An HTTP
-503 means the probe failed; a 401/403 means the caller lacks authorization, not
-that the database is down. This observes the dedicated probe connector, not every
+503 means the probe failed; a 401/403 means authorization was not established.
+Session lookup itself requires a healthy database, so a 401 is not an independent
+database-health verdict. This observes the dedicated probe connector, not every
 application instance. Never disrupt production token services to inject faults.
 
 Disposable checks: `pnpm test:db:runtime` exercises acquisition recovery alongside
