@@ -74,6 +74,7 @@ afterEach(async () => {
   await database.closeDb?.()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 it('initializes only on demand, shares concurrent first requests, and can close and reopen', async () => {
@@ -118,30 +119,106 @@ it('lets concurrent callers observe initialization failure and recovers on a lat
   expect(external.authClients).toHaveLength(2)
 })
 
-it('fetches and verifies a fresh subject token on every credential refresh', async () => {
-  const { getDb } = await import(entryPath)
-  await getDb()
-  expect(external.authClients[0].scopes).toContain(
-    'https://www.googleapis.com/auth/sqlservice.login',
-  )
-  external.token
-    .mockResolvedValueOnce('first-token')
-    .mockResolvedValueOnce('rotated-token')
-  expect(await external.authClients[0].retrieveSubjectToken()).toBe(
-    'first-token',
-  )
-  expect(await external.authClients[0].retrieveSubjectToken()).toBe(
-    'rotated-token',
-  )
-  expect(external.token).toHaveBeenCalledWith({
-    audience:
-      'https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider',
-  })
-  expect(external.verify.mock.calls.map(([token]) => token)).toEqual([
-    'first-token',
-    'rotated-token',
-  ])
-})
+it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
+  'refreshes expired credentials after idle and recovers from a %s failure without returning stale credentials',
+  async (failurePoint) => {
+    // Keep Google's real credential cache, expiry checks, exchange and
+    // impersonation logic. Only the identity provider and HTTP boundary are fake;
+    // this does not exercise a live Cloud SQL socket or a Vercel runtime token.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'))
+    const { getDb } = await import(entryPath)
+    await getDb()
+    const auth = external.authClients[0]
+    let subject = 'first'
+    let unavailable = false
+    external.token.mockImplementation(async () => {
+      if (unavailable && failurePoint === 'subject')
+        throw new Error('subject unavailable')
+      return subject
+    })
+    external.verify.mockImplementation(async () => {
+      if (unavailable && failurePoint === 'verification')
+        throw new Error('invalid token signature')
+      return { payload: claims }
+    })
+    // Both STS and IAM clients use this public HTTP transport prototype. Reject
+    // every unexpected URL so no credentials or requests can leave the test.
+    vi.spyOn(
+      Object.getPrototypeOf(auth.transporter),
+      'request',
+    ).mockImplementation(async (request: unknown) => {
+      const options = request as {
+        url?: string | URL
+        data?: unknown
+        headers?: HeadersInit
+      }
+      if (String(options.url) === 'https://sts.googleapis.com/v1/token') {
+        if (unavailable && failurePoint === 'exchange')
+          throw new Error('exchange unavailable')
+        expect(options.data).toBeInstanceOf(URLSearchParams)
+        const body = options.data as URLSearchParams
+        expect(body.get('audience')).toBe(
+          '//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider',
+        )
+        expect(body.get('subject_token')).toBe(subject)
+        return {
+          data: {
+            access_token: `sts-${subject}`,
+            expires_in: 3600,
+            token_type: 'Bearer',
+          },
+        }
+      }
+      if (
+        String(options.url) ===
+        'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/app%40project.iam.gserviceaccount.com:generateAccessToken'
+      ) {
+        if (unavailable && failurePoint === 'impersonation')
+          throw new Error('impersonation unavailable')
+        expect(new Headers(options.headers).get('authorization')).toBe(
+          `Bearer sts-${subject}`,
+        )
+        expect(options.data).toEqual({
+          scope: [
+            'https://www.googleapis.com/auth/sqlservice.admin',
+            'https://www.googleapis.com/auth/sqlservice.login',
+          ],
+          lifetime: '3600s',
+        })
+        return {
+          data: {
+            accessToken: `database-${subject}`,
+            expireTime: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+        }
+      }
+      throw new Error('Unexpected outbound authentication request')
+    })
+
+    expect((await auth.getAccessToken()).token).toBe('database-first')
+    vi.setSystemTime(new Date('2026-12-03T00:30:00Z'))
+    subject = 'rotated'
+    expect((await auth.getAccessToken()).token).toBe('database-first')
+
+    vi.setSystemTime(new Date('2026-12-03T01:01:00Z'))
+    unavailable = true
+    const results = await Promise.allSettled([
+      auth.getAccessToken(),
+      auth.getAccessToken(),
+    ])
+    expect(results.map((result) => result.status)).toEqual([
+      'rejected',
+      'rejected',
+    ])
+    unavailable = false
+    expect((await auth.getAccessToken()).token).toBe('database-rotated')
+
+    vi.setSystemTime(new Date('2026-12-03T04:00:00Z'))
+    subject = 'after-idle'
+    expect((await auth.getAccessToken()).token).toBe('database-after-idle')
+  },
+)
 
 it.each([
   { owner_id: 'other-owner' },
