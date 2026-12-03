@@ -119,6 +119,57 @@ it('lets concurrent callers observe initialization failure and recovers on a lat
   expect(external.authClients).toHaveLength(2)
 })
 
+it.each([
+  { code: 'ECONNRESET' },
+  { code: 'ENOSQLADMINEPH', errors: [{ response: { status: 503 } }] },
+])(
+  'recovers a transient setup failure without exposing provider details: %j',
+  async (error) => {
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    external.getOptions.mockRejectedValueOnce(
+      Object.assign(new Error('secret account details'), error),
+    )
+    const { getDb } = await import(entryPath)
+    const results = await Promise.all([getDb(), getDb()])
+    expect(results[0]).toBe(results[1])
+    expect(log.mock.calls).toEqual([
+      [
+        JSON.stringify({
+          event: 'database_connection_retry',
+          phase: 'initialize',
+        }),
+      ],
+    ])
+  },
+)
+
+it.each([
+  { code: '28P01' },
+  { code: '42501' },
+  { code: 'ERR_JWT_CLAIM_VALIDATION_FAILED' },
+  { response: { status: 403 }, cause: { code: 'ECONNRESET' } },
+  { code: 'ENOSQLADMIN', errors: [{ response: { status: 404 } }] },
+  new Error('unclassified configuration error'),
+])(
+  'does not retry permanent or unclassified setup failures: %j',
+  async (error) => {
+    external.getOptions.mockRejectedValueOnce(error)
+    const { getDb } = await import(entryPath)
+    await expect(getDb()).rejects.toBe(error)
+    expect(await getDb()).toBeDefined()
+  },
+)
+
+it('bounds setup recovery to one retry and allows a later request to recover', async () => {
+  const error = Object.assign(new Error('temporary outage'), {
+    code: 'ECONNRESET',
+  })
+  external.getOptions.mockRejectedValueOnce(error).mockRejectedValueOnce(error)
+  const { getDb } = await import(entryPath)
+  await expect(getDb()).rejects.toBe(error)
+  expect(await getDb()).toBeDefined()
+})
+
 it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
   'refreshes expired credentials after idle and recovers from a %s failure without returning stale credentials',
   async (failurePoint) => {
@@ -439,6 +490,27 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       } finally {
         healthy.release()
       }
+      // PostgreSQL sequences survive rollback. A retry of a dispatched command
+      // would consume a second value even though the original result was lost.
+      await admin.query(`
+        CREATE SEQUENCE write_attempts;
+        GRANT USAGE, SELECT ON SEQUENCE write_attempts TO billboard_app_dev;
+        CREATE FUNCTION fail_after_effect() RETURNS void LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('write_attempts');
+          RAISE EXCEPTION USING ERRCODE = '08006', MESSAGE = 'connection failure after effect';
+        END $$;
+      `)
+      await expect(
+        db.execute(sql`SELECT fail_after_effect()`),
+      ).rejects.toThrow()
+      expect(
+        (
+          await db.execute(
+            sql`SELECT last_value::int AS attempts FROM write_attempts`,
+          )
+        ).rows,
+      ).toEqual([{ attempts: 1 }])
       await db.transaction(async (transaction: typeof db) => {
         await transaction.execute(
           sql`INSERT INTO parents (name) VALUES ('committed')`,
