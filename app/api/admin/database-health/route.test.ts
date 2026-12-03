@@ -12,7 +12,6 @@ vi.mock('@/lib/config', () => ({
   serverConfig: { database: { cloudSql: {} } },
 }))
 vi.mock('@/db/cloud-sql', () => ({ createCloudSqlPool: mocks.create }))
-const entry = './route'
 
 beforeEach(() => {
   vi.resetModules()
@@ -37,7 +36,7 @@ it.each([
   'rejects unauthorized probes without opening a connection',
   async (session, status) => {
     mocks.session.mockResolvedValue(session)
-    const { GET } = await import(entry)
+    const { GET } = await import('./route')
     const response = await GET()
     expect(response.status).toBe(status)
     expect(response.headers.get('Cache-Control')).toBe('no-store')
@@ -48,7 +47,7 @@ it.each([
 it('keeps an opaque generation across idle and fails privately without poisoning recovery', async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-12-03T00:00:00Z'))
-  const { GET } = await import(entry)
+  const { GET } = await import('./route')
   const response = await GET()
   const first = await response.json()
   expect(response.headers.get('Cache-Control')).toBe('no-store')
@@ -80,7 +79,7 @@ it('keeps an opaque generation across idle and fails privately without poisoning
 it('allows a later probe after initialization fails', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
   mocks.create.mockRejectedValueOnce(new Error('configuration failure'))
-  const { GET } = await import(entry)
+  const { GET } = await import('./route')
   expect((await GET()).status).toBe(503)
   expect((await GET()).status).toBe(200)
 })
