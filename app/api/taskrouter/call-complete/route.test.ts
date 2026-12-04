@@ -198,6 +198,65 @@ it('resumes after the attributes update succeeds but completion fails', async ()
   expect(destination?.pathname).toBe('/api/taskrouter/retry-or-overflow')
 })
 
+it.each(['completed', 'answered', 'canceled'])(
+  'recovers a claimed handoff after a concurrent %s update without losing newer attributes',
+  async (change) => {
+    const update = mocks.updateTask.getMockImplementation()!
+    mocks.updateTask
+      .mockImplementationOnce(update)
+      .mockImplementationOnce(async (input) => {
+        if (change === 'answered') {
+          attributes.call_offer = {
+            workerSid: 'WKtest',
+            reservationSid: 'WRtest',
+            status: 'answered',
+            channel: 'browser',
+          }
+        } else {
+          status = change
+        }
+        attributes.concurrent_value = 'preserved'
+        version++
+        return update(input)
+      })
+    expect((await POST(request())).status).toBe(200)
+    expect(attributes.concurrent_value).toBe('preserved')
+    expect(console.error).not.toHaveBeenCalled()
+    if (change === 'completed') {
+      expect(destination?.pathname).toBe('/api/taskrouter/retry-or-overflow')
+      expect(attributes.conference_handoff).toMatchObject({ delivered: true })
+      await POST(request())
+      expect(mocks.updateCall).toHaveBeenCalledTimes(1)
+    } else {
+      expect(destination).toBeUndefined()
+      expect(mocks.missed).not.toHaveBeenCalled()
+      if (change === 'answered')
+        expect(attributes.call_offer).toMatchObject({ status: 'answered' })
+    }
+  },
+)
+
+it('does not release a handoff lease replaced while completion was in flight', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(100_000)
+  const update = mocks.updateTask.getMockImplementation()!
+  const replacement = {
+    conferenceSid: 'CFtest',
+    delivered: false,
+    leaseUntil: 220_000,
+  }
+  mocks.updateTask
+    .mockImplementationOnce(update)
+    .mockImplementationOnce(async (input) => {
+      attributes.conference_handoff = replacement
+      version++
+      return update(input)
+    })
+  expect((await POST(request())).status).toBe(500)
+  expect(attributes.conference_handoff).toEqual(replacement)
+  expect(destination).toBeUndefined()
+  expect(mocks.missed).not.toHaveBeenCalled()
+})
+
 it('reports unexpected Twilio failures without leaking provider messages', async () => {
   mocks.updateTask.mockRejectedValue({
     status: 503,
