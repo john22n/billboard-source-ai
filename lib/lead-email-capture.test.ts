@@ -1,0 +1,689 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { Pool } from 'pg'
+import { drizzle } from 'drizzle-orm/node-postgres'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
+import { createAttachmentCapture } from './lead-attachment-capture'
+
+vi.mock('server-only', () => ({}))
+
+const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
+const test = it.skipIf(!enabled)
+const workerEntry = './lead-email-capture'
+const cronEntry = '../app/api/cron/capture-emails/route'
+const encryptionKey = Buffer.alloc(32, 9).toString('base64')
+const samplePdf = Buffer.from(
+  '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n',
+)
+
+let pool: Pool
+let directory: string
+let started = false
+
+const state = vi.hoisted(() => ({
+  enabled: true,
+  accountId: 'synthetic-account' as string | null,
+  encryptionKey: Buffer.alloc(32, 9).toString('base64') as string | null,
+  cronSecret: 'test-cron-secret' as string | null,
+  tasks: [] as (() => Promise<unknown>)[],
+}))
+
+vi.mock('@/db', () => ({
+  getDb: async () => drizzle(pool),
+  getPgPool: async () => pool,
+}))
+
+vi.mock('next/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('next/server')>()),
+  after: (task: () => Promise<unknown>) => state.tasks.push(task),
+}))
+
+vi.mock('@/lib/config', () => ({
+  serverConfig: {
+    nutshell: { requireApiKey: () => 'test-only' },
+    emailCapture: {
+      get enabled() {
+        return state.enabled
+      },
+      get accountId() {
+        return state.accountId
+      },
+      get encryptionKey() {
+        return state.encryptionKey
+      },
+    },
+    leadNotifications: { integrationEmail: 'rep@example.test' },
+    cron: {
+      get secret() {
+        return state.cronSecret
+      },
+    },
+  },
+}))
+
+beforeAll(async () => {
+  if (!enabled) return
+  const root = resolve('.amp/in/orb-backup')
+  mkdirSync(root, { recursive: true })
+  directory = mkdtempSync(`${root}/email-capture-pg-`)
+  execFileSync(
+    'initdb',
+    ['-D', directory, '-U', 'postgres', '-A', 'trust', '--no-locale'],
+    { stdio: 'pipe' },
+  )
+  execFileSync(
+    'pg_ctl',
+    [
+      '-D',
+      directory,
+      '-l',
+      `${directory}/postgres.log`,
+      '-o',
+      `-h '' -k ${directory}`,
+      '-w',
+      'start',
+    ],
+    { stdio: 'pipe' },
+  )
+  started = true
+  pool = new Pool({ host: directory, user: 'postgres', database: 'postgres' })
+  await pool.query('CREATE EXTENSION vector')
+  for (const migration of readMigrationFiles({ migrationsFolder: 'drizzle' })) {
+    for (const sql of migration.sql) await pool.query(sql)
+  }
+}, 30_000)
+
+beforeEach(async () => {
+  state.enabled = true
+  state.accountId = 'synthetic-account'
+  state.encryptionKey = encryptionKey
+  state.cronSecret = 'test-cron-secret'
+  state.tasks.length = 0
+  if (!enabled) return
+  await pool.query(
+    'TRUNCATE lead_records, nutshell_leads RESTART IDENTITY CASCADE',
+  )
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+afterAll(async () => {
+  await pool?.end()
+  if (started)
+    execFileSync('pg_ctl', ['-D', directory, '-m', 'fast', '-w', 'stop'], {
+      stdio: 'pipe',
+    })
+  if (directory) rmSync(directory, { recursive: true, force: true })
+})
+
+function restEmail(
+  id: number,
+  options: {
+    subject: string
+    body: string
+    bodyHtml?: string | null
+    from: string[]
+    to: string[]
+    withPdf?: boolean
+    rev?: string
+  },
+) {
+  const emailId = `${id}-emails`
+  const fileId = `${id * 10}-files`
+  return {
+    meta: { instanceId: 'synthetic-account' },
+    emails: [
+      {
+        id: emailId,
+        rev: options.rev ?? 'rev-1',
+        subject: options.subject,
+        body: options.body,
+        bodyHtml: options.bodyHtml ?? null,
+        failedToSend: false,
+        isAutomatedReply: false,
+        createdTime: 1796320000,
+        modifiedTime: 1796320000,
+        sentTime: 1796320000,
+        deletedTime: null,
+        links: {
+          from: options.from,
+          to: options.to,
+          cc: [],
+          bcc: [],
+          files: options.withPdf ? [fileId] : [],
+        },
+      },
+    ],
+    files: options.withPdf
+      ? [
+          {
+            id: fileId,
+            filename: 'proposal.pdf',
+            mimetype: 'application/pdf',
+            href: `https://app.nutshell.com/rest/emails/${emailId}/files/${fileId}`,
+            rev: 'f-1',
+            createdTime: 1796320000,
+            modifiedTime: 1796320000,
+            deletedTime: null,
+            isAvailable: true,
+            links: { parent: { id: emailId } },
+          },
+        ]
+      : [],
+  }
+}
+
+test('skips non-platform leads, respects feature flag, and enforces cron auth', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  const { GET } = await import(cronEntry)
+
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (100, NULL)',
+  )
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+
+  state.enabled = false
+  expect(await processEmailCapture()).toEqual({ state: 'disabled' })
+  expect(fetchMock).not.toHaveBeenCalled()
+
+  state.enabled = true
+  expect(await processEmailCapture()).toEqual({ state: 'idle' })
+  expect(fetchMock).not.toHaveBeenCalled()
+
+  expect(
+    (await GET(new Request('http://localhost/api/cron/capture-emails'))).status,
+  ).toBe(401)
+  expect(
+    (
+      await GET(
+        new Request('http://localhost/api/cron/capture-emails', {
+          headers: { authorization: 'Bearer wrong-secret' },
+        }),
+      )
+    ).status,
+  ).toBe(401)
+  const ok = await GET(
+    new Request('http://localhost/api/cron/capture-emails', {
+      headers: { authorization: 'Bearer test-cron-secret' },
+    }),
+  )
+  expect(ok.status).toBe(200)
+  expect(await ok.json()).toEqual({ state: 'idle' })
+
+  state.cronSecret = null
+  expect(
+    (await GET(new Request('http://localhost/api/cron/capture-emails'))).status,
+  ).toBe(503)
+})
+
+test('captures full confirmed email exchanges and PDF attachments across timeline pages, isolates uncertain emails, and deduplicates', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (501, now())',
+  )
+
+  const fetchedEmailUrls: string[] = []
+  let timelinePagesRequested = 0
+  const page1 = Array.from({ length: 100 }, (_, i) =>
+    i === 0
+      ? { id: 7001, entityType: 'Emails', leads: [{ id: 501 }] }
+      : { id: 9000 + i, entityType: 'Activities', leads: [{ id: 501 }] },
+  )
+  const page2 = [
+    { id: 7002, entityType: 'Emails', leads: [{ id: 501 }] },
+    // Shared across two leads -> must be recorded as uncertain, not copied into confirmed emails.
+    { id: 7003, entityType: 'Emails', leads: [{ id: 501 }, { id: 999 }] },
+    // Missing direct lead link -> must be recorded as uncertain.
+    { id: 7004, entityType: 'Emails', leads: [] },
+  ]
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'https://app.nutshell.com/rest/leads/501-leads') {
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '501-leads' }],
+        })
+      }
+      if (url === 'https://app.nutshell.com/api/v1/json') {
+        const body = JSON.parse(String(init?.body))
+        expect(body.method).toBe('findTimeline')
+        timelinePagesRequested++
+        return Response.json({
+          result: body.params.page === 1 ? page1 : page2,
+        })
+      }
+      if (url === 'https://app.nutshell.com/rest/emails/7001-emails') {
+        fetchedEmailUrls.push(url)
+        return Response.json(
+          restEmail(7001, {
+            subject: 'Denver billboard options',
+            body: 'Attached are three I-25 boards at $4,500/4wk.',
+            bodyHtml: '<p>Attached are three I-25 boards at $4,500/4wk.</p>',
+            from: ['rep@example.test'],
+            to: ['buyer@alpine.test'],
+            withPdf: true,
+          }),
+        )
+      }
+      if (
+        url ===
+        'https://app.nutshell.com/rest/emails/7001-emails/files/70010-files'
+      ) {
+        return new Response(samplePdf, {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        })
+      }
+      if (url === 'https://app.nutshell.com/rest/emails/7002-emails') {
+        fetchedEmailUrls.push(url)
+        return Response.json(
+          restEmail(7002, {
+            subject: 'Re: Denver billboard options',
+            body: 'Board #2 works if we can hold May 1 start.',
+            from: ['buyer@alpine.test'],
+            to: ['rep@example.test'],
+          }),
+        )
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    }),
+  )
+
+  const first = await processEmailCapture(501)
+  expect(first).toMatchObject({ state: 'partial', capturedEmails: 2 })
+  expect(timelinePagesRequested).toBe(2)
+  expect(fetchedEmailUrls).toEqual([
+    'https://app.nutshell.com/rest/emails/7001-emails',
+    'https://app.nutshell.com/rest/emails/7002-emails',
+  ])
+
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    credentials: 'unused',
+    allowedLeadIds: [501],
+  })
+  const trace = await reader.read(501)
+  expect(trace.emails.map((e) => e.emailId).sort()).toEqual([
+    '7001-emails',
+    '7002-emails',
+  ])
+  expect(trace.attachments).toHaveLength(1)
+  expect(trace.attachments[0]).toMatchObject({
+    emailId: '7001-emails',
+    filename: 'proposal.pdf',
+    state: 'captured',
+  })
+
+  const outbound = await reader.emailOriginal(501, trace.emails[0].id)
+  const inbound = await reader.emailOriginal(501, trace.emails[1].id)
+  const subjects = [outbound.subject, inbound.subject].sort()
+  expect(subjects).toEqual([
+    'Denver billboard options',
+    'Re: Denver billboard options',
+  ])
+  const pdf = await reader.original(501, trace.attachments[0].documentId!)
+  expect(pdf.equals(samplePdf)).toBe(true)
+
+  // Verify uncertain emails were logged in run manifest without entering lead_email_versions.
+  const latestRun = trace.runs.at(-1)!
+  const manifest = latestRun.manifest as Array<{
+    emailId?: string
+    state: string
+  }>
+  expect(manifest).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ emailId: '7003-emails', state: 'uncertain' }),
+      expect.objectContaining({ emailId: '7004-emails', state: 'uncertain' }),
+    ]),
+  )
+
+  // Make lead immediately due again and verify already-captured emails are skipped.
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 501`,
+    [new Date(Date.now() - 1000).toISOString()],
+  )
+  fetchedEmailUrls.length = 0
+  const second = await processEmailCapture(501)
+  expect(second).toMatchObject({ state: 'partial', capturedEmails: 0 })
+  expect(fetchedEmailUrls).toEqual([])
+})
+
+test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  const closedOld = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at, closed_at) VALUES (601, now(), $1)',
+    [closedOld],
+  )
+  const timelineEmails = Array.from({ length: 23 }, (_, i) => ({
+    id: 8001 + i,
+    entityType: 'Emails',
+    leads: [{ id: 601 }],
+  }))
+  const controller = new AbortController()
+  let interrupt = false
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'https://app.nutshell.com/rest/leads/601-leads') {
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '601-leads' }],
+        })
+      }
+      if (url === 'https://app.nutshell.com/api/v1/json') {
+        const body = JSON.parse(String(init?.body))
+        return Response.json({
+          result: body.params.page === 1 ? timelineEmails : [],
+        })
+      }
+      const match = url.match(/\/rest\/emails\/(\d+)-emails$/)
+      if (match) {
+        const id = Number(match[1])
+        if (interrupt && id === 8022) {
+          controller.abort()
+          expect(init?.signal?.aborted).toBe(true)
+          throw controller.signal.reason
+        }
+        return Response.json(
+          restEmail(id, {
+            subject: `Msg ${id}`,
+            body: `Body ${id}`,
+            from: ['rep@example.test'],
+            to: ['buyer@example.test'],
+          }),
+        )
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    }),
+  )
+
+  const [a, b] = await Promise.all([
+    processEmailCapture(601),
+    processEmailCapture(601),
+  ])
+  expect([a.state, b.state].sort()).toEqual(['busy', 'partial'])
+
+  const afterBatch1 = (
+    await pool.query(
+      'SELECT email_capture FROM nutshell_leads WHERE nutshell_lead_id = 601',
+    )
+  ).rows[0].email_capture
+  expect(afterBatch1.state).toBe('partial')
+  expect(
+    (await pool.query('SELECT count(*)::int AS n FROM lead_email_versions'))
+      .rows[0].n,
+  ).toBe(20)
+
+  // Force next batch due and drain the remaining 3 emails.
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 601`,
+    [new Date(Date.now() - 1000).toISOString()],
+  )
+  interrupt = true
+  await expect(processEmailCapture(601, controller.signal)).rejects.toThrow()
+  interrupt = false
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 601`,
+    [new Date(Date.now() - 1000).toISOString()],
+  )
+  const batch2 = await processEmailCapture(601)
+  expect(batch2).toMatchObject({ state: 'completed', capturedEmails: 2 })
+  expect(
+    (await pool.query('SELECT count(*)::int AS n FROM lead_email_versions'))
+      .rows[0].n,
+  ).toBe(23)
+
+  const afterBatch2 = (
+    await pool.query(
+      'SELECT email_capture FROM nutshell_leads WHERE nutshell_lead_id = 601',
+    )
+  ).rows[0].email_capture
+  expect(afterBatch2.state).toBe('idle')
+  // Closed >30 days ago -> next refresh scheduled ~24 hours out (>20h).
+  const delayMs = Date.parse(afterBatch2.nextAttemptAt) - Date.now()
+  expect(delayMs).toBeGreaterThan(20 * 60 * 60 * 1000)
+})
+
+test('resumes beyond twenty timeline pages and restarts completed sweeps', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (801, now())',
+  )
+  const pages: number[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/801-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '801-leads' }],
+        })
+      if (url.endsWith('/json')) {
+        const page = JSON.parse(String(init?.body)).params.page
+        pages.push(page)
+        return Response.json({
+          result:
+            page <= 20
+              ? Array.from({ length: 100 }, (_, id) => ({
+                  id,
+                  entityType: 'Activities',
+                }))
+              : [{ id: 8801, entityType: 'Emails', leads: [801] }],
+        })
+      }
+      return Response.json(
+        restEmail(8801, {
+          subject: 'Late reply',
+          body: 'Please send the contract',
+          from: ['buyer@example.test'],
+          to: ['rep@example.test'],
+        }),
+      )
+    }),
+  )
+  expect(await processEmailCapture(801)).toMatchObject({
+    state: 'partial',
+    capturedEmails: 0,
+  })
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb('2000-01-01T00:00:00Z'::text))`,
+  )
+  expect(await processEmailCapture(801)).toMatchObject({
+    state: 'completed',
+    capturedEmails: 1,
+  })
+  expect(pages).toEqual(Array.from({ length: 21 }, (_, i) => i + 1))
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb('2000-01-01T00:00:00Z'::text))`,
+  )
+  await processEmailCapture(801)
+  expect(pages[21]).toBe(1)
+})
+
+test('checkpoints discovery before interrupted email reads and resumes without repeating discovery', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (811, now())',
+  )
+  const controller = new AbortController()
+  let timelineReads = 0
+  let interrupt = true
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/811-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '811-leads' }],
+        })
+      if (url.endsWith('/json')) {
+        timelineReads++
+        return Response.json({
+          result: [{ id: 8811, entityType: 'Emails', leads: [811] }],
+        })
+      }
+      if (interrupt) {
+        const saved = (
+          await pool.query(
+            'SELECT email_capture FROM nutshell_leads WHERE nutshell_lead_id=811',
+          )
+        ).rows[0].email_capture
+        expect(saved.scan.pending).toEqual([
+          expect.objectContaining({ emailId: '8811-emails' }),
+        ])
+        controller.abort()
+        throw controller.signal.reason
+      }
+      return Response.json(
+        restEmail(8811, {
+          subject: 'Approval',
+          body: 'Proceed with the agreement',
+          from: ['buyer@example.test'],
+          to: ['rep@example.test'],
+        }),
+      )
+    }),
+  )
+  await expect(processEmailCapture(811, controller.signal)).rejects.toThrow()
+  interrupt = false
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+  )
+  expect(await processEmailCapture(811)).toMatchObject({
+    state: 'completed',
+    capturedEmails: 1,
+  })
+  expect(timelineReads).toBe(1)
+})
+
+test('retains malformed email associations as uncertain and refuses an unidentifiable email row', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (812, now())',
+  )
+  let malformedId = false
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      if (String(input).endsWith('/812-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '812-leads' }],
+        })
+      return Response.json({
+        result: [
+          malformedId
+            ? { entityType: 'Emails', id: 'invalid' }
+            : { entityType: 'Emails', id: 8812, leads: 'invalid' },
+        ],
+      })
+    }),
+  )
+  expect(await processEmailCapture(812)).toMatchObject({
+    state: 'partial',
+    capturedEmails: 0,
+  })
+  const manifest = (await pool.query('SELECT manifest FROM lead_capture_runs'))
+    .rows[0].manifest
+  expect(manifest).toContainEqual(
+    expect.objectContaining({ emailId: '8812-emails', state: 'uncertain' }),
+  )
+  expect(
+    (await pool.query('SELECT count(*)::int AS n FROM lead_email_versions'))
+      .rows[0].n,
+  ).toBe(0)
+  malformedId = true
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+  )
+  await expect(processEmailCapture(812)).rejects.toThrow(
+    'Malformed timeline email',
+  )
+  expect(
+    (await pool.query('SELECT email_capture FROM nutshell_leads')).rows[0]
+      .email_capture.state,
+  ).toBe('partial')
+})
+
+test('cron drains multiple due leads and continues past an upstream failure', async () => {
+  const { GET } = await import(cronEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (901, now()), (902, now()), (903, now())',
+  )
+  const seen: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      const id = url.match(/(90[123])-leads$/)?.[1]
+      if (id) {
+        seen.push(id)
+        if (id === '902') return new Response(null, { status: 503 })
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: `${id}-leads` }],
+        })
+      }
+      return Response.json({ result: [] })
+    }),
+  )
+  const response = await GET(
+    new Request('http://localhost/api/cron/capture-emails', {
+      headers: { authorization: 'Bearer test-cron-secret' },
+    }),
+  )
+  expect(response.status).toBe(200)
+  expect(seen.sort()).toEqual(['901', '902', '903'])
+  expect(await response.json()).toMatchObject({ processed: 3, failed: 1 })
+})
+
+test('backs off on upstream failure and refuses mismatched Nutshell account', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (701, now())',
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        meta: { instanceId: 'wrong-account' },
+        leads: [{ id: '701-leads' }],
+      }),
+    ),
+  )
+
+  await expect(processEmailCapture(701)).rejects.toThrow()
+  const stored = (
+    await pool.query(
+      'SELECT email_capture FROM nutshell_leads WHERE nutshell_lead_id = 701',
+    )
+  ).rows[0].email_capture
+  expect(stored.state).toBe('partial')
+  expect(stored.attempts).toBe(1)
+  expect(
+    (await pool.query('SELECT count(*)::int AS n FROM lead_email_versions'))
+      .rows[0].n,
+  ).toBe(0)
+})

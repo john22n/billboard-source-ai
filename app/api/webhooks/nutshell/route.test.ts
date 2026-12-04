@@ -115,3 +115,43 @@ it('keeps valid web-lead create notifications durable when a batch also contains
   })
   expect((await POST(updateOnly)).status).toBe(400)
 })
+
+it('schedules email capture via after() for eligible platform-created leads when enabled', async () => {
+  vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'false')
+  vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'false')
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
+  const updated = new Request(request(), {
+    body: JSON.stringify({
+      events: [
+        {
+          id: '20-events',
+          payloadType: 'leads',
+          action: 'update',
+          links: { payloads: ['101-leads'] },
+        },
+      ],
+    }),
+  })
+  const response = await POST(updated)
+  expect(response.status).toBe(202)
+  expect(mocks.after).toHaveBeenCalledOnce()
+
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'false')
+  mocks.after.mockClear()
+  const disabled = await POST(
+    new Request(request(), {
+      body: JSON.stringify({
+        events: [
+          {
+            id: '21-events',
+            payloadType: 'leads',
+            action: 'update',
+            links: { payloads: ['101-leads'] },
+          },
+        ],
+      }),
+    }),
+  )
+  expect(disabled.status).toBe(200)
+  expect(mocks.after).not.toHaveBeenCalled()
+})
