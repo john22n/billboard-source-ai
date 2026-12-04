@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
@@ -94,11 +95,11 @@ beforeAll(async () => {
   )
   started = true
   pool = new Pool({ host: directory, user: 'postgres', database: 'postgres' })
-  await pool.query(
-    readFileSync('drizzle/0016_lead_attachment_capture.sql', 'utf8'),
-  )
-  await pool.query(readFileSync('drizzle/0017_lead_note_capture.sql', 'utf8'))
-  await pool.query(readFileSync('drizzle/0018_lead_email_capture.sql', 'utf8'))
+  await pool.query('CREATE EXTENSION vector')
+  for (const migration of readMigrationFiles({ migrationsFolder: 'drizzle' }))
+    for (const sql of migration.sql) await pool.query(sql)
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) SELECT id, now() FROM generate_series(101,106) id;
+    INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
 }, 30000)
 
 beforeEach(async () => {
@@ -113,6 +114,19 @@ afterAll(async () => {
       stdio: 'pipe',
     })
 })
+
+it.skipIf(!enabled)(
+  'rejects an allowed ID without a platform creation record before reading any evidence',
+  async () => {
+    const capture = await importer([999])
+    const fetcher = vi.fn(async () => Response.json(email()))
+    vi.stubGlobal('fetch', fetcher)
+    await expect(capture.capture({ ...scope, leadId: 999 })).rejects.toThrow(
+      'Lead was not created by this platform',
+    )
+    expect(fetcher).not.toHaveBeenCalled()
+  },
+)
 
 it.skipIf(!enabled)(
   'captures an empty-body PDF with source provenance and preserves its first observation on retry',
@@ -356,7 +370,8 @@ it.skipIf(!enabled)(
       leadId: 106,
       emails: [{ ...scope.emails[0], emailId: '208-emails' }],
     }
-    expect((await capture.capture(request)).state).toBe('failed')
+    // The email itself is now retained even though its attachment rows are missing.
+    expect((await capture.capture(request)).state).toBe('partial')
     detail = email('311-files', '208-emails')
     detail.meta.instanceId = 'another-account'
     expect((await capture.capture(request)).state).toBe('failed')
@@ -679,22 +694,10 @@ it.skipIf(!enabled)(
   },
 )
 
-async function emailImporter(allowedLeadIds = [101]) {
-  const modulePath = './lead-attachment-capture'
-  const { createAttachmentCapture } = await import(modulePath)
-  return createAttachmentCapture({
-    pool,
-    accountId: 'synthetic-account',
-    credentials: 'synthetic-credentials',
-    encryptionKey: Buffer.alloc(32, 7),
-    allowedLeadIds,
-  })
-}
-
 it.skipIf(!enabled)(
   'preserves complete sales and client email bodies and recipients without stripping quoted history, and versions edits',
   async () => {
-    const capture = await emailImporter()
+    const capture = await importer()
     const body =
       'Hi Alex,\nHere is the proposal.\n\nRegards, Sales\n> Client: Can you send pricing?\n' +
       'Long message text. '.repeat(9000)
@@ -743,10 +746,10 @@ it.skipIf(!enabled)(
     expect(first.emails).toHaveLength(2)
     const sent = first.emails.find(
       (e: { emailId: string }) => e.emailId === '201-emails',
-    )
+    )!
     const received = first.emails.find(
       (e: { emailId: string }) => e.emailId === '202-emails',
-    )
+    )!
     expect(await capture.emailOriginal(101, sent.id)).toMatchObject({
       subject: outbound.subject,
       body,
@@ -770,11 +773,18 @@ it.skipIf(!enabled)(
     await capture.capture(request)
     const changed = await capture.read(101)
     expect(changed.emails).toHaveLength(3)
+    expect((await capture.emailOriginal(101, changed.emails[2].id)).body).toBe(
+      outbound.body,
+    )
     expect((await capture.emailOriginal(101, sent.id)).body).toBe(body)
     await expect(
-      (await emailImporter([102])).emailOriginal(101, sent.id),
+      (await importer([102])).emailOriginal(101, sent.id),
     ).rejects.toThrow('Lead access denied')
-    const wrongLead = await emailImporter([101, 102])
+    const wrongLead = await importer([101, 102])
+    expect((await wrongLead.capture({ ...request, leadId: 102 })).state).toBe(
+      'failed',
+    )
+    expect((await wrongLead.read(102)).emails).toHaveLength(0)
     await expect(wrongLead.emailOriginal(102, sent.id)).rejects.toThrow(
       'Email unavailable',
     )
@@ -784,7 +794,7 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'retains full email text even when attachment listing fails, and distinguishes absent bodies from empty ones',
   async () => {
-    const capture = await emailImporter()
+    const capture = await importer()
     let message: Record<string, unknown> = {
       id: '201-emails',
       subject: 'Re: Signed agreement',
@@ -824,6 +834,16 @@ it.skipIf(!enabled)(
     expect(result.emails[2].contentState).toBe('captured')
     expect((await capture.emailOriginal(101, result.emails[2].id)).body).toBe(
       '',
+    )
+    message = {
+      id: '201-emails',
+      bodyHtml: '<p>HTML-only customer reply</p>',
+      links: { files: [] },
+    }
+    expect((await capture.capture(scope)).state).toBe('completed')
+    result = await capture.read(101)
+    expect(await capture.emailOriginal(101, result.emails[3].id)).toMatchObject(
+      { body: null, bodyHtml: message.bodyHtml },
     )
   },
 )

@@ -1,0 +1,1 @@
+ALTER TABLE "nutshell_leads" ADD COLUMN "note_delivery" jsonb;

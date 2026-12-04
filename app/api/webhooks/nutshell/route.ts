@@ -1,11 +1,16 @@
 import { after } from 'next/server'
 import { z } from 'zod'
+import { and, inArray, isNotNull } from 'drizzle-orm'
 import { serverConfig } from '@/lib/config'
-import { nutshellWebhookInbox } from '@/db/schema'
+import {
+  leadTrackingInbox,
+  nutshellWebhookInbox,
+  nutshellLeads,
+} from '@/db/schema'
 import { leadIdPattern, secretsMatch } from '@/lib/lead-notifications/store'
 
 export const runtime = 'nodejs'
-export const maxDuration = 30
+export const maxDuration = 60
 
 const envelope = z.object({
   events: z
@@ -21,6 +26,7 @@ const envelope = z.object({
 })
 const leadCreated = z.object({
   id: z.string().regex(/^[1-9]\d{0,19}-events$/),
+  createdTime: z.number().int().positive().max(253402300799).optional(),
   links: z.object({
     payloads: z.array(z.string().regex(leadIdPattern)).min(1).max(1000),
   }),
@@ -54,15 +60,27 @@ async function readEnvelope(request: Request) {
   return parsed
 }
 
-function leadReferences(parsed: z.infer<typeof envelope>) {
-  const rows: { eventId: string; leadId: string }[] = []
+type LeadReference = { eventId: string; leadId: string; eventAt: Date | null }
+
+function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
+  const rows: LeadReference[] = []
   for (const event of parsed.events) {
-    if (event.payloadType !== 'leads' || event.action !== 'create') continue
+    if (
+      event.payloadType !== 'leads' ||
+      (createdOnly && event.action !== 'create')
+    )
+      continue
     const result = leadCreated.safeParse(event)
     if (!result.success)
       return Response.json({ error: 'Invalid lead event' }, { status: 400 })
     for (const leadId of result.data.links.payloads)
-      rows.push({ eventId: result.data.id, leadId })
+      rows.push({
+        eventId: result.data.id,
+        leadId,
+        eventAt: result.data.createdTime
+          ? new Date(result.data.createdTime * 1000)
+          : null,
+      })
     if (rows.length > 1000)
       return Response.json(
         { error: 'Too many lead references' },
@@ -72,32 +90,64 @@ function leadReferences(parsed: z.infer<typeof envelope>) {
   return rows
 }
 
-export async function POST(request: Request) {
-  const secret = serverConfig.nutshell.webhookSecret
-  if (!secret || secret.length < 32)
-    return Response.json({ error: 'Webhook unavailable' }, { status: 503 })
-
-  const tokens = new URL(request.url).searchParams.getAll('token')
-  if (tokens.length !== 1 || !secretsMatch(tokens[0], secret))
-    return Response.json({ error: 'Unauthorized' }, { status: 401 })
-
-  const parsed = await readEnvelope(request)
-  if (parsed instanceof Response) return parsed
-  const rows = leadReferences(parsed)
-  if (rows instanceof Response) return rows
-  if (!rows.length) return Response.json({ accepted: 0 })
-
+async function acceptReferences(
+  rows: LeadReference[],
+  changes: LeadReference[],
+) {
   try {
     const { getDb } = await import('@/db')
     const db = await getDb()
-    // One atomic insert: acknowledge only once the entire batch is durable.
-    // Store identifiers, not customer data or untrusted embedded URLs/owners.
-    const inserted = await db
-      .insert(nutshellWebhookInbox)
-      .values(rows)
-      .onConflictDoNothing()
-      .returning()
-    if (serverConfig.leadNotifications.enabled) {
+    const platformIds = changes.length
+      ? await db
+          .select({ id: nutshellLeads.nutshellLeadId })
+          .from(nutshellLeads)
+          .where(
+            and(
+              inArray(
+                nutshellLeads.nutshellLeadId,
+                changes.map((row) => Number(row.leadId.split('-')[0])),
+              ),
+              isNotNull(nutshellLeads.platformCreatedAt),
+            ),
+          )
+      : []
+    const eligible = new Set(platformIds.map((row) => row.id))
+    const platformChanges = changes.filter((row) =>
+      eligible.has(Number(row.leadId.split('-')[0])),
+    )
+    // Both inserts are replay-safe; acknowledge only after both are durable.
+    // Do not trust embedded customer state, URLs, actors, or owners.
+    const inserted = rows.length
+      ? await db
+          .insert(nutshellWebhookInbox)
+          .values(rows.map(({ eventId, leadId }) => ({ eventId, leadId })))
+          .onConflictDoNothing()
+          .returning()
+      : []
+    const tracked = platformChanges.length
+      ? await db
+          .insert(leadTrackingInbox)
+          .values(
+            platformChanges.map((row) => ({
+              key: `${row.eventId}:${row.leadId}`,
+              leadId: Number(row.leadId.split('-')[0]),
+              eventId: row.eventId,
+              eventAt: row.eventAt,
+            })),
+          )
+          .onConflictDoNothing()
+          .returning()
+      : []
+    if (platformChanges.length)
+      after(async () => {
+        try {
+          const { processLeadTracking } = await import('@/lib/lead-tracking')
+          await processLeadTracking()
+        } catch {
+          console.error('Lead tracking processing unavailable')
+        }
+      })
+    if (rows.length && serverConfig.leadNotifications.enabled) {
       after(async () => {
         try {
           const { processLeadNotifications } =
@@ -111,9 +161,39 @@ export async function POST(request: Request) {
         }
       })
     }
-    return Response.json({ accepted: inserted.length }, { status: 202 })
+    return Response.json(
+      {
+        accepted: inserted.length,
+        ...(changes.length ? { trackingAccepted: tracked.length } : {}),
+      },
+      { status: 202 },
+    )
   } catch {
     // Never log the request URL, token, payload, or a DB error with bind values.
     return Response.json({ error: 'Webhook unavailable' }, { status: 503 })
   }
+}
+
+export async function POST(request: Request) {
+  const secret = serverConfig.nutshell.webhookSecret
+  if (!secret || secret.length < 32)
+    return Response.json({ error: 'Webhook unavailable' }, { status: 503 })
+  const tokens = new URL(request.url).searchParams.getAll('token')
+  if (tokens.length !== 1 || !secretsMatch(tokens[0], secret))
+    return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const parsed = await readEnvelope(request)
+  if (parsed instanceof Response) return parsed
+  const rows = leadReferences(parsed)
+  if (rows instanceof Response) return rows
+  const changes = serverConfig.leadTracking.enabled
+    ? leadReferences(parsed, false)
+    : []
+  if (changes instanceof Response) return changes
+  // RPC and the local lead schema use signed integer IDs. Reject rather than truncate.
+  if (
+    changes.some((row) => BigInt(row.leadId.split('-')[0]) > BigInt(2147483647))
+  )
+    return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
+  if (!rows.length && !changes.length) return Response.json({ accepted: 0 })
+  return acceptReferences(rows, changes)
 }

@@ -10,6 +10,14 @@
       "schedule": "0 5 * * 1"
     },
     {
+      "path": "/api/cron/capture-transcripts",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/process-lead-tracking",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/process-lead-notifications",
       "schedule": "* * * * *"
     },

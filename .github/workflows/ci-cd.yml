@@ -49,6 +49,8 @@ jobs:
         run: pnpm test:db:runtime
       - name: Rehearse guarded production import on disposable databases
         run: pnpm test:db:production
+      - run: pnpm test:db:tracking
+      - run: pnpm test:db:attachments
 
   verify-dev:
     name: Verify Cloud SQL dev identity (read-only)

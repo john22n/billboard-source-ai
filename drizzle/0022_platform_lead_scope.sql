@@ -1,0 +1,1 @@
+ALTER TABLE "nutshell_leads" ADD COLUMN "platform_created_at" timestamp with time zone;

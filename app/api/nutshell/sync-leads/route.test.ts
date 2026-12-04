@@ -43,9 +43,9 @@ it('maps RPC Pending separately from Won and does not overwrite a lead after a f
       lead.value,
     ]),
   ).toEqual([
-    [1, 0, '0'],
-    [2, 1, '0'],
-    [3, 2, '0'],
-    [4, 3, '0'],
+    [1, 1, '0'],
+    [2, 10, '0'],
+    [3, 11, '0'],
+    [4, 12, '0'],
   ])
 })

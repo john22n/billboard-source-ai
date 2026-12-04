@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { upsertNutshellLead } from '@/lib/dal'
+import { scheduleTranscriptCapture } from '@/lib/lead-transcript-capture'
 import { nutshellRequest } from '@/lib/nutshell'
+import {
+  deliverLeadNote,
+  noteHash,
+  type NoteDelivery,
+} from '@/lib/nutshell-notes'
 import {
   imageReceiptData,
   imageSchema,
@@ -474,10 +480,59 @@ function buildLeadPayload(options: {
   return { lead, description }
 }
 
+async function persistLeadWithNote(
+  lead: Parameters<typeof upsertNutshellLead>[0],
+  text: string,
+  credentials: string,
+  hasTranscript: boolean,
+) {
+  let noteDelivery: NoteDelivery | undefined = text
+    ? {
+        state: 'attempting',
+        noteId: null,
+        contentHash: noteHash(text),
+        checkedAt: new Date().toISOString(),
+      }
+    : undefined
+  try {
+    await upsertNutshellLead({
+      ...lead,
+      noteDelivery,
+      transcriptCapture: hasTranscript
+        ? {
+            state: 'pending',
+            attempts: 0,
+            nextAttemptAt: new Date().toISOString(),
+          }
+        : undefined,
+    })
+    if (noteDelivery) {
+      noteDelivery = await deliverLeadNote(
+        lead.nutshellLeadId,
+        text,
+        credentials,
+        undefined,
+        true,
+      )
+      await upsertNutshellLead({
+        nutshellLeadId: lead.nutshellLeadId,
+        noteDelivery,
+      })
+      if (hasTranscript && noteDelivery.state === 'verified')
+        scheduleTranscriptCapture(lead.nutshellLeadId)
+    }
+  } catch {
+    if (noteDelivery) noteDelivery = { ...noteDelivery, state: 'unknown' }
+    console.error('Failed to persist lead/note delivery metadata')
+  }
+  return noteDelivery
+}
+
 async function createLeadAndPersist(options: {
   lead: Record<string, unknown>
   description: string
   noteParts: string[]
+  hasTranscript: boolean
   credentials: string
   userEmail: string
   session: MockupSession
@@ -513,35 +568,24 @@ async function createLeadAndPersist(options: {
     )
   }
   const leadId = result?.result?.id
-  if (leadId && noteParts.length) {
-    try {
-      await nutshellRequest(
-        'newNote',
+  const noteText = noteParts.join('\n')
+  const noteDelivery = leadId
+    ? await persistLeadWithNote(
         {
-          entity: { id: leadId, entityType: 'Leads' },
-          note: noteParts.join('\n'),
+          nutshellLeadId: Number(leadId),
+          description,
+          status: 0,
+          assigneeEmail: userEmail,
+          createdByUserId: session.userId,
+          callTranscript: options.callTranscript?.trim() || null,
+          nutshellCreatedAt: new Date(),
+          platformCreatedAt: new Date(),
         },
+        noteText,
         credentials,
+        options.hasTranscript,
       )
-    } catch (noteError) {
-      console.error('Failed to post note to Nutshell lead:', noteError)
-    }
-  }
-  if (leadId) {
-    try {
-      await upsertNutshellLead({
-        nutshellLeadId: Number(leadId),
-        description,
-        status: 0,
-        assigneeEmail: userEmail,
-        createdByUserId: session.userId,
-        callTranscript: options.callTranscript?.trim() || null,
-        nutshellCreatedAt: new Date(),
-      })
-    } catch (dbError) {
-      console.error('Failed to save lead to local DB:', dbError)
-    }
-  }
+    : undefined
   let imageAttachmentFailed = false
   let imageAttachmentReceipt: string | undefined
   if (leadId && options.mockupImage) {
@@ -566,6 +610,11 @@ async function createLeadAndPersist(options: {
     accountId,
     imageAttachmentFailed,
     imageAttachmentReceipt,
+    noteDelivery,
+    noteRecovery:
+      noteDelivery && noteDelivery.state !== 'verified'
+        ? { leadId: Number(leadId), text: noteText }
+        : undefined,
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
       : 'Lead created successfully in Nutshell',
@@ -646,6 +695,7 @@ export async function POST(req: NextRequest) {
       lead,
       description,
       noteParts,
+      hasTranscript: !!data.transcript?.trim(),
       credentials,
       userEmail,
       session,

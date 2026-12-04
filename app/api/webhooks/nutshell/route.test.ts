@@ -3,6 +3,7 @@ const mocks = vi.hoisted(() => ({ after: vi.fn(), returning: vi.fn() }))
 vi.mock('next/server', () => ({ after: mocks.after }))
 vi.mock('@/db', () => ({
   getDb: async () => ({
+    select: () => ({ from: () => ({ where: async () => [{ id: 101 }] }) }),
     insert: () => ({
       values: () => ({
         onConflictDoNothing: () => ({ returning: mocks.returning }),
@@ -16,6 +17,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.stubEnv('NUTSHELL_WEBHOOK_SECRET', 'a'.repeat(32))
   vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
+  vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'false')
   vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2026-11-09T00:00:00Z')
   vi.stubEnv('NUTSHELL_API_KEY', 'synthetic')
   vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'rep@example.test')

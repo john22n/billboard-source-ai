@@ -147,13 +147,104 @@ export const nutshellLeads = pgTable('nutshell_leads', {
     onDelete: 'set null',
   }),
   nutshellCreatedAt: timestamp('nutshell_created_at'),
+  platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
   closedAt: timestamp('closed_at'),
+  noteDelivery:
+    jsonb('note_delivery').$type<import('@/lib/nutshell-notes').NoteDelivery>(),
+  transcriptCapture: jsonb('transcript_capture').$type<{
+    state: 'pending' | 'running' | 'captured'
+    attempts: number
+    nextAttemptAt: string
+    runId?: string
+  }>(),
   syncedAt: timestamp('synced_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
 export type NutshellLead = InferSelectModel<typeof nutshellLeads>
 export type NewNutshellLead = typeof nutshellLeads.$inferInsert
+
+export interface LeadTrackingSnapshot {
+  rev: string
+  description: string | null
+  stageId: number | null
+  stageName: string | null
+  pipelineId: number | null
+  pipelineName: string | null
+  status: 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
+  isComplete: boolean
+  completePipelineId: number
+  completeStageId: number
+  assigneeId: string | null
+  assigneeEmail: string | null
+  value: string | null
+  currency: string | null
+  sourceIds: number[]
+  createdAt: string | null
+  closedAt: string | null
+}
+
+// Authoritative snapshots are separate from the legacy call-only reporting cache.
+export const leadTrackingState = pgTable(
+  'lead_tracking_state',
+  {
+    leadId: integer('lead_id').primaryKey(),
+    version: text('version').notNull(),
+    snapshot: jsonb('snapshot').$type<LeadTrackingSnapshot>().notNull(),
+    syncedAt: timestamp('synced_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [index('lead_tracking_state_sync_idx').on(table.syncedAt)],
+)
+
+export const leadTrackingHistory = pgTable(
+  'lead_tracking_history',
+  {
+    id: serial('id').primaryKey(),
+    leadId: integer('lead_id')
+      .notNull()
+      .references(() => leadTrackingState.leadId),
+    kind: text('kind').$type<'baseline' | 'stage' | 'status'>().notNull(),
+    previous: jsonb('previous').$type<LeadTrackingSnapshot>(),
+    current: jsonb('current').$type<LeadTrackingSnapshot>().notNull(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }),
+    observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+    triggerEventId: text('trigger_event_id'),
+    triggerEventAt: timestamp('trigger_event_at', { withTimezone: true }),
+    receivedAt: timestamp('received_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('lead_tracking_history_lead_idx').on(table.leadId, table.id),
+    check(
+      'lead_tracking_history_kind',
+      sql`${table.kind} IN ('baseline', 'stage', 'status')`,
+    ),
+  ],
+)
+
+export const leadTrackingInbox = pgTable(
+  'lead_tracking_inbox',
+  {
+    key: text('key').primaryKey(),
+    leadId: integer('lead_id').notNull(),
+    eventId: text('event_id'),
+    eventAt: timestamp('event_at', { withTimezone: true }),
+    receivedAt: timestamp('received_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    attempts: integer('attempts').default(0).notNull(),
+    processedAt: timestamp('processed_at', { withTimezone: true }),
+    leaseToken: text('lease_token'),
+  },
+  (table) => [
+    index('lead_tracking_inbox_retry_idx').on(
+      table.processedAt,
+      table.nextAttemptAt,
+    ),
+  ],
+)
 
 // Imported Neon aggregate, intentionally separate from individual app leads.
 export const nutshellLeadSummarySnapshot = pgTable(
@@ -387,3 +478,12 @@ export const callAssessments = pgTable(
     ),
   ],
 )
+
+export {
+  leadRecords,
+  leadCaptureRuns,
+  leadDocuments,
+  leadDocumentAttachments,
+  leadNoteVersions,
+  leadEmailVersions,
+} from './attachment-schema'

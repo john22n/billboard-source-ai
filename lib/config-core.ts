@@ -169,6 +169,16 @@ export interface ServerConfig {
   callAssessments: {
     enabled: boolean
   }
+  leadTracking: {
+    enabled: boolean
+    completePipelineId: string | null
+    completeStageId: string | null
+  }
+  transcriptCapture: {
+    enabled: boolean
+    accountId: string | null
+    encryptionKey: string | null
+  }
   leadNotifications: {
     inboxEnabled: boolean
     enabled: boolean
@@ -712,6 +722,30 @@ export function createServerConfig(env: EnvSource): ServerConfig {
     callAssessments: {
       get enabled() {
         return optionalString(env, 'CALL_ASSESSMENTS_ENABLED') === 'true'
+      },
+    },
+    leadTracking: {
+      get enabled() {
+        return optionalString(env, 'NUTSHELL_LEAD_TRACKING_ENABLED') === 'true'
+      },
+      get completePipelineId() {
+        return optionalString(env, 'NUTSHELL_COMPLETE_PIPELINE_ID')
+      },
+      get completeStageId() {
+        return optionalString(env, 'NUTSHELL_COMPLETE_STAGE_ID')
+      },
+    },
+    transcriptCapture: {
+      get enabled() {
+        return (
+          optionalString(env, 'NUTSHELL_TRANSCRIPT_CAPTURE_ENABLED') === 'true'
+        )
+      },
+      get accountId() {
+        return optionalString(env, 'NUTSHELL_CAPTURE_ACCOUNT_ID')
+      },
+      get encryptionKey() {
+        return optionalString(env, 'LEAD_CAPTURE_ENCRYPTION_KEY')
       },
     },
     leadNotifications: {

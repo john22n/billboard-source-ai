@@ -99,6 +99,8 @@ type NutshellResult = {
   error?: string
   missingFields?: unknown
   leadId?: number
+  noteDelivery?: { state: string; noteId: number | null }
+  noteRecovery?: { leadId: number; text: string }
   imageAttachmentFailed?: boolean
   imageAttachmentReceipt?: string
 }
@@ -116,6 +118,13 @@ function handleNutshellResponse(
   actions: NutshellResponseActions,
 ) {
   if (response.ok) {
+    if (result.noteRecovery) {
+      const message = `Lead #${result.leadId} exists, but its note is not verified. Click Nutshell to check/retry only the note. Keep this tab open; do not resubmit the lead.`
+      actions.updateSubmissionStatus('error')
+      actions.updateSubmissionMessage(message)
+      showErrorToast(message)
+      return
+    }
     actions.updateSubmissionStatus('success')
     const message = result.imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached. Retry or download them from Creative Studio. Do not resubmit the Lead Form.'
@@ -1136,6 +1145,8 @@ function useNutshellSubmission(
     'idle' | 'success' | 'error'
   >('idle')
   const [nutshellMessage, setNutshellMessage] = useState('')
+  const [noteRecovery, setNoteRecovery] =
+    useState<NutshellResult['noteRecovery']>()
   const [validationErrors, setValidationErrors] = useState<string[]>([])
   const resetValidation = useCallback(() => {
     dismissToasts()
@@ -1145,6 +1156,7 @@ function useNutshellSubmission(
   }, [])
   const clearAllWithValidation = useCallback(() => {
     resetValidation()
+    setNoteRecovery(undefined)
     clearAll()
   }, [resetValidation, clearAll])
   useEffect(() => {
@@ -1170,22 +1182,30 @@ function useNutshellSubmission(
       additionalContacts,
     )
     try {
-      const response = await fetch('/api/nutshell/create-lead', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
+      const response = await fetch(
+        noteRecovery
+          ? '/api/nutshell/recover-note'
+          : '/api/nutshell/create-lead',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(noteRecovery ?? payload),
+        },
+      )
       const result: NutshellResult = await response.json()
-      if (response.ok && useMockupStore.getState().epoch === mockupEpoch) {
-        useMockupStore
-          .getState()
-          .recordSubmittedLead(
-            result.leadId,
-            formData.entityName,
-            !!result.imageAttachmentFailed,
-            result.imageAttachmentReceipt,
-            payload.mockupImage,
-          )
+      if (response.ok) {
+        setNoteRecovery(result.noteRecovery)
+        if (!noteRecovery && useMockupStore.getState().epoch === mockupEpoch) {
+          useMockupStore
+            .getState()
+            .recordSubmittedLead(
+              result.leadId,
+              formData.entityName,
+              !!result.imageAttachmentFailed,
+              result.imageAttachmentReceipt,
+              payload.mockupImage,
+            )
+        }
       }
       handleNutshellResponse(response, result, {
         updateSubmissionStatus: setNutshellStatus,
@@ -1193,7 +1213,7 @@ function useNutshellSubmission(
         setValidationErrors,
         clearAll,
       })
-      if (response.ok) onSuccess()
+      if (response.ok && !result.noteRecovery) onSuccess()
     } catch (error) {
       console.error('Error submitting to Nutshell:', error)
       setNutshellStatus('error')
@@ -1207,6 +1227,7 @@ function useNutshellSubmission(
     ballpark,
     fullTranscript,
     additionalContacts,
+    noteRecovery,
     clearAll,
     onSuccess,
   ])
