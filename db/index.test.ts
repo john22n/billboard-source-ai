@@ -3,7 +3,7 @@ import type { IdentityPoolClient } from 'google-auth-library'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { Pool } from 'pg'
+import { Client, Pool } from 'pg'
 import { sql } from 'drizzle-orm'
 import { user } from './schema'
 
@@ -74,6 +74,7 @@ afterEach(async () => {
   await database.closeDb?.()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 it('initializes only on demand, shares concurrent first requests, and can close and reopen', async () => {
@@ -118,30 +119,157 @@ it('lets concurrent callers observe initialization failure and recovers on a lat
   expect(external.authClients).toHaveLength(2)
 })
 
-it('fetches and verifies a fresh subject token on every credential refresh', async () => {
-  const { getDb } = await import(entryPath)
-  await getDb()
-  expect(external.authClients[0].scopes).toContain(
-    'https://www.googleapis.com/auth/sqlservice.login',
-  )
-  external.token
-    .mockResolvedValueOnce('first-token')
-    .mockResolvedValueOnce('rotated-token')
-  expect(await external.authClients[0].retrieveSubjectToken()).toBe(
-    'first-token',
-  )
-  expect(await external.authClients[0].retrieveSubjectToken()).toBe(
-    'rotated-token',
-  )
-  expect(external.token).toHaveBeenCalledWith({
-    audience:
-      'https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider',
+it.each([
+  { code: 'ECONNRESET' },
+  { code: 'ENOSQLADMINEPH', errors: [{ response: { status: 503 } }] },
+])(
+  'recovers a transient setup failure without exposing provider details: %j',
+  async (error) => {
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    external.getOptions.mockRejectedValueOnce(
+      Object.assign(new Error('secret account details'), error),
+    )
+    const { getDb } = await import(entryPath)
+    const results = await Promise.all([getDb(), getDb()])
+    expect(results[0]).toBe(results[1])
+    expect(log.mock.calls).toEqual([
+      [
+        JSON.stringify({
+          event: 'database_connection_retry',
+          phase: 'initialize',
+        }),
+      ],
+    ])
+  },
+)
+
+it.each([
+  { code: '28P01' },
+  { code: '42501' },
+  { code: 'ERR_JWT_CLAIM_VALIDATION_FAILED' },
+  { response: { status: 403 }, cause: { code: 'ECONNRESET' } },
+  { code: 'ENOSQLADMIN', errors: [{ response: { status: 404 } }] },
+  new Error('unclassified configuration error'),
+])(
+  'does not retry permanent or unclassified setup failures: %j',
+  async (error) => {
+    external.getOptions.mockRejectedValueOnce(error)
+    const { getDb } = await import(entryPath)
+    await expect(getDb()).rejects.toBe(error)
+    expect(await getDb()).toBeDefined()
+  },
+)
+
+it('bounds setup recovery to one retry and allows a later request to recover', async () => {
+  const error = Object.assign(new Error('temporary outage'), {
+    code: 'ECONNRESET',
   })
-  expect(external.verify.mock.calls.map(([token]) => token)).toEqual([
-    'first-token',
-    'rotated-token',
-  ])
+  external.getOptions.mockRejectedValueOnce(error).mockRejectedValueOnce(error)
+  const { getDb } = await import(entryPath)
+  await expect(getDb()).rejects.toBe(error)
+  expect(await getDb()).toBeDefined()
 })
+
+it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
+  'refreshes expired credentials after idle and recovers from a %s failure without returning stale credentials',
+  async (failurePoint) => {
+    // Keep Google's real credential cache, expiry checks, exchange and
+    // impersonation logic. Only the identity provider and HTTP boundary are fake;
+    // this does not exercise a live Cloud SQL socket or a Vercel runtime token.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'))
+    const { getDb } = await import(entryPath)
+    await getDb()
+    const auth = external.authClients[0]
+    let subject = 'first'
+    let unavailable = false
+    external.token.mockImplementation(async () => {
+      if (unavailable && failurePoint === 'subject')
+        throw new Error('subject unavailable')
+      return subject
+    })
+    external.verify.mockImplementation(async () => {
+      if (unavailable && failurePoint === 'verification')
+        throw new Error('invalid token signature')
+      return { payload: claims }
+    })
+    // Both STS and IAM clients use this public HTTP transport prototype. Reject
+    // every unexpected URL so no credentials or requests can leave the test.
+    vi.spyOn(
+      Object.getPrototypeOf(auth.transporter),
+      'request',
+    ).mockImplementation(async (request: unknown) => {
+      const options = request as {
+        url?: string | URL
+        data?: unknown
+        headers?: HeadersInit
+      }
+      if (String(options.url) === 'https://sts.googleapis.com/v1/token') {
+        if (unavailable && failurePoint === 'exchange')
+          throw new Error('exchange unavailable')
+        expect(options.data).toBeInstanceOf(URLSearchParams)
+        const body = options.data as URLSearchParams
+        expect(body.get('audience')).toBe(
+          '//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider',
+        )
+        expect(body.get('subject_token')).toBe(subject)
+        return {
+          data: {
+            access_token: `sts-${subject}`,
+            expires_in: 3600,
+            token_type: 'Bearer',
+          },
+        }
+      }
+      if (
+        String(options.url) ===
+        'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/app%40project.iam.gserviceaccount.com:generateAccessToken'
+      ) {
+        if (unavailable && failurePoint === 'impersonation')
+          throw new Error('impersonation unavailable')
+        expect(new Headers(options.headers).get('authorization')).toBe(
+          `Bearer sts-${subject}`,
+        )
+        expect(options.data).toEqual({
+          scope: [
+            'https://www.googleapis.com/auth/sqlservice.admin',
+            'https://www.googleapis.com/auth/sqlservice.login',
+          ],
+          lifetime: '3600s',
+        })
+        return {
+          data: {
+            accessToken: `database-${subject}`,
+            expireTime: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+        }
+      }
+      throw new Error('Unexpected outbound authentication request')
+    })
+
+    expect((await auth.getAccessToken()).token).toBe('database-first')
+    vi.setSystemTime(new Date('2026-12-03T00:30:00Z'))
+    subject = 'rotated'
+    expect((await auth.getAccessToken()).token).toBe('database-first')
+
+    vi.setSystemTime(new Date('2026-12-03T01:01:00Z'))
+    unavailable = true
+    const results = await Promise.allSettled([
+      auth.getAccessToken(),
+      auth.getAccessToken(),
+    ])
+    expect(results.map((result) => result.status)).toEqual([
+      'rejected',
+      'rejected',
+    ])
+    unavailable = false
+    expect((await auth.getAccessToken()).token).toBe('database-rotated')
+
+    vi.setSystemTime(new Date('2026-12-03T04:00:00Z'))
+    subject = 'after-idle'
+    expect((await auth.getAccessToken()).token).toBe('database-after-idle')
+  },
+)
 
 it.each([
   { owner_id: 'other-owner' },
@@ -333,6 +461,56 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       const { rateLimit } = await import('../lib/rate-limit')
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(true)
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(false)
+      // A failed connection handshake must not restart this healthy request or
+      // replay the rate-limit write. Use the real pg pool and disposable server.
+      const healthy = await db.$client.connect()
+      try {
+        const connect = vi.spyOn(Client.prototype, 'connect')
+        connect.mockImplementationOnce((callback) => {
+          ;(callback as (error: Error) => void)(
+            Object.assign(new Error('temporary reset'), { code: 'ECONNRESET' }),
+          )
+        })
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        connect.mockRestore()
+        expect((await healthy.query('SELECT 29::int AS answer')).rows).toEqual([
+          { answer: 29 },
+        ])
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          true,
+        )
+        expect((await rateLimit('recovery', 'caller', 3, 60)).allowed).toBe(
+          false,
+        )
+      } finally {
+        healthy.release()
+      }
+      // PostgreSQL sequences survive rollback. A retry of a dispatched command
+      // would consume a second value even though the original result was lost.
+      await admin.query(`
+        CREATE SEQUENCE write_attempts;
+        GRANT USAGE, SELECT ON SEQUENCE write_attempts TO billboard_app_dev;
+        CREATE FUNCTION fail_after_effect() RETURNS void LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM nextval('write_attempts');
+          RAISE EXCEPTION USING ERRCODE = '08006', MESSAGE = 'connection failure after effect';
+        END $$;
+      `)
+      await expect(
+        db.execute(sql`SELECT fail_after_effect()`),
+      ).rejects.toThrow()
+      expect(
+        (
+          await db.execute(
+            sql`SELECT last_value::int AS attempts FROM write_attempts`,
+          )
+        ).rows,
+      ).toEqual([{ attempts: 1 }])
       await db.transaction(async (transaction: typeof db) => {
         await transaction.execute(
           sql`INSERT INTO parents (name) VALUES ('committed')`,

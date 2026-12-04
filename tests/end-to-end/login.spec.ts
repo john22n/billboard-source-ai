@@ -1,4 +1,8 @@
 import { expect, test } from 'playwright/test'
+import { hash } from 'bcrypt'
+import { jwtVerify } from 'jose'
+import { Pool } from 'pg'
+import { databaseUrl, jwtSecret } from './environment'
 
 for (const path of ['/', '/login']) {
   test(`launch announcement appears on a fresh visit to ${path}`, async ({
@@ -68,4 +72,106 @@ test('login validates email and lets users return from the password step', async
   await continueButton.click()
   await expect(password).toHaveValue('')
   await expect(page).toHaveURL(/\/login$/)
+})
+
+test('password login recovers after database failure, survives reload, and ends on logout', async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(120_000)
+  const email = 'e2e-login@billboardsource.com'
+  const password = 'local-only-login-password'
+  const pool = new Pool({ connectionString: databaseUrl })
+  try {
+    await pool.query(
+      'INSERT INTO "User" (id, email, password, role) VALUES ($1, $2, $3, $4)',
+      ['e2e-password-login', email, await hash(password, 10), 'user'],
+    )
+    // Password authentication is real; automatic passkey enrollment is separate.
+    await page.route('**/api/passkey/register-options', (route) =>
+      route.fulfill({ status: 403, json: { error: 'Not part of this test' } }),
+    )
+    await page.goto('/dashboard')
+    await expect(page).toHaveURL(/\/login$/)
+    await page.getByLabel('Email', { exact: true }).fill(email)
+    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+    await page
+      .getByLabel('Password', { exact: true })
+      .fill('wrong-local-password')
+    await page.getByRole('button', { name: 'Login', exact: true }).click()
+    await expect(
+      page.getByText('Invalid email or password', { exact: true }),
+    ).toBeVisible()
+    expect(
+      (await context.cookies()).find((cookie) => cookie.name === 'auth_token'),
+    ).toBeUndefined()
+
+    // Break only this disposable database, through the same rate-limit SQL
+    // reached before password verification. Never fake the login response.
+    await pool.query(
+      'ALTER TABLE rate_limit_buckets RENAME TO unavailable_rate_limit_buckets',
+    )
+    try {
+      await page.getByLabel('Password', { exact: true }).fill(password)
+      await page.getByRole('button', { name: 'Login', exact: true }).click()
+      await expect(
+        page.getByText('An error occured while signing in', { exact: true }),
+      ).toBeVisible()
+      expect(
+        (await context.cookies()).find(
+          (cookie) => cookie.name === 'auth_token',
+        ),
+      ).toBeUndefined()
+    } finally {
+      await pool.query(
+        'ALTER TABLE unavailable_rate_limit_buckets RENAME TO rate_limit_buckets',
+      )
+    }
+
+    await page.getByRole('button', { name: 'Login', exact: true }).click()
+    // The first authenticated request compiles the dashboard on the dev server.
+    await expect(page).toHaveURL(/\/dashboard$/, { timeout: 60_000 })
+    await expect(
+      page.getByRole('tablist', { name: 'Form views' }),
+    ).toBeVisible()
+    const cookie = (await context.cookies()).find(
+      (cookie) => cookie.name === 'auth_token',
+    )
+    expect(cookie).toMatchObject({
+      httpOnly: true,
+      sameSite: 'Lax',
+      path: '/',
+      expires: -1,
+    })
+    const { payload } = await jwtVerify(
+      cookie!.value,
+      new TextEncoder().encode(jwtSecret),
+    )
+    expect(payload).toMatchObject({
+      userId: 'e2e-password-login',
+      email,
+      role: 'user',
+    })
+    expect(payload.exp! - payload.iat!).toBe(10 * 60 * 60)
+
+    await page.reload()
+    await expect(page).toHaveURL(/\/dashboard$/)
+    await expect(
+      page.getByRole('tablist', { name: 'Form views' }),
+    ).toBeVisible()
+    expect((await page.request.post('/api/auth/logout')).status()).toBe(200)
+    expect(
+      (await context.cookies()).find((cookie) => cookie.name === 'auth_token'),
+    ).toBeUndefined()
+    await page.goto('/dashboard')
+    await expect(page).toHaveURL(/\/login$/)
+  } finally {
+    try {
+      await pool.query('DELETE FROM "User" WHERE id = $1', [
+        'e2e-password-login',
+      ])
+    } finally {
+      await pool.end()
+    }
+  }
 })

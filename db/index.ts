@@ -5,11 +5,15 @@ import { Pool } from 'pg'
 import * as schema from './schema'
 import { serverConfig } from '@/lib/config'
 import { createCloudSqlPool } from './cloud-sql'
+import { retryConnectionAcquisition } from './connection-recovery'
 
 async function createDatabase() {
   const cloudSql = serverConfig.database.cloudSql
   if (cloudSql) {
-    const { pool, close } = await createCloudSqlPool(cloudSql)
+    const { pool, close } = await retryConnectionAcquisition(
+      () => createCloudSqlPool(cloudSql),
+      'initialize',
+    )
     return {
       db: drizzlePostgres({ client: pool, schema, casing: 'snake_case' }),
       close,
