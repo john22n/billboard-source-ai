@@ -179,6 +179,34 @@ async function claimConferenceHandoff(options: ConferenceEnd) {
   }
 }
 
+async function releaseConferenceHandoff(
+  client: TwilioClient,
+  claim: NonNullable<Awaited<ReturnType<typeof claimConferenceHandoff>>>,
+) {
+  const { task, attributes } = claim
+  // A wrap-up callback may have completed the task since our claim.
+  // Release only our lease using the latest version and attributes.
+  const current = await task.fetch()
+  const etag = taskVersion(client)
+  const currentAttributes = JSON.parse(current.attributes || '{}')
+  const handoff = handoffSchema.safeParse(
+    currentAttributes.conference_handoff,
+  ).data
+  if (
+    handoff &&
+    !handoff.delivered &&
+    handoff.conferenceSid === attributes.conference_handoff.conferenceSid &&
+    handoff.leaseUntil === attributes.conference_handoff.leaseUntil
+  )
+    await task.update({
+      ifMatch: etag,
+      attributes: JSON.stringify({
+        ...currentAttributes,
+        conference_handoff: { ...handoff, leaseUntil: 0 },
+      }),
+    })
+}
+
 async function deliverConferenceHandoff(
   options: ConferenceEnd,
   claim: NonNullable<Awaited<ReturnType<typeof claimConferenceHandoff>>>,
@@ -233,18 +261,9 @@ async function deliverConferenceHandoff(
     // If the redirect succeeded but acknowledgement failed, retain the lease;
     // cross-API delivery is not an exactly-once transaction.
     if (!delivered)
-      await task
-        .update({
-          ifMatch: etag,
-          attributes: JSON.stringify({
-            ...attributes,
-            conference_handoff: {
-              ...attributes.conference_handoff,
-              leaseUntil: 0,
-            },
-          }),
-        })
-        .catch(() => {})
+      await releaseConferenceHandoff(client, claim).catch(() => {
+        // Preserve the original failure if cleanup also fails or conflicts.
+      })
     throw error
   }
 }
