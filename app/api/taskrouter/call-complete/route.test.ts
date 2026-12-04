@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   fetchTask: vi.fn(),
   updateTask: vi.fn(),
+  fetchReservation: vi.fn(),
   participants: vi.fn(),
   fetchCall: vi.fn(),
   updateCall: vi.fn(),
@@ -13,10 +14,16 @@ vi.mock('@/lib/twilio-webhook', () => ({
   isValidTwilioWebhook: async () => true,
 }))
 vi.mock('@/lib/call-attempt-outcomes', () => ({
+  recordAcceptedAttempt: vi.fn(),
   recordMissedAttempt: mocks.missed,
 }))
+vi.mock('@/db', () => ({ getDb: vi.fn() }))
 vi.mock('@/lib/config', () => ({
   serverConfig: {
+    taskRouter: {
+      requireWorkspaceSid: () => 'WStest',
+      requireActivitySid: () => 'WAbusy',
+    },
     twilio: {
       requireAccountCredentials: () => ({
         accountSid: 'ACtest',
@@ -35,7 +42,14 @@ vi.mock('twilio', () => ({
     taskrouter: {
       v1: {
         workspaces: () => ({
-          tasks: () => ({ fetch: mocks.fetchTask, update: mocks.updateTask }),
+          tasks: () => ({
+            fetch: mocks.fetchTask,
+            update: mocks.updateTask,
+            reservations: (sid: string) => ({
+              fetch: () => mocks.fetchReservation(sid),
+            }),
+          }),
+          workers: () => ({ update: vi.fn() }),
         }),
       },
     },
@@ -45,23 +59,53 @@ vi.mock('twilio', () => ({
 }))
 
 import { POST } from './route'
+import { POST as taskEvent } from '../events/route'
 
 let attributes: Record<string, unknown>
 let status: string
 let version: number
 let destination: URL | undefined
-function request() {
+function request(event = 'conference-end', conferenceSid = 'CFtest') {
   return new Request(
     'https://app.example/api/taskrouter/call-complete?taskSid=WTtest&workspaceSid=WStest&workerSid=WKtest&reservationSid=WRtest',
     {
       method: 'POST',
       body: new URLSearchParams({
-        StatusCallbackEvent: 'conference-end',
-        ConferenceSid: 'CFtest',
+        StatusCallbackEvent: event,
+        ConferenceSid: conferenceSid,
       }),
     },
   )
 }
+
+function acceptedEvent(reservationSid = 'WRaccepted') {
+  return new Request('https://app.example/api/taskrouter/events', {
+    method: 'POST',
+    body: new URLSearchParams({
+      EventType: 'reservation.accepted',
+      TaskSid: 'WTtest',
+      WorkspaceSid: 'WStest',
+      WorkerSid: 'WKaccepted',
+      ReservationSid: reservationSid,
+      WorkerAttributes: JSON.stringify({ email: 'rep@example.test' }),
+    }),
+  })
+}
+
+function normalConference() {
+  attributes.call_offer = {
+    workerSid: 'WKaccepted',
+    reservationSid: 'WRaccepted',
+    mode: 'conference',
+    status: 'ringing',
+    channel: null,
+  }
+  attributes.conference = {
+    sid: 'CFtest',
+    participants: { worker: 'CAworker', customer: 'CAcaller' },
+  }
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   status = 'assigned'
@@ -96,6 +140,13 @@ beforeEach(() => {
     return {}
   })
   mocks.participants.mockResolvedValue([])
+  mocks.fetchReservation.mockImplementation(async (sid) => {
+    // Reservation responses have their own version, not the task's ETag.
+    mocks.httpClient.lastResponse.headers.etag = 'reservation-version'
+    return sid === 'WRaccepted'
+      ? { sid, workerSid: 'WKaccepted', reservationStatus: 'accepted' }
+      : { sid, workerSid: 'WKtest', reservationStatus: 'canceled' }
+  })
   mocks.fetchCall.mockResolvedValue({ status: 'in-progress' })
   mocks.updateCall.mockImplementation(async ({ url }) => {
     destination = new URL(url)
@@ -105,6 +156,164 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 afterEach(() => vi.restoreAllMocks())
+
+it('records the accepted normal offer after an early start callback with stale URL identity', async () => {
+  normalConference()
+  status = 'reserved'
+  mocks.fetchReservation.mockResolvedValueOnce({
+    workerSid: 'WKaccepted',
+    reservationStatus: 'pending',
+  })
+  expect((await POST(request('conference-start'))).status).toBe(200)
+  expect(attributes.call_offer).toMatchObject({ status: 'ringing' })
+
+  status = 'assigned'
+  expect((await taskEvent(acceptedEvent())).status).toBe(204)
+  expect(attributes.call_offer).toMatchObject({
+    workerSid: 'WKaccepted',
+    reservationSid: 'WRaccepted',
+    status: 'answered',
+    channel: 'browser',
+  })
+  expect((await POST(request())).status).toBe(200)
+  expect(status).toBe('completed')
+  expect(destination).toBeUndefined()
+  expect(mocks.missed).not.toHaveBeenCalled()
+})
+
+it.each([
+  { snapshotStatus: 'reserved', offerStatus: 'answered', channel: 'browser' },
+  { snapshotStatus: 'canceled', offerStatus: 'ringing', channel: null },
+])(
+  'reconciles authoritative acceptance with a $snapshotStatus task snapshot without changing its lifecycle',
+  async ({ snapshotStatus, offerStatus, channel }) => {
+    normalConference()
+    status = snapshotStatus
+    expect((await taskEvent(acceptedEvent())).status).toBe(204)
+    expect(attributes.call_offer).toMatchObject({
+      status: offerStatus,
+      channel,
+    })
+    expect(status).toBe(snapshotStatus)
+  },
+)
+
+it.each(['conference-start', 'conference-end'])(
+  'reconciles %s from the current accepted reservation, not the stale callback URL',
+  async (event) => {
+    normalConference()
+    // Offers already in flight when the mode tag is deployed still reconcile.
+    attributes.call_offer = {
+      workerSid: 'WKaccepted',
+      reservationSid: 'WRaccepted',
+      status: 'ringing',
+      channel: null,
+    }
+    expect((await POST(request(event))).status).toBe(200)
+    expect(attributes.call_offer).toMatchObject({
+      reservationSid: 'WRaccepted',
+      status: 'answered',
+      channel: 'browser',
+    })
+    expect(destination).toBeUndefined()
+    expect(mocks.missed).not.toHaveBeenCalled()
+  },
+)
+
+it('does not treat early simultaneous-ring acceptance as a screened human answer', async () => {
+  normalConference()
+  attributes.call_offer = {
+    workerSid: 'WKaccepted',
+    reservationSid: 'WRaccepted',
+    mode: 'simultaneous',
+    status: 'ringing',
+    channel: null,
+  }
+  expect((await taskEvent(acceptedEvent())).status).toBe(204)
+  expect((await POST(request('conference-start'))).status).toBe(200)
+  expect(attributes.call_offer).toMatchObject({
+    status: 'ringing',
+    channel: null,
+  })
+})
+
+it('ignores an accepted event for an older reservation', async () => {
+  normalConference()
+  expect((await taskEvent(acceptedEvent('WRold'))).status).toBe(204)
+  expect(attributes.call_offer).toMatchObject({ status: 'ringing' })
+})
+
+it('preserves a screened cell answer when an accepted event arrives late', async () => {
+  normalConference()
+  attributes.call_offer = {
+    workerSid: 'WKaccepted',
+    reservationSid: 'WRaccepted',
+    mode: 'simultaneous',
+    status: 'answered',
+    channel: 'cell',
+  }
+  expect((await taskEvent(acceptedEvent())).status).toBe(204)
+  expect(attributes.call_offer).toMatchObject({
+    status: 'answered',
+    channel: 'cell',
+  })
+})
+
+it.each(['pending', 'canceled'])(
+  'does not infer an answer from a %s reservation',
+  async (reservationStatus) => {
+    normalConference()
+    mocks.fetchReservation.mockResolvedValue({
+      workerSid: 'WKaccepted',
+      reservationStatus,
+    })
+    expect((await POST(request('conference-start'))).status).toBe(200)
+    expect(attributes.call_offer).toMatchObject({ status: 'ringing' })
+  },
+)
+
+it('ignores a callback from another conference', async () => {
+  normalConference()
+  expect((await POST(request('conference-start', 'CFother'))).status).toBe(200)
+  expect(attributes.call_offer).toMatchObject({ status: 'ringing' })
+})
+
+it('does not overwrite a replacement offer after a version conflict', async () => {
+  normalConference()
+  const update = mocks.updateTask.getMockImplementation()!
+  mocks.updateTask.mockImplementationOnce(async (input) => {
+    attributes.call_offer = {
+      workerSid: 'WKreplacement',
+      reservationSid: 'WRreplacement',
+      mode: 'simultaneous',
+      status: 'ringing',
+      channel: null,
+    }
+    attributes.concurrent_value = 'preserved'
+    version++
+    return update(input)
+  })
+  expect((await taskEvent(acceptedEvent())).status).toBe(204)
+  expect(attributes.call_offer).toMatchObject({
+    reservationSid: 'WRreplacement',
+    status: 'ringing',
+  })
+  expect(attributes.concurrent_value).toBe('preserved')
+})
+
+it('reconciles an ended normal call even if wrap-up already completed the task', async () => {
+  normalConference()
+  status = 'completed'
+  mocks.fetchReservation.mockResolvedValue({
+    workerSid: 'WKaccepted',
+    reservationStatus: 'completed',
+  })
+  expect((await POST(request())).status).toBe(200)
+  expect(status).toBe('completed')
+  expect(attributes.call_offer).toMatchObject({ status: 'answered' })
+  expect(destination).toBeUndefined()
+  expect(mocks.missed).not.toHaveBeenCalled()
+})
 
 it('persists retry routing, completes the task and redirects the live caller only once', async () => {
   expect((await POST(request())).status).toBe(200)
