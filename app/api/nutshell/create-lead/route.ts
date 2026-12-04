@@ -484,6 +484,7 @@ async function createLeadAndPersist(options: {
   contactIds: number[]
   accountId: number | null
   mockupImage?: MockupImage
+  callTranscript?: string
 }) {
   const {
     lead,
@@ -534,6 +535,7 @@ async function createLeadAndPersist(options: {
         status: 0,
         assigneeEmail: userEmail,
         createdByUserId: session.userId,
+        callTranscript: options.callTranscript?.trim() || null,
         nutshellCreatedAt: new Date(),
       })
     } catch (dbError) {
@@ -650,6 +652,7 @@ export async function POST(req: NextRequest) {
       contactIds,
       accountId,
       mockupImage: data.mockupImage,
+      callTranscript: data.transcript,
     })
   } catch (error) {
     console.error('Error creating Nutshell lead:', error)

@@ -7,6 +7,7 @@ import { callTranscriptionOptions } from '@/lib/call-transcription'
 
 interface UseOpenAITranscriptionOptions {
   onStatusChange?: (status: string) => void
+  assessmentsEnabled?: boolean
 }
 
 interface TranscriptionSession {
@@ -30,6 +31,119 @@ interface TranscriptionToken {
 interface AudioSource {
   stream: MediaStream | null | undefined
   speaker: 'agent' | 'caller'
+}
+
+interface CallCapture {
+  callSid: string
+  assessmentsEnabled: boolean
+  turns: Map<string, TranscriptItem>
+  pending: Set<string>
+  starts: Map<string, number>
+  speaking: Map<string, string>
+  incomplete: boolean
+  stopping: boolean
+  closed: boolean
+}
+
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+function recordCaptureEvent(
+  capture: CallCapture,
+  speaker: 'agent' | 'caller',
+  message: { type: string; item_id: string; transcript: string },
+) {
+  const id = `${speaker}:${message.item_id}`
+  if (message.type === 'input_audio_buffer.speech_started') {
+    capture.starts.set(id, Date.now())
+    capture.speaking.set(speaker, id)
+    capture.pending.add(id)
+  }
+  if (message.type === 'input_audio_buffer.speech_stopped')
+    capture.speaking.delete(speaker)
+  if (message.type === 'input_audio_buffer.committed') capture.pending.add(id)
+  if (
+    message.type === 'conversation.item.input_audio_transcription.completed'
+  ) {
+    capture.pending.delete(id)
+    if (capture.speaking.get(speaker) === id) capture.speaking.delete(speaker)
+    capture.turns.set(id, {
+      id,
+      speaker,
+      text: message.transcript,
+      isFinal: true,
+      timestamp: capture.starts.get(id) ?? Date.now(),
+    })
+  }
+  if (
+    ['error', 'conversation.item.input_audio_transcription.failed'].includes(
+      message.type,
+    )
+  )
+    capture.incomplete = true
+}
+
+async function drainCapture(
+  capture: CallCapture,
+  endingSessions: TranscriptionSession[],
+  endedAt: number,
+) {
+  for (const session of endingSessions) {
+    // Stop sending live microphone audio while receiving outstanding text.
+    for (const sender of session.pc.getSenders()) {
+      void sender.replaceTrack(null).catch(() => {
+        capture.incomplete = true
+      })
+    }
+    if (
+      capture.speaking.has(session.speaker) &&
+      session.dc?.readyState === 'open'
+    ) {
+      try {
+        session.dc.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+      } catch {
+        capture.incomplete = true
+      }
+    }
+  }
+  // Allow VAD and in-flight final events after hangup. Timeouts mean incomplete,
+  // never poor rep performance.
+  await delay(1200)
+  const deadline = endedAt + 5000
+  while (capture.pending.size && Date.now() < deadline) await delay(100)
+  capture.closed = true
+  endingSessions.forEach((session) => {
+    session.dc?.close()
+    session.pc.close()
+  })
+}
+
+async function saveCapture(capture: CallCapture) {
+  const body = JSON.stringify({
+    callSid: capture.callSid,
+    transcript: {
+      turns: [...capture.turns.values()]
+        .sort((a, b) => a.timestamp - b.timestamp)
+        .map(({ id, speaker, text }) => ({ id, speaker, text })),
+      incomplete: capture.incomplete || capture.pending.size > 0,
+    },
+  })
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch('/api/call-assessments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (response.ok) return
+      if (response.status < 500 && response.status !== 429) break
+    } catch {
+      /* Retry transport errors with the same immutable call payload. */
+    }
+    await delay(1000 * (attempt + 1))
+  }
+  throw new Error('Call assessment could not be saved')
 }
 
 async function fetchTranscriptionToken(
@@ -80,14 +194,16 @@ export function useOpenAITranscription(
   const sessions = useRef<TranscriptionSession[]>([])
   const costLogs = useRef<CostLog[]>([])
   const transcriptionGeneration = useRef(0)
+  const activeCapture = useRef<CallCapture | null>(null)
+  const [pendingAssessments, setPendingAssessments] = useState(0)
 
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([])
   const [partials, setPartials] = useState<TranscriptItem[]>([])
   // History and extraction still use the latest partial as an activity signal.
   // The transcript view receives every pending utterance in speech-start order.
-  const interim = partials.at(-1)
-  const interimTranscript = interim?.text ?? ''
-  const interimSpeaker = interim?.speaker ?? null
+  const { text: interimTranscript, speaker: interimSpeaker } = partials.at(
+    -1,
+  ) ?? { text: '', speaker: null }
 
   const reportStatus = useCallback(
     (status: string) => {
@@ -101,16 +217,15 @@ export function useOpenAITranscription(
       stream: MediaStream,
       speaker: 'agent' | 'caller',
       ephemeralKey: string,
-      generation: number,
+      capture: CallCapture,
     ): Promise<TranscriptionSession | null> => {
-      const startedAt = new Map<string, number>()
-      const completed = new Set<string>()
+      const pc = new RTCPeerConnection()
       try {
-        const pc = new RTCPeerConnection()
         const audioTrack = stream.getAudioTracks()[0]
 
         if (!audioTrack) {
           console.error(`No audio track for ${speaker}`)
+          pc.close()
           return null
         }
 
@@ -118,6 +233,19 @@ export function useOpenAITranscription(
         console.log(`Added ${speaker} audio track`)
 
         const dc = pc.createDataChannel('oai-events')
+        dc.onerror = () => {
+          capture.incomplete = true
+        }
+        dc.onclose = () => {
+          if (!capture.closed) capture.incomplete = true
+        }
+        pc.onconnectionstatechange = () => {
+          if (
+            !capture.closed &&
+            ['failed', 'disconnected'].includes(pc.connectionState)
+          )
+            capture.incomplete = true
+        }
 
         dc.onopen = () => {
           console.log(`${speaker} data channel opened`)
@@ -145,24 +273,23 @@ export function useOpenAITranscription(
         }
 
         dc.onmessage = (event) => {
-          if (generation !== transcriptionGeneration.current) return
+          // Keep accepting final turns during hangup drain, but never let an
+          // older call update the current call's display.
+          if (capture.closed) return
           try {
             const message = JSON.parse(event.data)
-            const id = `${generation}:${speaker}:${message.item_id}`
-            if (completed.has(id)) return
-            const timestamp = startedAt.get(id) ?? Date.now()
-
-            if (message.type === 'input_audio_buffer.speech_started') {
-              // The two sessions have separate audio clocks. Use the local
-              // speech-start notification time, not completion arrival time.
-              startedAt.set(id, timestamp)
-            }
+            const id = `${speaker}:${message.item_id}`
+            if (capture.turns.has(id)) return
+            recordCaptureEvent(capture, speaker, message)
+            const isCurrent = activeCapture.current === capture
+            const timestamp = capture.starts.get(id) ?? Date.now()
 
             if (
               message.type ===
-              'conversation.item.input_audio_transcription.delta'
+                'conversation.item.input_audio_transcription.delta' &&
+              isCurrent
             ) {
-              startedAt.set(id, timestamp)
+              capture.starts.set(id, timestamp)
               setPartials((prev) => [
                 ...prev.filter((item) => item.id !== id),
                 {
@@ -179,29 +306,22 @@ export function useOpenAITranscription(
 
             if (
               message.type ===
-              'conversation.item.input_audio_transcription.completed'
+                'conversation.item.input_audio_transcription.completed' &&
+              isCurrent
             ) {
-              completed.add(id)
-              const newTranscript: TranscriptItem = {
-                id,
-                text: message.transcript,
-                isFinal: true,
-                timestamp,
-                speaker,
-              }
-              startedAt.delete(id)
-              setTranscripts((prev) =>
-                [...prev, newTranscript].sort(
-                  (a, b) => a.timestamp - b.timestamp,
-                ),
+              const finalized = capture.turns.get(
+                `${speaker}:${message.item_id}`,
+              )!
+              setTranscripts((previous) =>
+                [
+                  ...previous.filter((turn) => turn.id !== finalized.id),
+                  finalized,
+                ].sort((a, b) => a.timestamp - b.timestamp),
               )
               setPartials((prev) => prev.filter((item) => item.id !== id))
             }
-
-            if (message.type === 'error') {
-              console.error(`${speaker} error:`, message)
-            }
           } catch (error) {
+            capture.incomplete = true
             console.error('Parse error:', error)
           }
         }
@@ -223,6 +343,7 @@ export function useOpenAITranscription(
 
         if (!sdpResponse.ok) {
           console.error(`${speaker} API error:`, await sdpResponse.text())
+          pc.close()
           return null
         }
 
@@ -236,6 +357,7 @@ export function useOpenAITranscription(
 
         return { pc, dc, speaker }
       } catch (error) {
+        pc.close()
         console.error(`${speaker} session failed:`, error)
         return null
       }
@@ -247,22 +369,23 @@ export function useOpenAITranscription(
     async (
       stream: MediaStream,
       speaker: 'agent' | 'caller',
-      generation: number,
+      capture: CallCapture,
     ): Promise<TranscriptionSession | null> => {
-      if (generation !== transcriptionGeneration.current) return null
+      if (capture.stopping) return null
+      const logs = costLogs.current
       reportStatus(`Fetching OpenAI token for ${speaker}...`)
-      const token = await fetchTranscriptionToken(speaker)
-      if (!token || generation !== transcriptionGeneration.current) return null
+      const token = await fetchTranscriptionToken(speaker).catch(() => null)
+      if (!token || capture.stopping) return null
 
       const transcriptionSession = await createTranscriptionSession(
         stream,
         speaker,
         token.value,
-        generation,
+        capture,
       )
 
       if (transcriptionSession && typeof token.logId === 'number') {
-        costLogs.current.push({
+        logs.push({
           logId: token.logId,
           model: getTokenModel(token.model),
           startedAt: Date.now(),
@@ -276,7 +399,28 @@ export function useOpenAITranscription(
 
   const startTranscription = useCallback(
     async (call: Call) => {
+      if (
+        activeCapture.current?.callSid === call.parameters.CallSid &&
+        !activeCapture.current.closed
+      )
+        return
       const generation = ++transcriptionGeneration.current
+      const capture: CallCapture = {
+        callSid: call.parameters.CallSid,
+        assessmentsEnabled: options.assessmentsEnabled === true,
+        turns: new Map(),
+        pending: new Set(),
+        starts: new Map(),
+        speaking: new Map(),
+        incomplete: false,
+        stopping: false,
+        closed: false,
+      }
+      activeCapture.current = capture
+      if (capture.assessmentsEnabled)
+        setPendingAssessments((count) => count + 1)
+      setTranscripts([])
+      setPartials([])
       try {
         reportStatus('Connecting transcription...')
         costLogs.current = []
@@ -293,8 +437,9 @@ export function useOpenAITranscription(
             { stream: localStream, speaker: 'agent' },
           ],
           (stream, speaker) =>
-            createTrackedTranscriptionSession(stream, speaker, generation),
+            createTrackedTranscriptionSession(stream, speaker, capture),
         )
+        if (newSessions.length !== 2) capture.incomplete = true
 
         // A short-lived Twilio leg can disconnect while token/session setup is
         // in flight. Discard those late sessions instead of reviving a stopped
@@ -310,27 +455,44 @@ export function useOpenAITranscription(
         sessions.current = newSessions
         reportStatus(getTranscriptionStatus(newSessions.length))
       } catch (error) {
+        capture.incomplete = true
         if (generation !== transcriptionGeneration.current) return
         console.error('Setup failed:', error)
         reportStatus('Error during setup')
       }
     },
-    [createTrackedTranscriptionSession, reportStatus],
+    [
+      createTrackedTranscriptionSession,
+      reportStatus,
+      options.assessmentsEnabled,
+    ],
   )
 
   const stopTranscription = useCallback(async () => {
+    const capture = activeCapture.current
+    if (!capture || capture.stopping) return
+    capture.stopping = true
     transcriptionGeneration.current += 1
     setPartials([])
     const endedAt = Date.now()
     const logsToUpdate = costLogs.current
     costLogs.current = []
 
-    // Close all sessions
-    sessions.current.forEach((session) => {
-      session.dc?.close()
-      session.pc.close()
-    })
+    const endingSessions = sessions.current
     sessions.current = []
+    if (endingSessions.length !== 2) capture.incomplete = true
+    await drainCapture(capture, endingSessions, endedAt)
+    const saving = (
+      capture.assessmentsEnabled ? saveCapture(capture) : Promise.resolve()
+    )
+      .catch(() => {
+        console.error('Call assessment upload failed')
+        reportStatus('Call assessment could not be saved. Contact support.')
+      })
+      .finally(() => {
+        if (capture.assessmentsEnabled)
+          setPendingAssessments((count) => count - 1)
+      })
 
     if (logsToUpdate.length > 0) {
       try {
@@ -365,7 +527,12 @@ export function useOpenAITranscription(
         console.error('Cost error:', error)
       }
     }
-  }, [])
+
+    await saving
+    if (activeCapture.current === capture) {
+      setPartials([])
+    }
+  }, [reportStatus])
 
   const clearTranscripts = useCallback(() => {
     setTranscripts([])
@@ -377,6 +544,7 @@ export function useOpenAITranscription(
   }, [])
 
   return {
+    isSavingAssessment: pendingAssessments > 0,
     transcripts,
     partialTranscripts: [...partials].sort((a, b) => a.timestamp - b.timestamp),
     interimTranscript,

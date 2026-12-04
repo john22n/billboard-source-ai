@@ -18,6 +18,7 @@ const tables = [
   'reported_issues',
 ]
 const added = [
+  'call_assessments',
   'lead_notifications',
   'nutshell_webhook_inbox',
   'nutshell_lead_summary_snapshot',

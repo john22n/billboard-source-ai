@@ -243,6 +243,63 @@ SLACK_AMP_USER_ID=
 
 For Slack, add the `chat:write` **User Token Scope** to an internal Slack app, reinstall it as the Slack user linked to Amp, and use its user OAuth token for `SLACK_USER_TOKEN`. Add `@Amp` to the Slack channel that should receive issue reports, then use that channel's `C...` or `G...` ID for `SLACK_AMP_CHANNEL_ID`. This integration rejects direct-message `D...` IDs because Amp documents channel and thread mentions as its supported trigger. `SLACK_AMP_USER_ID` is the installed Amp app's `U...` member ID. Keep the token server-only and never commit or print it. Slack attributes each automated report to the user who authorized the token.
 
+## Weekly lead outcomes for future win prediction
+
+A confirmed sale requires Nutshell's **Won status (`10`) and the stage named
+`Complete`**, matched exactly. Pending (`1`) is not Won. `nutshell_leads.value`
+stores Nutshell's lead value, with its currency, even before the lead qualifies.
+`sale_confirmed_at` records when a sync first observes both conditions; it is
+not the actual close date (`closed_at`). Reopening or leaving Complete clears
+confirmation, while value corrections update the current amount. The admin's
+USD revenue total excludes other currencies and unknown amounts; zero is retained.
+
+`GET /api/cron/sync-lead-sales` refreshes all locally tracked leads, including
+old and closed leads, every Monday at 05:00 UTC: Sunday at 10 PM Mountain
+Standard Time or 11 PM Mountain Daylight Time. It requires `CRON_SECRET` bearer
+authentication and `NUTSHELL_API_KEY`, using the existing Sky integration identity.
+Vercel runs this cron only on Production, not Preview. It fetches ten details at
+a time, preserves records on upstream failures, and returns 503 plus counts if
+any lead fails or the twelve-minute work budget expires. Check Vercel logs and
+rerun the authenticated endpoint after resolving failures; there is no automatic
+retry guarantee. The function requires a plan supporting its 800-second limit.
+
+New app-created leads retain their submitted call transcript and original app
+user ID. CRM sync does not overwrite that transcript or original user when the
+current assignee changes. Transcripts are not included in the admin summary
+response. This stores one submitted transcript per lead, not every follow-up
+call. Historical transcripts are not backfilled from Nutshell, and the weekly
+job does not discover leads missing from the local database. The existing admin
+import still discovers Call (GPP2) leads modified in the last 90 days.
+
+Apply additive migration `0015_lead_sales_outcomes.sql` through the approved
+database rollout before deploying. Existing leads have no stage/confirmation
+until refreshed; do not infer these from their old status alone. Shared migration
+and deployment require separate approval. Validate with `pnpm test:db:runtime`
+(disposable PostgreSQL) and `pnpm test:db` (full migration rehearsal).
+
+This collects outcome labels for later evaluation; it does not predict wins yet.
+Open/pending and Won-but-incomplete leads are unresolved, not negative training
+examples. Use transcripts captured before the outcome, and evaluate predictions
+on later, held-out leads to avoid learning from information added after a sale.
+
+## In-app call assessments
+
+Assessments ship **off by default** behind the server-only `CALL_ASSESSMENTS_ENABLED` feature flag. Only the literal value `true` enables them, for all signed-in users in that deployment (there is no per-user allowlist). The authenticated dashboard passes this setting to the transcriber. When off, normal live transcription continues, but the browser does not upload assessment snapshots, assessment GET/POST endpoints return 404 after authentication without accessing the assessment table, and the recovery worker does not claim queued work or call OpenAI. Saved rows remain intact and pending work resumes on re-enable. An already-running model request can still finish; this flag is not cancellation of in-flight work.
+
+After an in-app transcribed call disconnects, the app isolates that call's speaker-labeled turns, waits up to five seconds for outstanding transcription events, and uploads an immutable snapshot. The authenticated endpoint verifies the Twilio client leg belongs to the signed-in employee. `call_assessments` stores one row per Call SID with the user, call dates, transcript/quality flag, rubric version, model, processing state, assessment time, and structured scores and coaching. This does not require submitting a Nutshell lead.
+
+The `initial-call-v4` rubric saves five 0–2 dimension scores or null (N/A), exact transcript evidence, limitations, strengths, up to two recommendations, proposed wording, and a practice exercise. There is no combined total, ranking, outcome input, or win prediction. Incomplete/one-sided captures and calls outside the initial-inquiry rubric become `not_assessable`, not zero. The model identifies behavior anchors and source turn IDs; the application maps anchors to scores, enforces N/A discovery for narrow board inquiries, and attaches full original text. Numeric judgments and strengths require agent evidence. Recommendations use fixed coaching templates rather than model-authored sales terms, and are omitted for dimensions rated strong or N/A. Model interpretation can still be wrong; these checks do not establish transcript accuracy or calibration. Human review and held-out calls remain required before employee-performance rollout.
+
+V4 judges feasibility for the agreed next step, including a plan to resolve open constraints. Inventory credit requires an explicit availability check for the requested area/timing and return of suitable options, not a named internal department. Purpose credit covers a need-linked location or format choice with customer confirmation. A useful handoff needs an acknowledged deliverable, bounded update window, and review/contact plan, not a calendar appointment; coaching preserves existing commitments. Contract duration and billing interval may use different units without contradiction. Previous v3 evaluations and references remain historical evidence, not v4 validation; no previous assessment is rewritten by changing the rubric version.
+
+Assessments alone use the pinned `gpt-5.4-2026-03-05` model with medium reasoning and an 8,000-token completion budget. Other sales-analysis features keep their existing model. Usage estimates include reasoning output tokens at the published standard rates ($2.50 input / $15 output per million tokens); cached-input discounts are not modeled. The three historical calibration calls and synthetic controls are regression evidence, not a validated prediction or employee-ranking benchmark.
+
+The upload is saved before background scoring starts. `GET /api/cron/process-call-assessments`, protected by `CRON_SECRET`, recovers pending/expired work every five minutes in Vercel Production, processing up to two calls per invocation. Each call has at most three generation attempts and a five-minute exclusive processing lease; terminal failures retain the transcript and a sanitized reason. Owner-authenticated `GET /api/call-assessments?callSid=...` returns the saved record. There is no coaching dashboard or employee notification in this version.
+
+Code can deploy with the flag absent or `false` before the assessment table exists. Before enabling, apply additive migration `0016_call_assessments.sql` through the approved rollout, verify existing `OPENAI_API_KEY`, Twilio credentials and `CRON_SECRET`, then set `CALL_ASSESSMENTS_ENABLED=true` in the intended deployment environment and redeploy. Reload already-open dashboards to pick up the setting for subsequent calls. To disable, remove the variable or set it to `false` and redeploy; stale tabs may attempt an upload but the server rejects it. Scoring incurs OpenAI usage charges and logs token usage. No historical transcripts are backfilled. Full transcripts and coaching persist until explicitly deleted (deleting the app user cascades); restrict database access accordingly. Shared migration, deployment and enabling assessments require approval.
+
+Limitations: cell-forwarded calls are excluded. Browser uploads retry three times, but closing/reloading the tab before upload, lost connectivity beyond those retries, or an expired session can prevent saving; the server cannot recover audio never uploaded. The browser reports a save failure through call status. Once uploaded, scoring no longer depends on the tab staying open. Call-to-Nutshell-lead linkage and outcome-based evaluation remain separate work; never infer linkage from the current CRM assignee or matching transcript fragments.
+
 ## Billboard market data
 
 Vercel syncs billboard market pricing from the Market Intel API every Sunday at 11:00 PM Central. Configure these server-only environment variables in Vercel:
