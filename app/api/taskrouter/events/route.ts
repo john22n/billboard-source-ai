@@ -14,6 +14,7 @@ import {
   recordMissedAttempt,
 } from '@/lib/call-attempt-outcomes'
 import { serverConfig } from '@/lib/config'
+import { recordConferenceAnswer } from '@/lib/taskrouter-call-state'
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
 function getActivityMap(): Record<
@@ -79,6 +80,17 @@ async function handleReservationAccepted(
   if (workerAttrs.email === 'voicemail@system') {
     console.log('⏭️ Skipping Busy switch for voicemail worker')
     return
+  }
+
+  const taskSid = formData.get('TaskSid') as string
+  if (taskSid && reservationSid) {
+    const workspaceSid =
+      (formData.get('WorkspaceSid') as string) ||
+      serverConfig.taskRouter.requireWorkspaceSid()
+    await recordConferenceAnswer(workspaceSid, taskSid, {
+      workerSid,
+      reservationSid,
+    })
   }
 
   // Simultaneous-ring workers accept the reservation before the rep answers,

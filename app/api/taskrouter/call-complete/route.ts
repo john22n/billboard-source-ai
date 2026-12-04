@@ -13,7 +13,10 @@ import { z } from 'zod'
 import { recordMissedAttempt } from '@/lib/call-attempt-outcomes'
 import { computeMissedAttemptRouting } from '@/lib/taskrouter-retry-routing'
 import { serverConfig } from '@/lib/config'
-import { readCallOffer, recordCallAnswer } from '@/lib/taskrouter-call-state'
+import {
+  readCallOffer,
+  recordConferenceAnswer,
+} from '@/lib/taskrouter-call-state'
 
 type TwilioClient = ReturnType<typeof twilio>
 
@@ -323,9 +326,13 @@ export async function POST(req: Request) {
       return new Response('Missing parameters', { status: 400 })
     }
 
-    if (statusCallbackEvent === 'conference-start') {
-      await recordCallAnswer(req, formData, 'browser')
-    } else if (statusCallbackEvent === 'conference-end') {
+    if (
+      statusCallbackEvent === 'conference-start' ||
+      statusCallbackEvent === 'conference-end'
+    ) {
+      await recordConferenceAnswer(workspaceSid, taskSid, { conferenceSid })
+    }
+    if (statusCallbackEvent === 'conference-end') {
       await handleConferenceEnd({
         client,
         conferenceSid,
