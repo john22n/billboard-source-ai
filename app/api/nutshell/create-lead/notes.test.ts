@@ -24,11 +24,14 @@ const test = it.skipIf(!enabled)
 let pool: Pool
 let directory: string
 let started = false
+const actor = vi.hoisted(() => ({ id: 'rep', dbUnavailable: false }))
 vi.mock('@/db', () => ({
-  getDb: async () => drizzle(pool),
+  getDb: async () => {
+    if (actor.dbUnavailable) throw new Error('Database unavailable')
+    return drizzle(pool)
+  },
   getPgPool: async () => pool,
 }))
-const actor = vi.hoisted(() => ({ id: 'rep' }))
 const background = vi.hoisted(() => ({
   tasks: [] as (() => Promise<unknown>)[],
   enabled: false,
@@ -542,3 +545,104 @@ test.each([
     expect(creations).toBe(failure === 'rejected' ? 2 : 1)
   },
 )
+
+test('returns 409 and does not schedule capture when note_delivery changes concurrently before recovery persists', async () => {
+  background.enabled = true
+  const noteText = '--- CALL TRANSCRIPT ---\nCaller: $4,000 if available.'
+  const hash = (await import('@/lib/nutshell-notes')).noteHash(noteText)
+  await pool.query(
+    `INSERT INTO nutshell_leads (nutshell_lead_id, created_by_user_id, platform_created_at, note_delivery, transcript_capture)
+     VALUES (42, 'rep', now(), $1::jsonb, $2::jsonb)`,
+    [
+      JSON.stringify({
+        state: 'unknown',
+        noteId: null,
+        contentHash: hash,
+        checkedAt: '2026-12-03T00:00:00.000Z',
+      }),
+      JSON.stringify({
+        state: 'pending',
+        attempts: 0,
+        nextAttemptAt: '2026-12-03T00:00:00.000Z',
+      }),
+    ],
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const { method } = JSON.parse(String(init?.body))
+      expect(method).toBe('getLead')
+      // Simulate a concurrent non-verified write winning before finishLeadNoteRetry runs.
+      await pool.query(
+        `UPDATE nutshell_leads SET note_delivery = $1::jsonb WHERE nutshell_lead_id = 42`,
+        [
+          JSON.stringify({
+            state: 'attempting',
+            noteId: null,
+            contentHash: hash,
+            checkedAt: '2026-12-03T00:00:05.000Z',
+          }),
+        ],
+      )
+      return Response.json({
+        result: { id: 42, notes: [{ id: 77, note: noteText }] },
+      })
+    }),
+  )
+  const response = await recover(
+    new Request('http://localhost/api/nutshell/recover-note', {
+      method: 'POST',
+      body: JSON.stringify({ leadId: 42, text: noteText }),
+    }),
+  )
+  expect(response.status).toBe(409)
+  expect(background.tasks).toHaveLength(0)
+  const stored = (
+    await pool.query(
+      'SELECT note_delivery FROM nutshell_leads WHERE nutshell_lead_id = 42',
+    )
+  ).rows[0].note_delivery
+  expect(stored.state).toBe('attempting')
+})
+
+test('omits noteRecovery when initial local provenance persistence fails', async () => {
+  actor.dbUnavailable = true
+  try {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const { method } = JSON.parse(String(init?.body))
+        const results: Record<string, unknown> = {
+          findUsers: [{ id: 1, emails: ['rep@example.test'] }],
+          searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
+          newContact: { id: 3 },
+          newSource: { id: 4 },
+          newLead: { id: 42 },
+          findStagesets: [],
+          searchByEmail: { contacts: [] },
+        }
+        expect(method in results).toBe(true)
+        return Response.json({ result: results[method] })
+      }),
+    )
+    const response = await POST(
+      new NextRequest('http://localhost/api/nutshell/create-lead', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Rep',
+          entityName: 'Alpine Dental',
+          phone: '3035550100',
+          email: 'client@example.test',
+          transcript: 'Caller: $4,000 if available.',
+        }),
+      }),
+    )
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body.leadId).toBe(42)
+    expect(body.noteDelivery?.state).toBe('unknown')
+    expect(body.noteRecovery).toBeUndefined()
+  } finally {
+    actor.dbUnavailable = false
+  }
+})

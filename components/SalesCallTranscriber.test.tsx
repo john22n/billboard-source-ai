@@ -296,3 +296,42 @@ it('shows no transcript for empty text, shows live text, and removes the button 
     vi.unstubAllGlobals()
   }
 })
+
+it('keeps form state without clearing when create-lead returns an unrecoverable unverified note', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  mocks.clear.mockClear()
+  mocks.cleanup.mockClear()
+  const fetcher = vi.fn().mockResolvedValue(
+    Response.json({
+      success: true,
+      leadId: 42,
+      noteDelivery: { state: 'unknown', noteId: null },
+    }),
+  )
+  vi.stubGlobal('fetch', fetcher)
+  useDashboardStore.getState().setActiveTab('form')
+  useFormStore.getState().updateField('entityName', 'Alpine')
+  useMockupStore.getState().clear()
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+    const submit = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Nutshell',
+    )!
+    await act(async () => submit.click())
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/nutshell/create-lead',
+      expect.anything(),
+    )
+    expect(mocks.clear).not.toHaveBeenCalled()
+    expect(useFormStore.getState().getFormData().entityName).toBe('Alpine')
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+    vi.unstubAllGlobals()
+  }
+})
