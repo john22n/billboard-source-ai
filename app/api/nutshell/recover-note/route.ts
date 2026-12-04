@@ -2,13 +2,10 @@ import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { serverConfig } from '@/lib/config'
-import {
-  getLeadNoteDelivery,
-  claimLeadNoteRetry,
-  finishLeadNoteRetry,
-} from '@/lib/dal'
-import { deliverLeadNote, noteHash } from '@/lib/nutshell-notes'
-import { scheduleTranscriptCapture } from '@/lib/lead-transcript-capture'
+import { recoverLeadNote } from '@/lib/nutshell-notes'
+
+export const runtime = 'nodejs'
+export const maxDuration = 60
 
 export async function POST(request: Request) {
   const session = await getSession()
@@ -31,42 +28,31 @@ export async function POST(request: Request) {
     )
   const { leadId, text } = input.data
   try {
-    const previous = await getLeadNoteDelivery(leadId, session.userId)
-    if (!previous || previous.contentHash !== noteHash(text))
+    const credentials = Buffer.from(
+      `${session.email}:${serverConfig.nutshell.requireApiKey()}`,
+    ).toString('base64')
+    const outcome = await recoverLeadNote({
+      leadId,
+      userId: session.userId,
+      text,
+      credentials,
+    })
+    if (outcome.status === 'forbidden')
       return NextResponse.json(
         { error: 'Recover only the original note on your created lead.' },
         { status: 403 },
       )
-    const credentials = Buffer.from(
-      `${session.email}:${serverConfig.nutshell.requireApiKey()}`,
-    ).toString('base64')
-    const claim = await claimLeadNoteRetry(leadId, session.userId, previous)
-    if (previous.state === 'rejected' && !claim)
+    if (outcome.status === 'conflict')
       return NextResponse.json(
         { error: 'Another recovery is in progress. Check again.' },
         { status: 409 },
       )
-    const noteDelivery = await deliverLeadNote(
-      leadId,
-      text,
-      credentials,
-      previous,
-      !!claim,
-    )
-    // A read-only check must not overwrite an in-flight attempt's result.
-    if (claim || noteDelivery.state === 'verified')
-      await finishLeadNoteRetry(
-        leadId,
-        session.userId,
-        claim ?? previous,
-        noteDelivery,
-      )
-    if (noteDelivery.state === 'verified') scheduleTranscriptCapture(leadId)
     return NextResponse.json({
       success: true,
       leadId,
-      noteDelivery,
-      noteRecovery: noteDelivery.state === 'verified' ? undefined : input.data,
+      noteDelivery: outcome.noteDelivery,
+      noteRecovery:
+        outcome.noteDelivery.state === 'verified' ? undefined : input.data,
     })
   } catch {
     return NextResponse.json(

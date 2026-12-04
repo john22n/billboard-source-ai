@@ -112,14 +112,23 @@ type NutshellResponseActions = {
   clearAll: () => void
 }
 
+function isUnverifiedNote(result: NutshellResult) {
+  return Boolean(
+    result.noteRecovery ||
+    (result.noteDelivery && result.noteDelivery.state !== 'verified'),
+  )
+}
+
 function handleNutshellResponse(
   response: Response,
   result: NutshellResult,
   actions: NutshellResponseActions,
 ) {
   if (response.ok) {
-    if (result.noteRecovery) {
-      const message = `Lead #${result.leadId} exists, but its note is not verified. Click Nutshell to check/retry only the note. Keep this tab open; do not resubmit the lead.`
+    if (isUnverifiedNote(result)) {
+      const message = result.noteRecovery
+        ? `Lead #${result.leadId} exists, but its note is not verified. Click Nutshell to check/retry only the note. Keep this tab open; do not resubmit the lead.`
+        : `Lead #${result.leadId} exists, but its note could not be verified or saved locally. Copy the transcript and attach it in Nutshell; do not resubmit the lead.`
       actions.updateSubmissionStatus('error')
       actions.updateSubmissionMessage(message)
       showErrorToast(message)
@@ -1213,7 +1222,7 @@ function useNutshellSubmission(
         setValidationErrors,
         clearAll,
       })
-      if (response.ok && !result.noteRecovery) onSuccess()
+      if (response.ok && !isUnverifiedNote(result)) onSuccess()
     } catch (error) {
       console.error('Error submitting to Nutshell:', error)
       setNutshellStatus('error')

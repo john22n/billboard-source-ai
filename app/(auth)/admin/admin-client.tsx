@@ -123,7 +123,13 @@ interface UserCost {
 }
 
 interface LeadStats {
-  leads: Omit<NutshellLead, 'callTranscript'>[]
+  leads: Omit<
+    NutshellLead,
+    | 'callTranscript'
+    | 'platformCreatedAt'
+    | 'noteDelivery'
+    | 'transcriptCapture'
+  >[]
   totalLeads: number
   wonCount: number
   openCount: number

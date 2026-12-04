@@ -1,13 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
-import { upsertNutshellLead } from '@/lib/dal'
-import { scheduleTranscriptCapture } from '@/lib/lead-transcript-capture'
 import { nutshellRequest } from '@/lib/nutshell'
-import {
-  deliverLeadNote,
-  noteHash,
-  type NoteDelivery,
-} from '@/lib/nutshell-notes'
+import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import {
   imageReceiptData,
   imageSchema,
@@ -480,54 +474,6 @@ function buildLeadPayload(options: {
   return { lead, description }
 }
 
-async function persistLeadWithNote(
-  lead: Parameters<typeof upsertNutshellLead>[0],
-  text: string,
-  credentials: string,
-  hasTranscript: boolean,
-) {
-  let noteDelivery: NoteDelivery | undefined = text
-    ? {
-        state: 'attempting',
-        noteId: null,
-        contentHash: noteHash(text),
-        checkedAt: new Date().toISOString(),
-      }
-    : undefined
-  try {
-    await upsertNutshellLead({
-      ...lead,
-      noteDelivery,
-      transcriptCapture: hasTranscript
-        ? {
-            state: 'pending',
-            attempts: 0,
-            nextAttemptAt: new Date().toISOString(),
-          }
-        : undefined,
-    })
-    if (noteDelivery) {
-      noteDelivery = await deliverLeadNote(
-        lead.nutshellLeadId,
-        text,
-        credentials,
-        undefined,
-        true,
-      )
-      await upsertNutshellLead({
-        nutshellLeadId: lead.nutshellLeadId,
-        noteDelivery,
-      })
-      if (hasTranscript && noteDelivery.state === 'verified')
-        scheduleTranscriptCapture(lead.nutshellLeadId)
-    }
-  } catch {
-    if (noteDelivery) noteDelivery = { ...noteDelivery, state: 'unknown' }
-    console.error('Failed to persist lead/note delivery metadata')
-  }
-  return noteDelivery
-}
-
 async function createLeadAndPersist(options: {
   lead: Record<string, unknown>
   description: string
@@ -569,9 +515,9 @@ async function createLeadAndPersist(options: {
   }
   const leadId = result?.result?.id
   const noteText = noteParts.join('\n')
-  const noteDelivery = leadId
-    ? await persistLeadWithNote(
-        {
+  const { noteDelivery, recoverable } = leadId
+    ? await deliverInitialLeadNote({
+        lead: {
           nutshellLeadId: Number(leadId),
           description,
           status: 0,
@@ -581,11 +527,11 @@ async function createLeadAndPersist(options: {
           nutshellCreatedAt: new Date(),
           platformCreatedAt: new Date(),
         },
-        noteText,
+        text: noteText,
         credentials,
-        options.hasTranscript,
-      )
-    : undefined
+        hasTranscript: options.hasTranscript,
+      })
+    : { noteDelivery: undefined, recoverable: false }
   let imageAttachmentFailed = false
   let imageAttachmentReceipt: string | undefined
   if (leadId && options.mockupImage) {
@@ -612,7 +558,7 @@ async function createLeadAndPersist(options: {
     imageAttachmentReceipt,
     noteDelivery,
     noteRecovery:
-      noteDelivery && noteDelivery.state !== 'verified'
+      noteDelivery && noteDelivery.state !== 'verified' && recoverable
         ? { leadId: Number(leadId), text: noteText }
         : undefined,
     message: imageAttachmentFailed

@@ -174,6 +174,29 @@ async function acceptReferences(
   }
 }
 
+function parseNumericLeadId(leadId: string) {
+  const numeric = BigInt(leadId.split('-')[0])
+  return numeric <= BigInt(2147483647) ? Number(numeric) : null
+}
+
+function trackingReferences(
+  parsed: z.infer<typeof envelope>,
+  hasNotificationRows: boolean,
+) {
+  const raw = leadReferences(parsed, false)
+  if (raw instanceof Response) return hasNotificationRows ? [] : raw
+  const valid: LeadReference[] = []
+  for (const row of raw) {
+    if (parseNumericLeadId(row.leadId) === null) {
+      if (!hasNotificationRows)
+        return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
+      continue
+    }
+    valid.push(row)
+  }
+  return valid
+}
+
 export async function POST(request: Request) {
   const secret = serverConfig.nutshell.webhookSecret
   if (!secret || secret.length < 32)
@@ -186,14 +209,9 @@ export async function POST(request: Request) {
   const rows = leadReferences(parsed)
   if (rows instanceof Response) return rows
   const changes = serverConfig.leadTracking.enabled
-    ? leadReferences(parsed, false)
+    ? trackingReferences(parsed, rows.length > 0)
     : []
   if (changes instanceof Response) return changes
-  // RPC and the local lead schema use signed integer IDs. Reject rather than truncate.
-  if (
-    changes.some((row) => BigInt(row.leadId.split('-')[0]) > BigInt(2147483647))
-  )
-    return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
   if (!rows.length && !changes.length) return Response.json({ accepted: 0 })
   return acceptReferences(rows, changes)
 }
