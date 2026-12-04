@@ -85,6 +85,11 @@ describe('account-controlled simultaneous dialing', () => {
         call_sid: 'CAcaller',
         accept: true,
       })
+      expect(
+        JSON.parse(mocks.update.mock.calls[0][0].attributes),
+      ).toMatchObject({
+        call_offer: { mode: 'simultaneous', status: 'ringing', channel: null },
+      })
       expect(mocks.user).toHaveBeenCalledWith('rep@example.com')
       const url = new URL(result.url)
       expect(url.pathname).toBe('/api/taskrouter/simultaneous-dial')
@@ -137,6 +142,9 @@ describe('account-controlled simultaneous dialing', () => {
     expect(result).toMatchObject({
       instruction: 'conference',
       to: 'client:custom-identity',
+    })
+    expect(JSON.parse(mocks.update.mock.calls[0][0].attributes)).toMatchObject({
+      call_offer: { mode: 'conference', status: 'ringing', channel: null },
     })
   })
 
