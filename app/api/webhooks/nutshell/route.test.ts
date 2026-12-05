@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   after: vi.fn(),
   returning: vi.fn(),
@@ -17,6 +17,8 @@ vi.mock('@/db', () => ({
   }),
 }))
 import { POST } from './route'
+
+afterEach(() => vi.restoreAllMocks())
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -172,4 +174,90 @@ it('schedules platform email capture from lead updates independently of outcome 
   )
   expect(disabled.status).toBe(200)
   expect(mocks.after).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['invalid_json', '{"private":"PRIVATE EMAIL TEXT",'],
+  [
+    'envelope_schema',
+    JSON.stringify({
+      events: [
+        { payloadType: 'leads', action: { secret: 'PRIVATE EMAIL TEXT' } },
+      ],
+    }),
+  ],
+  [
+    'lead_event_schema',
+    JSON.stringify({
+      events: [
+        {
+          id: '31-events',
+          payloadType: 'leads',
+          action: 'create',
+          createdTime: { private: 'PRIVATE EMAIL TEXT' },
+          links: { payloads: ['101-leads'] },
+        },
+      ],
+    }),
+  ],
+] as const)(
+  'reports %s without logging request credentials or content',
+  async (category, body) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const response = await POST(new Request(request(), { body }))
+    expect(response.status).toBe(400)
+    expect(warn).toHaveBeenCalledWith(
+      'Nutshell webhook validation failed',
+      expect.objectContaining({ category }),
+    )
+    const logged = JSON.stringify(warn.mock.calls)
+    expect(logged).not.toContain('PRIVATE EMAIL TEXT')
+    expect(logged).not.toContain('a'.repeat(32))
+    expect(logged).not.toContain('http://')
+    if (category === 'envelope_schema') {
+      expect(warn).toHaveBeenCalledWith('Nutshell webhook validation failed', {
+        category,
+        issues: [{ code: 'invalid_type', path: ['events', 0, 'action'] }],
+      })
+    }
+    if (category === 'lead_event_schema') {
+      expect(warn).toHaveBeenCalledWith('Nutshell webhook validation failed', {
+        category,
+        issues: [{ code: 'invalid_type', path: ['events', 0, 'createdTime'] }],
+      })
+    }
+  },
+)
+
+it('bounds schema diagnostics and does not log attacker-controlled keys or values', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const body = JSON.stringify({
+    events: Array.from({ length: 100 }, () => ({
+      payloadType: 'leads',
+      action: { 'PRIVATE FIELD NAME': 'PRIVATE EMAIL TEXT' },
+    })),
+  })
+  expect((await POST(new Request(request(), { body }))).status).toBe(400)
+  expect(warn).toHaveBeenCalledWith('Nutshell webhook validation failed', {
+    category: 'envelope_schema',
+    issues: Array.from({ length: 8 }, (_, index) => ({
+      code: 'invalid_type',
+      path: ['events', index, 'action'],
+    })),
+  })
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('PRIVATE')
+})
+
+it('records content-free durable acceptance counts for delivery verification', async () => {
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+  const response = await POST(request())
+  expect(response.status).toBe(202)
+  expect(info).toHaveBeenCalledWith('Nutshell webhook accepted', {
+    notificationsAccepted: 1,
+    trackingAccepted: 0,
+    emailCaptureRequested: 1,
+    emailCaptureScheduled: 1,
+  })
+  expect(JSON.stringify(info.mock.calls)).not.toContain('a'.repeat(32))
 })
