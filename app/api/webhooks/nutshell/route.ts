@@ -32,11 +32,46 @@ const leadCreated = z.object({
   }),
 })
 
+function reportValidationFailure(
+  category: string,
+  error?: z.ZodError,
+  eventIndex?: number,
+) {
+  // Never serialize Zod messages, inputs, unknown keys, or the request itself.
+  const fields = [
+    'events',
+    'payloadType',
+    'action',
+    'id',
+    'createdTime',
+    'links',
+    'payloads',
+  ]
+  const issues = error?.issues.slice(0, 8).map((issue) => ({
+    code: issue.code,
+    path: [
+      ...(eventIndex === undefined ? [] : ['events', eventIndex]),
+      ...issue.path,
+    ].map((part) =>
+      typeof part === 'number' ||
+      (typeof part === 'string' && fields.includes(part))
+        ? part
+        : '[field]',
+    ),
+  }))
+  console.warn('Nutshell webhook validation failed', {
+    category,
+    ...(issues ? { issues } : {}),
+  })
+}
+
 async function readEnvelope(request: Request) {
   // Bound streamed bodies too; Content-Length is not trustworthy or required.
   const reader = request.body?.getReader()
-  if (!reader)
+  if (!reader) {
+    reportValidationFailure('empty_body')
     return Response.json({ error: 'Invalid payload' }, { status: 400 })
+  }
   const chunks: Uint8Array[] = []
   let size = 0
   let parsed: z.infer<typeof envelope>
@@ -46,13 +81,20 @@ async function readEnvelope(request: Request) {
       if (chunk.done) break
       size += chunk.value.byteLength
       if (size > 1024 * 1024) {
+        reportValidationFailure('body_limit')
         await reader.cancel()
         return Response.json({ error: 'Payload too large' }, { status: 413 })
       }
       chunks.push(chunk.value)
     }
     parsed = envelope.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-  } catch {
+  } catch (error) {
+    if (error instanceof z.ZodError)
+      reportValidationFailure('envelope_schema', error)
+    else
+      reportValidationFailure(
+        error instanceof SyntaxError ? 'invalid_json' : 'body_read',
+      )
     return Response.json({ error: 'Invalid payload' }, { status: 400 })
   } finally {
     reader.releaseLock()
@@ -64,15 +106,17 @@ type LeadReference = { eventId: string; leadId: string; eventAt: Date | null }
 
 function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
   const rows: LeadReference[] = []
-  for (const event of parsed.events) {
+  for (const [index, event] of parsed.events.entries()) {
     if (
       event.payloadType !== 'leads' ||
       (createdOnly && event.action !== 'create')
     )
       continue
     const result = leadCreated.safeParse(event)
-    if (!result.success)
+    if (!result.success) {
+      reportValidationFailure('lead_event_schema', result.error, index)
       return Response.json({ error: 'Invalid lead event' }, { status: 400 })
+    }
     for (const leadId of result.data.links.payloads)
       rows.push({
         eventId: result.data.id,
@@ -81,11 +125,13 @@ function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
           ? new Date(result.data.createdTime * 1000)
           : null,
       })
-    if (rows.length > 1000)
+    if (rows.length > 1000) {
+      reportValidationFailure('reference_limit')
       return Response.json(
         { error: 'Too many lead references' },
         { status: 413 },
       )
+    }
   }
   return rows
 }
@@ -202,6 +248,12 @@ async function acceptReferences(
           ),
         )
     scheduleWebhookWork(rows, platformChanges, emailLeadIds.slice(0, 5))
+    console.info('Nutshell webhook accepted', {
+      notificationsAccepted: inserted.length,
+      trackingAccepted: tracked.length,
+      emailCaptureRequested: emailLeadIds.length,
+      emailCaptureScheduled: Math.min(emailLeadIds.length, 5),
+    })
     return Response.json(
       {
         accepted: inserted.length,
@@ -232,8 +284,10 @@ function trackingReferences(
   const valid: LeadReference[] = []
   for (const row of raw) {
     if (parseNumericLeadId(row.leadId) === null) {
-      if (!hasNotificationRows)
+      if (!hasNotificationRows) {
+        reportValidationFailure('unsupported_lead_id')
         return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
+      }
       continue
     }
     valid.push(row)
