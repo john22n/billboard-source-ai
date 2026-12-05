@@ -7,7 +7,10 @@ import * as jose from 'jose'
 import { cache } from 'react'
 import { serverConfig } from '@/lib/config'
 import { eq } from 'drizzle-orm'
-import { logAuthenticationFailure } from '@/lib/auth-diagnostics'
+import {
+  logAuthenticationFailure,
+  type AuthenticationStage,
+} from '@/lib/auth-diagnostics'
 
 //JWT types
 interface JWTPayload {
@@ -150,6 +153,7 @@ export async function extendSessionForCall(
 
 /** Returns the current session without extending its lifetime. */
 export const getSession = cache(async () => {
+  let stage: AuthenticationStage = 'session.cookies'
   try {
     const cookieStore = await cookies()
     const token = cookieStore.get('auth_token')?.value
@@ -159,7 +163,9 @@ export const getSession = cache(async () => {
     const payload = await verifyJWT(token)
     if (!payload) return null
 
+    stage = 'session.database'
     const db = await getDb()
+    stage = 'session.account'
     const [currentUser] = await db
       .select({
         email: user.email,
@@ -198,7 +204,7 @@ export const getSession = cache(async () => {
       )
       return null
     }
-    console.error('Error getting session')
+    logAuthenticationFailure(stage, error)
     return null
   }
 })
