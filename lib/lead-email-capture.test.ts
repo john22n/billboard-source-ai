@@ -16,6 +16,9 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createAttachmentCapture } from './lead-attachment-capture'
 
 vi.mock('server-only', () => ({}))
+vi.mock('@/lib/lead-tracing-schedule', () => ({
+  isLeadTracingTime: () => true,
+}))
 
 const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 const test = it.skipIf(!enabled)
@@ -50,7 +53,10 @@ vi.mock('next/server', async (importOriginal) => ({
 
 vi.mock('@/lib/config', () => ({
   serverConfig: {
-    nutshell: { requireApiKey: () => 'test-only' },
+    nutshell: {
+      requireApiKey: () => 'test-only',
+      webhookSecret: 'w'.repeat(32),
+    },
     emailCapture: {
       get enabled() {
         return state.enabled
@@ -62,7 +68,8 @@ vi.mock('@/lib/config', () => ({
         return state.encryptionKey
       },
     },
-    leadNotifications: { integrationEmail: 'rep@example.test' },
+    leadNotifications: { integrationEmail: 'rep@example.test', enabled: false },
+    leadTracking: { enabled: false },
     cron: {
       get secret() {
         return state.cronSecret
@@ -229,10 +236,11 @@ test('skips non-platform leads, respects feature flag, and enforces cron auth', 
   ).toBe(503)
 })
 
-test('captures full confirmed email exchanges and PDF attachments across timeline pages, isolates uncertain emails, and deduplicates', async () => {
+test('captures full platform email exchanges from webhook post-response work, isolates uncertain emails, and deduplicates', async () => {
   const { processEmailCapture } = await import(workerEntry)
+  const { POST } = await import('../app/api/webhooks/nutshell/route')
   await pool.query(
-    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (501, now())',
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (501, now()), (100, NULL)',
   )
 
   const fetchedEmailUrls: string[] = []
@@ -305,8 +313,29 @@ test('captures full confirmed email exchanges and PDF attachments across timelin
     }),
   )
 
-  const first = await processEmailCapture(501)
-  expect(first).toMatchObject({ state: 'partial', capturedEmails: 2 })
+  const response = await POST(
+    new Request(
+      `https://example.test/api/webhooks/nutshell?token=${'w'.repeat(32)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          events: [
+            {
+              id: '5011-events',
+              payloadType: 'leads',
+              action: 'update',
+              links: { payloads: ['501-leads', '100-leads', '999-leads'] },
+            },
+          ],
+        }),
+      },
+    ),
+  )
+  expect(response.status).toBe(202)
+  expect(await response.json()).toMatchObject({ emailCaptureScheduled: 1 })
+  expect(timelinePagesRequested).toBe(0)
+  expect(fetchedEmailUrls).toEqual([])
+  for (const task of state.tasks) await task()
   expect(timelinePagesRequested).toBe(2)
   expect(fetchedEmailUrls).toEqual([
     'https://app.nutshell.com/rest/emails/7001-emails',

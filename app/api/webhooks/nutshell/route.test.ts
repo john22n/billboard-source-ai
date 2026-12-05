@@ -18,6 +18,7 @@ beforeEach(() => {
   vi.stubEnv('NUTSHELL_WEBHOOK_SECRET', 'a'.repeat(32))
   vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
   vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'false')
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'false')
   vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2026-11-09T00:00:00Z')
   vi.stubEnv('NUTSHELL_API_KEY', 'synthetic')
   vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'rep@example.test')
@@ -73,7 +74,7 @@ it('durably accepts lead changes for tracking independently of notifications', a
   const response = await POST(changed)
   expect(response.status).toBe(202)
   expect(await response.json()).toMatchObject({ trackingAccepted: 1 })
-  expect(mocks.after).not.toHaveBeenCalled()
+  expect(mocks.after).toHaveBeenCalledOnce()
 })
 
 it('keeps valid web-lead create notifications durable when a batch also contains an oversized non-create lead ID', async () => {
@@ -116,7 +117,7 @@ it('keeps valid web-lead create notifications durable when a batch also contains
   expect((await POST(updateOnly)).status).toBe(400)
 })
 
-it('does not schedule email update reads outside the weekly background job', async () => {
+it('schedules platform email capture from lead updates independently of outcome tracking', async () => {
   vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'false')
   vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'false')
   vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
@@ -133,9 +134,12 @@ it('does not schedule email update reads outside the weekly background job', asy
     }),
   })
   const response = await POST(updated)
-  expect(response.status).toBe(200)
-  expect(await response.json()).toEqual({ accepted: 0 })
-  expect(mocks.after).not.toHaveBeenCalled()
+  expect(response.status).toBe(202)
+  expect(await response.json()).toEqual({
+    accepted: 0,
+    emailCaptureScheduled: 1,
+  })
+  expect(mocks.after).toHaveBeenCalledOnce()
 
   vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'false')
   mocks.after.mockClear()

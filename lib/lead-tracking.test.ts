@@ -21,9 +21,17 @@ let pool: Pool
 let db: ReturnType<typeof drizzle>
 let started = false
 const session = vi.hoisted(() => ({ role: 'admin' }))
+const tasks = vi.hoisted(() => [] as (() => Promise<unknown>)[])
 vi.mock('@/db', () => ({ getDb: async () => db }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => session }))
-vi.mock('next/server', () => ({ after: vi.fn() }))
+vi.mock('next/server', () => ({
+  after: (task: () => Promise<unknown>) => tasks.push(task),
+}))
+// Hydration scenarios run inside the allowed window; calendar boundaries have
+// public endpoint coverage in lead-tracing-schedule.test.ts.
+vi.mock('@/lib/lead-tracing-schedule', () => ({
+  isLeadTracingTime: () => true,
+}))
 
 beforeAll(async () => {
   if (!enabled) return
@@ -62,6 +70,7 @@ beforeAll(async () => {
 }, 30000)
 
 beforeEach(async () => {
+  tasks.length = 0
   if (enabled)
     await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state;
     INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
@@ -371,10 +380,8 @@ it.skipIf(!enabled)(
     })
     expect((await processCron(new Request(retry().url))).status).toBe(401)
     expect((await (await history()).json()).history).toHaveLength(1)
-    expect(await (await processCron(retry())).json()).toMatchObject({
-      processed: 1,
-      failed: 0,
-    })
+    // Flush the webhook's post-response work, not a scheduled recovery call.
+    for (const task of tasks) await task()
     const result = await (await history()).json()
     expect(result.current.snapshot).toMatchObject({
       isComplete: true,
