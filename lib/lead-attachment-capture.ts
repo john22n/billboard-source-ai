@@ -457,7 +457,13 @@ export function createAttachmentCapture(options: {
     emailId: string,
   ) {
     const listed = z.array(z.string()).parse(detail.emails[0].links.files)
-    const files = z.array(fileSchema).max(500).parse(detail.files)
+    // Nutshell omits the related collection when explicit file links are empty.
+    const files = z
+      .array(fileSchema)
+      .max(500)
+      .parse(
+        detail.files === undefined && listed.length === 0 ? [] : detail.files,
+      )
     const ids = files.map((f) => f.id)
     // Missing related rows are a listing gap, never a successful empty listing.
     if (
