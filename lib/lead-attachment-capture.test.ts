@@ -387,6 +387,37 @@ it.skipIf(!enabled)(
   },
 )
 
+it.skipIf(!enabled).each([
+  { label: 'explicit empty links', links: { files: [] }, state: 'completed' },
+  {
+    label: 'missing related file rows',
+    links: { files: ['301-files'] },
+    state: 'partial',
+  },
+  { label: 'missing file links', links: {}, state: 'partial' },
+])(
+  'handles an omitted related-files collection with $label',
+  async ({ links, state }) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [{ id: '201-emails', body: 'Full customer reply.', links }],
+        }),
+      ),
+    )
+    const capture = await importer()
+    expect((await capture.capture(scope)).state).toBe(state)
+    const result = await capture.read(101)
+    expect(result.attachments).toHaveLength(0)
+    expect(result.emails).toHaveLength(1)
+    expect((await capture.emailOriginal(101, result.emails[0].id)).body).toBe(
+      'Full customer reply.',
+    )
+  },
+)
+
 it.skipIf(!enabled)(
   'persists source revision and timestamps before downloading, with unknown action time left unknown',
   async () => {
