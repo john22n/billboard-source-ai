@@ -169,6 +169,13 @@
       "when": 1796323775544,
       "tag": "0023_automatic_transcript_capture",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796409171396,
+      "tag": "0024_automatic_email_capture",
+      "breakpoints": true
     }
   ]
 }

@@ -187,6 +187,7 @@ function reconcile(from, to, table) {
     {
       art_wizard_settings: ['image_settings'],
       nutshell_leads: [
+        'email_capture',
         'note_delivery',
         'platform_created_at',
         'transcript_capture',
@@ -431,7 +432,7 @@ export async function verifyProductionData(client, report) {
   assert.equal(
     (
       await client.query(
-        'SELECT count(*)::int AS n FROM nutshell_leads WHERE note_delivery IS NOT NULL OR platform_created_at IS NOT NULL OR transcript_capture IS NOT NULL',
+        'SELECT count(*)::int AS n FROM nutshell_leads WHERE email_capture IS NOT NULL OR note_delivery IS NOT NULL OR platform_created_at IS NOT NULL OR transcript_capture IS NOT NULL',
       )
     ).rows[0].n,
     0,

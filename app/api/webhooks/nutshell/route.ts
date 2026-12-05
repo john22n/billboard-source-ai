@@ -90,23 +90,65 @@ function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
   return rows
 }
 
+function scheduleWebhookWork(
+  rows: LeadReference[],
+  platformChanges: LeadReference[],
+  emailLeadIds: number[],
+) {
+  if (platformChanges.length)
+    after(async () => {
+      try {
+        const { processLeadTracking } = await import('@/lib/lead-tracking')
+        await processLeadTracking()
+      } catch {
+        console.error('Lead tracking processing unavailable')
+      }
+    })
+  if (emailLeadIds.length && serverConfig.emailCapture.enabled)
+    after(async () => {
+      const { processEmailCaptureBatch } =
+        await import('@/lib/lead-email-capture')
+      await processEmailCaptureBatch(emailLeadIds).catch(() => {
+        console.error('Lead email capture unavailable')
+      })
+    })
+  if (rows.length && serverConfig.leadNotifications.enabled)
+    after(async () => {
+      try {
+        const { processLeadNotifications } =
+          await import('@/lib/lead-notifications/processor')
+        await processLeadNotifications({
+          leadIds: rows.map(({ leadId }) => leadId),
+        })
+      } catch {
+        // Intake remains durable; the protected scheduled retry recovers it.
+        console.error('Lead notification processing unavailable')
+      }
+    })
+}
+
 async function acceptReferences(
   rows: LeadReference[],
   changes: LeadReference[],
+  emailCandidates: LeadReference[],
 ) {
   try {
     const { getDb } = await import('@/db')
     const db = await getDb()
-    const platformIds = changes.length
+    const candidateIds = [
+      ...new Set(
+        [...changes, ...emailCandidates].map((row) =>
+          Number(row.leadId.split('-')[0]),
+        ),
+      ),
+    ]
+    const platformIds = candidateIds.length
       ? await db
           .select({ id: nutshellLeads.nutshellLeadId })
           .from(nutshellLeads)
           .where(
             and(
-              inArray(
-                nutshellLeads.nutshellLeadId,
-                changes.map((row) => Number(row.leadId.split('-')[0])),
-              ),
+              inArray(nutshellLeads.nutshellLeadId, candidateIds),
               isNotNull(nutshellLeads.platformCreatedAt),
             ),
           )
@@ -115,6 +157,13 @@ async function acceptReferences(
     const platformChanges = changes.filter((row) =>
       eligible.has(Number(row.leadId.split('-')[0])),
     )
+    const emailLeadIds = [
+      ...new Set(
+        emailCandidates
+          .map((row) => Number(row.leadId.split('-')[0]))
+          .filter((id) => eligible.has(id)),
+      ),
+    ].slice(0, 5)
     // Both inserts are replay-safe; acknowledge only after both are durable.
     // Do not trust embedded customer state, URLs, actors, or owners.
     const inserted = rows.length
@@ -138,33 +187,14 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    if (platformChanges.length)
-      after(async () => {
-        try {
-          const { processLeadTracking } = await import('@/lib/lead-tracking')
-          await processLeadTracking()
-        } catch {
-          console.error('Lead tracking processing unavailable')
-        }
-      })
-    if (rows.length && serverConfig.leadNotifications.enabled) {
-      after(async () => {
-        try {
-          const { processLeadNotifications } =
-            await import('@/lib/lead-notifications/processor')
-          await processLeadNotifications({
-            leadIds: rows.map(({ leadId }) => leadId),
-          })
-        } catch {
-          // Intake remains durable; the protected scheduled retry recovers it.
-          console.error('Lead notification processing unavailable')
-        }
-      })
-    }
+    scheduleWebhookWork(rows, platformChanges, emailLeadIds)
     return Response.json(
       {
         accepted: inserted.length,
         ...(changes.length ? { trackingAccepted: tracked.length } : {}),
+        ...(emailLeadIds.length
+          ? { emailCaptureScheduled: emailLeadIds.length }
+          : {}),
       },
       { status: 202 },
     )
@@ -212,6 +242,11 @@ export async function POST(request: Request) {
     ? trackingReferences(parsed, rows.length > 0)
     : []
   if (changes instanceof Response) return changes
-  if (!rows.length && !changes.length) return Response.json({ accepted: 0 })
-  return acceptReferences(rows, changes)
+  const emailCandidates = serverConfig.emailCapture.enabled
+    ? trackingReferences(parsed, true)
+    : []
+  const validEmails = emailCandidates instanceof Response ? [] : emailCandidates
+  if (!rows.length && !changes.length && !validEmails.length)
+    return Response.json({ accepted: 0 })
+  return acceptReferences(rows, changes, validEmails)
 }

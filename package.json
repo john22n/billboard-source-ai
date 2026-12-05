@@ -25,7 +25,7 @@
     "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts lib/dal.test.ts",
     "test:db": "BILLBOARD_MIGRATION_TEST=1 vitest run scripts/migrate-dev.test.ts",
     "test:db:tracking": "BILLBOARD_TRACKING_TEST=1 vitest run lib/lead-tracking.test.ts",
-    "test:db:attachments": "BILLBOARD_ATTACHMENT_TEST=1 vitest run lib/lead-attachment-capture.test.ts app/api/nutshell/create-lead/notes.test.ts",
+    "test:db:attachments": "BILLBOARD_ATTACHMENT_TEST=1 vitest run lib/lead-attachment-capture.test.ts lib/lead-email-capture.test.ts app/api/nutshell/create-lead/notes.test.ts",
     "test:db:production": "BILLBOARD_PRODUCTION_MIGRATION_TEST=1 vitest run scripts/migrate-production.test.ts scripts/migrate-production-schema.test.ts",
     "test:e2e": "playwright test",
     "check:ui": "pnpm dlx @shadscan/cli@0.17.0 --fail-under 88 --no-interactive --no-roast",

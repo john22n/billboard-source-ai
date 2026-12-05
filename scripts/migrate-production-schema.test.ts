@@ -107,7 +107,7 @@ test.skipIf(!enabled)(
     expect(
       (
         await client.query(
-          'SELECT nutshell_lead_id,value,platform_created_at,transcript_capture FROM nutshell_leads',
+          'SELECT nutshell_lead_id,value,platform_created_at,transcript_capture,email_capture FROM nutshell_leads',
         )
       ).rows,
     ).toEqual([
@@ -116,6 +116,7 @@ test.skipIf(!enabled)(
         value: '1234.57',
         platform_created_at: null,
         transcript_capture: null,
+        email_capture: null,
       },
     ])
     expect(
@@ -124,7 +125,7 @@ test.skipIf(!enabled)(
           'SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations',
         )
       ).rows,
-    ).toEqual([{ count: 24 }])
+    ).toEqual([{ count: 25 }])
     expect(
       (
         await client.query(
@@ -225,7 +226,7 @@ test.skipIf(!enabled)(
       await admin.query('SELECT pg_advisory_unlock(181818,25432)')
     }
     await expect(migrateProductionSchema(client)).resolves.toMatchObject({
-      applied: 9,
+      applied: 10,
     })
   },
 )
@@ -261,7 +262,7 @@ test.skipIf(!enabled)(
     ).toEqual([{ value: '1234.57' }])
     await client.query('DROP TABLE lead_documents')
     await expect(migrateProductionSchema(client)).resolves.toMatchObject({
-      applied: 9,
+      applied: 10,
     })
   },
 )

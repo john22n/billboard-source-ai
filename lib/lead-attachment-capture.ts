@@ -211,7 +211,9 @@ async function requestBytes(
   credentials: string,
   limit: number,
   body?: string,
+  signal = AbortSignal.timeout(20000),
 ) {
+  signal.throwIfAborted()
   const response = await fetch(url, {
     ...(body ? { method: 'POST', body } : {}),
     headers: {
@@ -221,7 +223,7 @@ async function requestBytes(
     },
     redirect: 'error',
     cache: 'no-store',
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.any([AbortSignal.timeout(20000), signal]),
   })
   if (response.status !== 200 || response.redirected || !response.body) {
     await response.body?.cancel()
@@ -276,6 +278,7 @@ async function downloadFile(
   emailId: string,
   file: File,
   credentials: string,
+  signal?: AbortSignal,
 ): Promise<{ state: State; bytes?: Buffer }> {
   if (file.deletedTime != null || !file.isAvailable)
     return { state: 'unavailable' }
@@ -284,7 +287,13 @@ async function downloadFile(
   try {
     // Exact provider path, no query, userinfo, redirects or alternate origins.
     if (file.href !== expectedUrl) throw new CaptureFailure('quarantined')
-    const download = await requestBytes(expectedUrl, credentials, maxBytes)
+    const download = await requestBytes(
+      expectedUrl,
+      credentials,
+      maxBytes,
+      undefined,
+      signal,
+    )
     if (
       download.mediaType !== 'application/pdf' ||
       download.bytes.subarray(0, 5).toString() !== '%PDF-'
@@ -317,6 +326,7 @@ export function createAttachmentCapture(options: {
   encryptionKey: Buffer
   allowedLeadIds: number[]
   waitForLock?: boolean
+  signal?: AbortSignal
 }) {
   const { pool, accountId, credentials } = options
   const key = Buffer.from(options.encryptionKey)
@@ -372,7 +382,12 @@ export function createAttachmentCapture(options: {
     emailId: string,
     file: File,
   ) {
-    const { state, bytes } = await downloadFile(emailId, file, credentials)
+    const { state, bytes } = await downloadFile(
+      emailId,
+      file,
+      credentials,
+      options.signal,
+    )
     const sha256 = bytes ? hash(bytes) : null
     const metadata = fileMetadata(emailId, file)
     const versionHash = hash(JSON.stringify({ ...metadata, sha256, state }))
@@ -429,6 +444,8 @@ export function createAttachmentCapture(options: {
       `${origin}/rest/emails/${emailId}`,
       credentials,
       maxBytes,
+      undefined,
+      options.signal,
     )
     const detail = detailSchema.parse(JSON.parse(bytes.toString('utf8')))
     if (detail.meta.instanceId !== accountId || detail.emails[0].id !== emailId)
@@ -701,6 +718,7 @@ export function createAttachmentCapture(options: {
         // Persist discovered metadata before any document fetch can fail.
         await save()
         for (let i = 0; i < files.length; i++) {
+          options.signal?.throwIfAborted()
           const result = await storeFile(
             database,
             record.id,
@@ -714,7 +732,10 @@ export function createAttachmentCapture(options: {
         entry.state = 'completed'
         await save()
       }
-      for (const source of scope.emails) await captureEmail(source)
+      for (const source of scope.emails) {
+        options.signal?.throwIfAborted()
+        await captureEmail(source)
+      }
       let noteRows: Promise<unknown[]> | undefined
       async function captureNote(source: (typeof scope.notes)[number]) {
         const entry: ManifestEntry = {

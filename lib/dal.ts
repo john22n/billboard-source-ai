@@ -482,6 +482,7 @@ type UpsertNutshellLeadInput = {
   closedAt?: Date | null
   noteDelivery?: import('./nutshell-notes').NoteDelivery
   transcriptCapture?: typeof nutshellLeads.$inferInsert.transcriptCapture
+  emailCapture?: typeof nutshellLeads.$inferInsert.emailCapture
 }
 
 function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
@@ -495,6 +496,7 @@ function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
     ? {
         createdByUserId: sql`coalesce(${nutshellLeads.createdByUserId}, excluded.created_by_user_id)`,
         transcriptCapture: sql`coalesce(${nutshellLeads.transcriptCapture}, excluded.transcript_capture)`,
+        emailCapture: sql`coalesce(${nutshellLeads.emailCapture}, excluded.email_capture)`,
       }
     : {}
   return {
@@ -542,6 +544,7 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
       closedAt: lead.closedAt ?? null,
       noteDelivery: lead.noteDelivery,
       transcriptCapture: lead.transcriptCapture,
+      emailCapture: lead.emailCapture,
       syncedAt: now,
     })
     .onConflictDoUpdate({

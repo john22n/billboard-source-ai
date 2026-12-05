@@ -91,6 +91,7 @@ beforeAll(async () => {
     ALTER TABLE nutshell_leads DROP COLUMN note_delivery;
     ALTER TABLE nutshell_leads DROP COLUMN platform_created_at;
     ALTER TABLE nutshell_leads DROP COLUMN transcript_capture;
+    ALTER TABLE nutshell_leads DROP COLUMN email_capture;
     INSERT INTO "User"(id,email,calls_accepted,calls_missed) VALUES ('a','a@example.invalid',7,19),('B','b@example.invalid',2,11);
     INSERT INTO "Passkey"(id,user_id,credential_id,public_key,counter,created_at) VALUES ('pass','a','credential','key',13,'2026-01-02 03:04:05.123456');
     INSERT INTO art_wizard_settings(id,system_prompt,image_prompts) VALUES (1,'café','{"z":null,"a":[1,"x"]}');

@@ -129,6 +129,7 @@ interface LeadStats {
     | 'platformCreatedAt'
     | 'noteDelivery'
     | 'transcriptCapture'
+    | 'emailCapture'
   >[]
   totalLeads: number
   wonCount: number

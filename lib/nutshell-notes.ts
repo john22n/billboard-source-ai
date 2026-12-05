@@ -123,6 +123,11 @@ export async function deliverInitialLeadNote(options: {
             nextAttemptAt: new Date().toISOString(),
           }
         : undefined,
+      emailCapture: {
+        state: 'idle',
+        attempts: 0,
+        nextAttemptAt: new Date().toISOString(),
+      },
     })
     persisted = true
     if (noteDelivery) {

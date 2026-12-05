@@ -179,6 +179,11 @@ export interface ServerConfig {
     accountId: string | null
     encryptionKey: string | null
   }
+  emailCapture: {
+    enabled: boolean
+    accountId: string | null
+    encryptionKey: string | null
+  }
   leadNotifications: {
     inboxEnabled: boolean
     enabled: boolean
@@ -740,6 +745,17 @@ export function createServerConfig(env: EnvSource): ServerConfig {
         return (
           optionalString(env, 'NUTSHELL_TRANSCRIPT_CAPTURE_ENABLED') === 'true'
         )
+      },
+      get accountId() {
+        return optionalString(env, 'NUTSHELL_CAPTURE_ACCOUNT_ID')
+      },
+      get encryptionKey() {
+        return optionalString(env, 'LEAD_CAPTURE_ENCRYPTION_KEY')
+      },
+    },
+    emailCapture: {
+      get enabled() {
+        return optionalString(env, 'NUTSHELL_EMAIL_CAPTURE_ENABLED') === 'true'
       },
       get accountId() {
         return optionalString(env, 'NUTSHELL_CAPTURE_ACCOUNT_ID')

@@ -157,6 +157,26 @@ export const nutshellLeads = pgTable('nutshell_leads', {
     nextAttemptAt: string
     runId?: string
   }>(),
+  emailCapture: jsonb('email_capture').$type<{
+    state: 'idle' | 'running' | 'partial'
+    attempts: number
+    nextAttemptAt: string
+    lastSyncedAt?: string
+    knownEmailCount?: number
+    paginationComplete?: boolean
+    runId?: string
+    lastError?: string
+    scan?: {
+      nextPage: number
+      pending: {
+        emailId: string
+        decision: 'confirmed' | 'uncertain'
+        reason: string
+      }[]
+      paginationComplete: boolean
+      hasGaps: boolean
+    }
+  }>(),
   syncedAt: timestamp('synced_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
