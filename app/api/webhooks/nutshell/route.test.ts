@@ -73,7 +73,7 @@ it('durably accepts lead changes for tracking independently of notifications', a
   const response = await POST(changed)
   expect(response.status).toBe(202)
   expect(await response.json()).toMatchObject({ trackingAccepted: 1 })
-  expect(mocks.after).toHaveBeenCalledOnce()
+  expect(mocks.after).not.toHaveBeenCalled()
 })
 
 it('keeps valid web-lead create notifications durable when a batch also contains an oversized non-create lead ID', async () => {
@@ -116,7 +116,7 @@ it('keeps valid web-lead create notifications durable when a batch also contains
   expect((await POST(updateOnly)).status).toBe(400)
 })
 
-it('schedules email capture via after() for eligible platform-created leads when enabled', async () => {
+it('does not schedule email update reads outside the weekly background job', async () => {
   vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'false')
   vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'false')
   vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
@@ -133,8 +133,9 @@ it('schedules email capture via after() for eligible platform-created leads when
     }),
   })
   const response = await POST(updated)
-  expect(response.status).toBe(202)
-  expect(mocks.after).toHaveBeenCalledOnce()
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ accepted: 0 })
+  expect(mocks.after).not.toHaveBeenCalled()
 
   vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'false')
   mocks.after.mockClear()

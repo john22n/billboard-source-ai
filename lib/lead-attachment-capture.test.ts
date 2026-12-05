@@ -739,6 +739,7 @@ it.skipIf(!enabled)(
       bodyHtml: '<p>Hi Alex,</p><blockquote>Can you send pricing?</blockquote>',
       createdTime: 1796119200,
       sentTime: 1796119260,
+      isEmailAutomation: false,
       links: {
         from: ['Sales <sales@example.test>'],
         to: ['Alex <client@example.test>'],
@@ -789,6 +790,11 @@ it.skipIf(!enabled)(
       to: outbound.links.to,
       cc: outbound.links.cc,
       bcc: [],
+      isEmailAutomation: false,
+      replyProvenance: {
+        state: 'not_exposed',
+        source: 'nutshell-rest-email',
+      },
     })
     expect(await capture.emailOriginal(101, received.id)).toMatchObject({
       body: inbound.body,
