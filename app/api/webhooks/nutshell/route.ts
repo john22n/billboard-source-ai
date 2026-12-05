@@ -106,11 +106,13 @@ function scheduleWebhookWork(
     })
   if (emailLeadIds.length && serverConfig.emailCapture.enabled)
     after(async () => {
-      const { processEmailCaptureBatch } =
-        await import('@/lib/lead-email-capture')
-      await processEmailCaptureBatch(emailLeadIds).catch(() => {
+      try {
+        const { processEmailCaptureBatch } =
+          await import('@/lib/lead-email-capture')
+        await processEmailCaptureBatch(emailLeadIds)
+      } catch {
         console.error('Lead email capture unavailable')
-      })
+      }
     })
   if (rows.length && serverConfig.leadNotifications.enabled)
     after(async () => {
@@ -163,7 +165,7 @@ async function acceptReferences(
           .map((row) => Number(row.leadId.split('-')[0]))
           .filter((id) => eligible.has(id)),
       ),
-    ].slice(0, 5)
+    ]
     // Both inserts are replay-safe; acknowledge only after both are durable.
     // Do not trust embedded customer state, URLs, actors, or owners.
     const inserted = rows.length
@@ -187,13 +189,25 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    scheduleWebhookWork(rows, platformChanges, emailLeadIds)
+    // Persist every eligible request, including overflow beyond the fast path.
+    // Do not touch capture leases, checkpoints, or failure backoff here.
+    if (emailLeadIds.length)
+      await db
+        .update(nutshellLeads)
+        .set({ emailCaptureRequestId: crypto.randomUUID() })
+        .where(
+          and(
+            inArray(nutshellLeads.nutshellLeadId, emailLeadIds),
+            isNotNull(nutshellLeads.platformCreatedAt),
+          ),
+        )
+    scheduleWebhookWork(rows, platformChanges, emailLeadIds.slice(0, 5))
     return Response.json(
       {
         accepted: inserted.length,
         ...(changes.length ? { trackingAccepted: tracked.length } : {}),
         ...(emailLeadIds.length
-          ? { emailCaptureScheduled: emailLeadIds.length }
+          ? { emailCaptureScheduled: Math.min(emailLeadIds.length, 5) }
           : {}),
       },
       { status: 202 },

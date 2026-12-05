@@ -208,7 +208,13 @@ function dueLeadFilter(leadId: number | undefined, now: Date) {
       isNull(nutshellLeads.emailCapture),
       and(
         sql`${nutshellLeads.emailCapture}->>'state' in ('idle', 'partial', 'running')`,
-        sql`(${nutshellLeads.emailCapture}->>'nextAttemptAt')::timestamptz <= ${now.toISOString()}::timestamptz`,
+        or(
+          sql`(${nutshellLeads.emailCapture}->>'nextAttemptAt')::timestamptz <= ${now.toISOString()}::timestamptz`,
+          and(
+            sql`${nutshellLeads.emailCapture}->>'state' = 'idle'`,
+            isNotNull(nutshellLeads.emailCaptureRequestId),
+          ),
+        ),
       ),
     ),
   )
@@ -221,12 +227,19 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
     .from(nutshellLeads)
     .where(dueLeadFilter(leadId, now))
     .orderBy(
+      asc(
+        sql`CASE WHEN ${nutshellLeads.emailCaptureRequestId} IS NOT NULL THEN 0 ELSE 1 END`,
+      ),
       asc(sql`coalesce(${nutshellLeads.emailCapture}->>'nextAttemptAt', '')`),
     )
     .limit(1)
   if (!lead) return { status: 'idle' as const }
   const previous = lead.emailCapture
-  if (previous && Date.parse(previous.nextAttemptAt) > now.getTime()) {
+  if (
+    previous &&
+    Date.parse(previous.nextAttemptAt) > now.getTime() &&
+    (previous.state !== 'idle' || lead.emailCaptureRequestId === null)
+  ) {
     return {
       status:
         previous.state === 'running' ? ('busy' as const) : ('idle' as const),
@@ -335,13 +348,22 @@ function buildOutcomeState(options: {
 async function saveEmailCaptureOutcome(
   options: Omit<Parameters<typeof buildOutcomeState>[0], 'nowMs'> & {
     rowId: number
+    requestId: string | null
   },
 ) {
   const db = await getDb()
   const updatedState = buildOutcomeState({ ...options, nowMs: Date.now() })
   await db
     .update(nutshellLeads)
-    .set({ emailCapture: updatedState })
+    .set({
+      emailCapture: updatedState,
+      // A newer webhook request must survive completion of this worker's sweep.
+      emailCaptureRequestId:
+        options.failed || !options.paginationComplete
+          ? nutshellLeads.emailCaptureRequestId
+          : sql`CASE WHEN ${nutshellLeads.emailCaptureRequestId} = ${options.requestId}
+          THEN NULL ELSE ${nutshellLeads.emailCaptureRequestId} END`,
+    })
     .where(
       and(
         eq(nutshellLeads.id, options.rowId),
@@ -563,6 +585,7 @@ export async function processEmailCapture(
   } finally {
     await saveEmailCaptureOutcome({
       rowId: lead.id,
+      requestId: lead.emailCaptureRequestId,
       claim,
       previous,
       closedAt: lead.closedAt,
@@ -588,6 +611,9 @@ export async function processEmailCaptureBatch(leadIds?: number[]) {
           .from(nutshellLeads)
           .where(dueLeadFilter(undefined, new Date()))
           .orderBy(
+            asc(
+              sql`CASE WHEN ${nutshellLeads.emailCaptureRequestId} IS NOT NULL THEN 0 ELSE 1 END`,
+            ),
             asc(
               sql`coalesce(${nutshellLeads.emailCapture}->>'nextAttemptAt', '')`,
             ),

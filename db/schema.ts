@@ -177,6 +177,8 @@ export const nutshellLeads = pgTable('nutshell_leads', {
       hasGaps: boolean
     }
   }>(),
+  // Separate from lease/checkpoint JSON so webhook requests cannot fence a worker.
+  emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
   syncedAt: timestamp('synced_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })

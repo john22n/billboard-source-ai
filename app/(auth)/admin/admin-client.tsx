@@ -130,6 +130,7 @@ interface LeadStats {
     | 'noteDelivery'
     | 'transcriptCapture'
     | 'emailCapture'
+    | 'emailCaptureRequestId'
   >[]
   totalLeads: number
   wonCount: number

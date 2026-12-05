@@ -117,6 +117,14 @@ const emailContentSchema = z.object({
   bcc: z.array(z.string()).nullable().default(null),
   failedToSend: z.boolean().nullable().default(null),
   isAutomatedReply: z.boolean().nullable().default(null),
+  isEmailAutomation: z.boolean().nullable().default(null),
+  // Optional for legacy encrypted originals, which did not record availability.
+  replyProvenance: z
+    .object({
+      state: z.literal('not_exposed'),
+      source: z.literal('nutshell-rest-email'),
+    })
+    .optional(),
 })
 const emailSchema = z.object({
   id: z.string().regex(/^[1-9]\d*-emails$/),
@@ -126,6 +134,7 @@ const emailSchema = z.object({
   bodyHtml: emailContentSchema.shape.bodyHtml,
   failedToSend: emailContentSchema.shape.failedToSend,
   isAutomatedReply: emailContentSchema.shape.isAutomatedReply,
+  isEmailAutomation: emailContentSchema.shape.isEmailAutomation,
   createdTime: sourceTime,
   modifiedTime: sourceTime,
   sentTime: sourceTime,
@@ -482,7 +491,16 @@ export function createAttachmentCapture(options: {
     runId: string,
     email: z.infer<typeof emailSchema>,
   ) {
-    const payload = emailContentSchema.parse({ ...email, ...email.links })
+    const payload = emailContentSchema.parse({
+      ...email,
+      ...email.links,
+      // The verified REST/RPC contracts expose neither RFC reply headers nor
+      // thread IDs. A provider email ID is not an RFC Message-ID or reply link.
+      replyProvenance: {
+        state: 'not_exposed',
+        source: 'nutshell-rest-email',
+      },
+    })
     const content = Buffer.from(JSON.stringify(payload))
     const contentHash = hash(content)
     const contentState =

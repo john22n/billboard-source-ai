@@ -1,0 +1,1 @@
+ALTER TABLE "nutshell_leads" ADD COLUMN "email_capture_request_id" varchar(36);

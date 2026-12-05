@@ -27,11 +27,6 @@ vi.mock('@/lib/auth', () => ({ getSession: async () => session }))
 vi.mock('next/server', () => ({
   after: (task: () => Promise<unknown>) => tasks.push(task),
 }))
-// Hydration scenarios run inside the allowed window; calendar boundaries have
-// public endpoint coverage in lead-tracing-schedule.test.ts.
-vi.mock('@/lib/lead-tracing-schedule', () => ({
-  isLeadTracingTime: () => true,
-}))
 
 beforeAll(async () => {
   if (!enabled) return

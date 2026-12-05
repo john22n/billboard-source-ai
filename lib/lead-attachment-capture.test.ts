@@ -753,6 +753,7 @@ it.skipIf(!enabled)(
       id: '202-emails',
       body: 'Yes, if the northbound board is available.\n\n> ' + body,
       bodyHtml: null,
+      sentTime: 1796211060,
       links: {
         ...outbound.links,
         from: outbound.links.to,
@@ -803,16 +804,21 @@ it.skipIf(!enabled)(
       to: inbound.links.to,
     })
     expect(sent.sourceSentAt).toBe('2026-12-01T10:01:00.000Z')
+    expect(received.sourceSentAt).toBe('2026-12-02T11:31:00.000Z')
     expect(JSON.stringify(first)).not.toContain('Can you send pricing?')
     await capture.capture(request)
     expect((await capture.read(101)).emails).toEqual(first.emails)
     outbound.body = 'Corrected price.\n' + body
+    outbound.isEmailAutomation = true
     await capture.capture(request)
     const changed = await capture.read(101)
     expect(changed.emails).toHaveLength(3)
-    expect((await capture.emailOriginal(101, changed.emails[2].id)).body).toBe(
-      outbound.body,
-    )
+    expect(
+      await capture.emailOriginal(101, changed.emails[2].id),
+    ).toMatchObject({
+      body: outbound.body,
+      isEmailAutomation: true,
+    })
     expect((await capture.emailOriginal(101, sent.id)).body).toBe(body)
     await expect(
       (await importer([102])).emailOriginal(101, sent.id),
