@@ -16,9 +16,6 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createAttachmentCapture } from './lead-attachment-capture'
 
 vi.mock('server-only', () => ({}))
-vi.mock('@/lib/lead-tracing-schedule', () => ({
-  isLeadTracingTime: () => true,
-}))
 
 const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 const test = it.skipIf(!enabled)
@@ -192,6 +189,25 @@ function restEmail(
   }
 }
 
+function emailWebhook(leadIds: number[], eventId: number) {
+  return new Request(
+    `https://example.test/api/webhooks/nutshell?token=${'w'.repeat(32)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        events: [
+          {
+            id: `${eventId}-events`,
+            payloadType: 'leads',
+            action: 'update',
+            links: { payloads: leadIds.map((id) => `${id}-leads`) },
+          },
+        ],
+      }),
+    },
+  )
+}
+
 test('skips non-platform leads, respects feature flag, and enforces cron auth', async () => {
   const { processEmailCapture } = await import(workerEntry)
   const { GET } = await import(cronEntry)
@@ -313,24 +329,7 @@ test('captures full platform email exchanges from webhook post-response work, is
     }),
   )
 
-  const response = await POST(
-    new Request(
-      `https://example.test/api/webhooks/nutshell?token=${'w'.repeat(32)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          events: [
-            {
-              id: '5011-events',
-              payloadType: 'leads',
-              action: 'update',
-              links: { payloads: ['501-leads', '100-leads', '999-leads'] },
-            },
-          ],
-        }),
-      },
-    ),
-  )
+  const response = await POST(emailWebhook([501, 100, 999], 5011))
   expect(response.status).toBe(202)
   expect(await response.json()).toMatchObject({ emailCaptureScheduled: 1 })
   expect(timelinePagesRequested).toBe(0)
@@ -715,4 +714,240 @@ test('backs off on upstream failure and refuses mismatched Nutshell account', as
     (await pool.query('SELECT count(*)::int AS n FROM lead_email_versions'))
       .rows[0].n,
   ).toBe(0)
+})
+
+test.each([
+  { closed: false, recover: false },
+  { closed: true, recover: false },
+  { closed: false, recover: true },
+])(
+  'captures a new webhook reply during cooldown: %j',
+  async ({ closed, recover }) => {
+    const { processEmailCapture } = await import(workerEntry)
+    const { POST } = await import('../app/api/webhooks/nutshell/route')
+    const { GET } = await import(cronEntry)
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at, closed_at) VALUES (951, now(), $1)',
+      [closed ? new Date(Date.now() - 40 * 24 * 60 * 60 * 1000) : null],
+    )
+    const messages = [8951]
+    const originals = new Map([
+      [
+        8951,
+        restEmail(8951, {
+          subject: 'Proposal',
+          body: 'Proposal attached',
+          from: ['rep@example.test'],
+          to: ['client@example.test'],
+        }),
+      ],
+      [
+        8952,
+        restEmail(8952, {
+          subject: 'Re: Proposal',
+          body: 'Client: Please reserve board two.',
+          from: ['client@example.test'],
+          to: ['rep@example.test'],
+        }),
+      ],
+    ])
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input)
+        const leadId = url.match(/\/(\d+)-leads$/)?.[1]
+        if (leadId)
+          return Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            leads: [{ id: `${leadId}-leads` }],
+          })
+        if (url.endsWith('/json'))
+          return Response.json({
+            result: (JSON.parse(String(init?.body)).params.query.id === 951
+              ? messages
+              : []
+            ).map((id: number) => ({
+              id,
+              entityType: 'Emails',
+              leads: [951],
+            })),
+          })
+        const id = Number(url.match(/\/(\d+)-emails$/)?.[1])
+        return Response.json(originals.get(id))
+      }),
+    )
+    expect(await processEmailCapture(951)).toMatchObject({
+      state: 'completed',
+      capturedEmails: 1,
+    })
+    expect(await processEmailCapture(951)).toEqual({ state: 'idle' })
+    messages.push(8952)
+    const requested = recover ? [946, 947, 948, 949, 950, 951] : [951]
+    if (recover)
+      await pool.query(
+        `INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at, email_capture)
+       SELECT id, now(), $1::jsonb FROM unnest(ARRAY[946,947,948,949,950]) id`,
+        [
+          JSON.stringify({
+            state: 'idle',
+            attempts: 0,
+            nextAttemptAt: new Date(Date.now() + 3600000).toISOString(),
+          }),
+        ],
+      )
+    expect((await POST(emailWebhook(requested, 9511))).status).toBe(202)
+    // Recovery must also honor a durably accepted event if post-response work is lost.
+    if (recover) {
+      expect(
+        await (
+          await GET(
+            new Request('https://example.test/cron', {
+              headers: { authorization: 'Bearer test-cron-secret' },
+            }),
+          )
+        ).json(),
+      ).toMatchObject({ processed: 6, failed: 0 })
+    } else {
+      for (const task of state.tasks) await task()
+    }
+    const reader = createAttachmentCapture({
+      pool,
+      accountId: 'synthetic-account',
+      credentials: 'unused',
+      encryptionKey: Buffer.from(encryptionKey, 'base64'),
+      allowedLeadIds: [951],
+    })
+    const trace = await reader.read(951)
+    expect(trace.emails.map((email) => email.emailId).sort()).toEqual([
+      '8951-emails',
+      '8952-emails',
+    ])
+    const reply = trace.emails.find((email) => email.emailId === '8952-emails')!
+    expect((await reader.emailOriginal(951, reply.id)).body).toBe(
+      'Client: Please reserve board two.',
+    )
+    expect(await processEmailCapture(951)).toEqual({ state: 'idle' })
+  },
+)
+
+test('preserves a webhook request arriving during an active capture for a follow-up sweep', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  const { POST } = await import('../app/api/webhooks/nutshell/route')
+  const { GET } = await import(cronEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (952, now())',
+  )
+  const messages = [8953]
+  let entered!: () => void
+  let release!: () => void
+  const reading = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const paused = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let timelineReads = 0
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/952-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '952-leads' }],
+        })
+      if (url.endsWith('/json')) {
+        const result = messages.map((id) => ({
+          id,
+          entityType: 'Emails',
+          leads: [952],
+        }))
+        if (++timelineReads === 1) {
+          entered()
+          await paused
+        }
+        return Response.json({ result })
+      }
+      const id = Number(url.match(/\/(\d+)-emails$/)?.[1])
+      return Response.json(
+        restEmail(id, {
+          subject: 'Reply',
+          body: `Full message ${id}`,
+          from: ['client@example.test'],
+          to: ['rep@example.test'],
+        }),
+      )
+    }),
+  )
+  expect((await POST(emailWebhook([952], 9520))).status).toBe(202)
+  const first = processEmailCapture(952)
+  await reading
+  messages.push(8954)
+  try {
+    expect((await POST(emailWebhook([952], 9521))).status).toBe(202)
+    for (const task of state.tasks) await task()
+    expect(timelineReads).toBe(1)
+  } finally {
+    release()
+  }
+  expect(await first).toMatchObject({ state: 'completed', capturedEmails: 1 })
+  expect(
+    await (
+      await GET(
+        new Request('https://example.test/cron', {
+          headers: { authorization: 'Bearer test-cron-secret' },
+        }),
+      )
+    ).json(),
+  ).toMatchObject({ processed: 1 })
+  expect(
+    (
+      await pool.query(
+        'SELECT email_id FROM lead_email_versions ORDER BY email_id',
+      )
+    ).rows,
+  ).toEqual([{ email_id: '8953-emails' }, { email_id: '8954-emails' }])
+  expect(await processEmailCapture(952)).toEqual({ state: 'idle' })
+})
+
+test('webhook requests preserve failure backoff and remain recoverable afterward', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  const { POST } = await import('../app/api/webhooks/nutshell/route')
+  const { GET } = await import(cronEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (953, now())',
+  )
+  const failedRead = vi.fn(async () => new Response(null, { status: 503 }))
+  vi.stubGlobal('fetch', failedRead)
+  await expect(processEmailCapture(953)).rejects.toThrow()
+  expect((await POST(emailWebhook([953], 9531))).status).toBe(202)
+  for (const task of state.tasks) await task()
+  expect(failedRead).toHaveBeenCalledOnce()
+  expect(
+    await (
+      await GET(
+        new Request('https://example.test/cron', {
+          headers: { authorization: 'Bearer test-cron-secret' },
+        }),
+      )
+    ).json(),
+  ).toEqual({ state: 'idle' })
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text)) WHERE nutshell_lead_id=953`,
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) =>
+      String(input).endsWith('/953-leads')
+        ? Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            leads: [{ id: '953-leads' }],
+          })
+        : Response.json({ result: [] }),
+    ),
+  )
+  expect(await processEmailCapture(953)).toEqual({
+    state: 'idle',
+    capturedEmails: 0,
+  })
 })

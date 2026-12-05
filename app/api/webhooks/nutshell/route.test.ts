@@ -1,9 +1,14 @@
 import { beforeEach, expect, it, vi } from 'vitest'
-const mocks = vi.hoisted(() => ({ after: vi.fn(), returning: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  after: vi.fn(),
+  returning: vi.fn(),
+  requestCapture: vi.fn(),
+}))
 vi.mock('next/server', () => ({ after: mocks.after }))
 vi.mock('@/db', () => ({
   getDb: async () => ({
     select: () => ({ from: () => ({ where: async () => [{ id: 101 }] }) }),
+    update: () => ({ set: () => ({ where: mocks.requestCapture }) }),
     insert: () => ({
       values: () => ({
         onConflictDoNothing: () => ({ returning: mocks.returning }),
@@ -23,6 +28,7 @@ beforeEach(() => {
   vi.stubEnv('NUTSHELL_API_KEY', 'synthetic')
   vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'rep@example.test')
   mocks.returning.mockResolvedValue([{ id: 1 }])
+  mocks.requestCapture.mockResolvedValue(undefined)
 })
 const request = () =>
   new Request(
@@ -51,6 +57,13 @@ it('schedules processing only after durable intake and when enabled', async () =
 })
 it('does not schedule failed intake', async () => {
   mocks.returning.mockRejectedValue(new Error('unavailable'))
+  expect((await POST(request())).status).toBe(503)
+  expect(mocks.after).not.toHaveBeenCalled()
+})
+
+it('does not acknowledge or schedule email capture when its durable request write fails', async () => {
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
+  mocks.requestCapture.mockRejectedValue(new Error('unavailable'))
   expect((await POST(request())).status).toBe(503)
   expect(mocks.after).not.toHaveBeenCalled()
 })
