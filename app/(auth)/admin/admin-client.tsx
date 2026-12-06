@@ -45,7 +45,7 @@ import {
 import { normalizeCellPhone } from '@/lib/cell-phone'
 import { parsePhoneNumberFromString } from 'libphonenumber-js/max'
 import { useRouter } from 'next/navigation'
-import type { User, NutshellLead, StoredIssueDiagnosis } from '@/db/schema'
+import type { User, NutshellLeadCache, StoredIssueDiagnosis } from '@/db/schema'
 import {
   handleApiResponse,
   showErrorToast,
@@ -124,7 +124,7 @@ interface UserCost {
 
 interface LeadStats {
   leads: Omit<
-    NutshellLead,
+    NutshellLeadCache,
     | 'callTranscript'
     | 'stageName'
     | 'saleConfirmedAt'

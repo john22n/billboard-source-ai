@@ -2,6 +2,8 @@
 
 Billboard Source AI supports sales reps taking inbound billboard advertising calls. It captures call details as a Lead and helps move that Lead into Nutshell.
 
+Here, **Lead** means **Call-intake Lead**. Use [GLOSSARY.md](GLOSSARY.md) for cross-context identities, outcomes, notifications, and retained evidence.
+
 ## Language
 
 **Lead**:
@@ -73,7 +75,7 @@ The text record of what was said during the sales call. A Call Transcript is sou
 _Avoid_: Call Notes, Lead Intake
 
 **Nutshell Lead**:
-The CRM record created in Nutshell from a reviewed Lead after submission.
+A sales opportunity recorded in Nutshell, whether created from reviewed call intake or through another intake source. A Platform-created Lead is the subset whose creation by Billboard Source AI has been recorded locally.
 _Avoid_: Lead, payload
 
 **Caller**:

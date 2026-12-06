@@ -11,6 +11,14 @@ import {
   check,
 } from 'drizzle-orm/pg-core'
 
+export type AttachmentCaptureState =
+  | 'captured'
+  | 'unsupported'
+  | 'unavailable'
+  | 'inaccessible'
+  | 'truncated'
+  | 'quarantined'
+
 // Separate from the legacy reporting cache and the integer-keyed outcome history.
 export const leadRecords = pgTable('lead_records', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -43,6 +51,11 @@ export const leadCaptureRuns = pgTable(
     check(
       'lead_capture_runs_state_check',
       sql`${t.state} in ('running', 'completed', 'partial', 'failed')`,
+    ),
+    check('lead_capture_runs_pages_check', sql`${t.pagesRetrieved} >= 0`),
+    check(
+      'lead_capture_runs_lifecycle_check',
+      sql`(${t.state} = 'running') = (${t.endedAt} IS NULL) AND (${t.endedAt} IS NULL OR ${t.endedAt} >= ${t.startedAt})`,
     ),
   ],
 )
@@ -89,7 +102,7 @@ export const leadDocumentAttachments = pgTable(
     sourceRevision: text('source_revision'),
     filename: text('filename').notNull(),
     mediaType: text('media_type').notNull(),
-    state: text('state').notNull(),
+    state: text('state').$type<AttachmentCaptureState>().notNull(),
     sourceCreatedAt: timestamp('source_created_at', { withTimezone: true }),
     sourceModifiedAt: timestamp('source_modified_at', { withTimezone: true }),
     sourceDeletedAt: timestamp('source_deleted_at', { withTimezone: true }),

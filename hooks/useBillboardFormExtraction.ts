@@ -4,53 +4,11 @@
 import { experimental_useObject as useObject } from '@ai-sdk/react'
 import { billboardLeadSchema } from '@/lib/schemas'
 import { useCallback, useRef, useState, useEffect } from 'react'
-import { LeadSentiment } from '@/types/sales-call'
+import type { CallIntakeLead } from '@/types/lead-intake'
 import { useFormStore } from '@/stores/formStore'
 
-export interface BillboardFormData {
-  // Lead classification - NOW USING ENUM
-  leadType: LeadSentiment | null
-
-  // Entity information
-  typeName?: string | null
-  businessName?: string | null
-  entityName?: string | null
-
-  // Contact information
-  name: string | null
-  position?: string | null
-  phone: string | null
-  email: string | null
-  website: string | null
-  decisionMaker: 'alone' | 'partners' | 'boss' | 'committee' | null
-  sendOver: ('Avails' | 'Panel Info' | 'Planning Rates' | undefined)[] | null
-
-  // Billboard experience
-  billboardsBeforeYN?: string | null
-  billboardsBeforeDetails?: string | null
-
-  // Campaign details
-  billboardPurpose: string | null
-  accomplishDetails?: string | null
-  targetAudience?: string | null
-
-  // Location (SEPARATED)
-  targetCity?: string | null
-  state?: string | null
-  targetArea: string | null
-
-  // Timeline & preferences
-  startMonth: string | null
-  campaignLength: string[] | string | null
-  boardType?: string | null
-
-  // Business context
-  hasMediaExperience: boolean | null
-  yearsInBusiness: string | null
-
-  // Notes
-  notes: string | null
-}
+// Compatibility name for existing UI consumers; the domain owns the shape.
+export type BillboardFormData = CallIntakeLead
 
 export function useBillboardFormExtraction() {
   const lastProcessedTranscriptRef = useRef<string>('')

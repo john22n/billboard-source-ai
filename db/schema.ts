@@ -1,4 +1,4 @@
-import { InferSelectModel, sql } from 'drizzle-orm'
+import { InferSelectModel, sql, type SQLWrapper } from 'drizzle-orm'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
 import {
   pgTable,
@@ -12,6 +12,7 @@ import {
   varchar,
   vector,
   unique,
+  uniqueIndex,
   boolean,
   check,
 } from 'drizzle-orm/pg-core'
@@ -129,74 +130,115 @@ export const billboardLocations = pgTable(
 export type BillboardLocation = InferSelectModel<typeof billboardLocations>
 export type NewBillboardLocation = typeof billboardLocations.$inferInsert
 
+// Null means capture was never requested. Non-null checkpoints must remain
+// schedulable; optional worker-specific metadata is deliberately left intact.
+function captureCheckpointCheck(value: SQLWrapper, states: SQLWrapper) {
+  return sql`${value} IS NULL OR ((
+    jsonb_typeof(${value}) = 'object'
+    AND ${value} ?& ARRAY['state','attempts','nextAttemptAt']
+    AND jsonb_typeof(${value}->'state') = 'string'
+    AND ${value}->>'state' IN (${states})
+    AND jsonb_typeof(${value}->'attempts') = 'number'
+    AND (${value}->'attempts')::text ~ '^(0|[1-9][0-9]*)$'
+    AND jsonb_typeof(${value}->'nextAttemptAt') = 'string'
+    AND ${value}->>'nextAttemptAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+    AND pg_input_is_valid(${value}->>'nextAttemptAt', 'timestamp with time zone')
+  ) IS TRUE)`
+}
+
 // Nutshell CRM lead tracking - wins and revenue
-export const nutshellLeads = pgTable('nutshell_leads', {
-  id: serial('id').primaryKey(),
-  nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
-  description: text('description'),
-  status: integer('status').notNull().default(0), // Legacy dashboard cache; authoritative outcomes live in lead_tracking_state.
-  stageName: text('stage_name'),
-  // First observed Won + Complete in the current qualifying period, not CRM close time.
-  saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
-  callTranscript: text('call_transcript'),
-  value: numeric('value', { precision: 12, scale: 2 }),
-  currency: varchar('currency', { length: 3 }).default('USD'),
-  assigneeEmail: text('assignee_email'),
-  createdByUserId: text('created_by_user_id').references(() => user.id, {
-    onDelete: 'set null',
-  }),
-  nutshellCreatedAt: timestamp('nutshell_created_at'),
-  platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
-  closedAt: timestamp('closed_at'),
-  noteDelivery:
-    jsonb('note_delivery').$type<import('@/lib/nutshell-notes').NoteDelivery>(),
-  transcriptCapture: jsonb('transcript_capture').$type<{
-    state: 'pending' | 'running' | 'captured'
-    attempts: number
-    nextAttemptAt: string
-    runId?: string
-  }>(),
-  emailCapture: jsonb('email_capture').$type<{
-    state: 'idle' | 'running' | 'partial'
-    attempts: number
-    nextAttemptAt: string
-    lastSyncedAt?: string
-    knownEmailCount?: number
-    paginationComplete?: boolean
-    runId?: string
-    lastError?: string
-    scan?: {
-      nextPage: number
-      pending: {
-        emailId: string
-        decision: 'confirmed' | 'uncertain'
-        reason: string
-      }[]
-      paginationComplete: boolean
-      hasGaps: boolean
-    }
-  }>(),
-  // Separate from lease/checkpoint JSON so webhook requests cannot fence a worker.
-  emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
-  syncedAt: timestamp('synced_at').defaultNow().notNull(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-})
+export const nutshellLeads = pgTable(
+  'nutshell_leads',
+  {
+    id: serial('id').primaryKey(),
+    nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
+    description: text('description'),
+    status: integer('status').notNull().default(0), // Legacy dashboard cache; authoritative outcomes live in lead_tracking_state.
+    stageName: text('stage_name'),
+    // First observed Won + Complete in the current qualifying period, not CRM close time.
+    saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
+    callTranscript: text('call_transcript'),
+    value: numeric('value', { precision: 12, scale: 2 }),
+    currency: varchar('currency', { length: 3 }).default('USD'),
+    assigneeEmail: text('assignee_email'),
+    createdByUserId: text('created_by_user_id').references(() => user.id, {
+      onDelete: 'set null',
+    }),
+    nutshellCreatedAt: timestamp('nutshell_created_at'),
+    platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
+    closedAt: timestamp('closed_at'),
+    noteDelivery:
+      jsonb('note_delivery').$type<
+        import('@/lib/nutshell-notes').NoteDelivery
+      >(),
+    transcriptCapture: jsonb('transcript_capture').$type<{
+      state: 'pending' | 'running' | 'captured'
+      attempts: number
+      nextAttemptAt: string
+      runId?: string
+    }>(),
+    emailCapture: jsonb('email_capture').$type<{
+      state: 'idle' | 'running' | 'partial'
+      attempts: number
+      nextAttemptAt: string
+      lastSyncedAt?: string
+      knownEmailCount?: number
+      paginationComplete?: boolean
+      runId?: string
+      lastError?: string
+      scan?: {
+        nextPage: number
+        pending: {
+          emailId: string
+          decision: 'confirmed' | 'uncertain'
+          reason: string
+        }[]
+        paginationComplete: boolean
+        hasGaps: boolean
+      }
+    }>(),
+    // Separate from lease/checkpoint JSON so webhook requests cannot fence a worker.
+    emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
+    syncedAt: timestamp('synced_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    check(
+      'nutshell_leads_transcript_checkpoint_check',
+      captureCheckpointCheck(
+        table.transcriptCapture,
+        sql`'pending','running','captured'`,
+      ),
+    ),
+    check(
+      'nutshell_leads_email_checkpoint_check',
+      captureCheckpointCheck(
+        table.emailCapture,
+        sql`'idle','running','partial'`,
+      ),
+    ),
+  ],
+)
 
-export type NutshellLead = InferSelectModel<typeof nutshellLeads>
-export type NewNutshellLead = typeof nutshellLeads.$inferInsert
+// Reporting/provenance cache, not the authoritative outcome or evidence record.
+export type NutshellLeadCache = InferSelectModel<typeof nutshellLeads>
 
-export interface LeadTrackingSnapshot {
+export type SalesStatus = 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
+export type OutcomeObservationKind = 'baseline' | 'stage' | 'status'
+
+export interface LeadOutcomeSnapshot {
   rev: string
   description: string | null
   stageId: number | null
   stageName: string | null
   pipelineId: number | null
   pipelineName: string | null
-  status: 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
+  status: SalesStatus
   isComplete: boolean
   completePipelineId: number
   completeStageId: number
-  assigneeId: string | null
+  // CRM user/team identity, never a local creator or notification recipient ID.
+  assigneeId: `Users:${number}` | `Teams:${number}` | null
   assigneeEmail: string | null
   value: string | null
   currency: string | null
@@ -206,15 +248,75 @@ export interface LeadTrackingSnapshot {
 }
 
 // Authoritative snapshots are separate from the legacy call-only reporting cache.
+// Applied to current and historical JSON alike. IS TRUE closes PostgreSQL's
+// CHECK/NULL loophole; explicit JSON null remains valid for nullable fields.
+function outcomeSnapshotCheck(value: SQLWrapper) {
+  const nullableText = [
+    'description',
+    'stageName',
+    'pipelineName',
+    'assigneeEmail',
+    'createdAt',
+    'closedAt',
+  ]
+  const nullableIds = ['stageId', 'pipelineId']
+  const requiredIds = ['completePipelineId', 'completeStageId']
+  const field = (key: string) => sql`${value}->${sql.raw(`'${key}'`)}`
+  return sql`(
+    jsonb_typeof(${value}) = 'object'
+    AND ${value} ?& ARRAY['rev','description','stageId','stageName','pipelineId','pipelineName','status','isComplete','completePipelineId','completeStageId','assigneeId','assigneeEmail','value','currency','sourceIds','createdAt','closedAt']
+    AND jsonb_typeof(${value}->'rev') = 'string' AND length(${value}->>'rev') > 0
+    AND jsonb_typeof(${value}->'status') = 'string'
+    AND ${value}->>'status' IN ('open','pending','won','lost','cancelled')
+    AND ${sql.join(
+      nullableText.map(
+        (key) => sql`jsonb_typeof(${field(key)}) IN ('string','null')`,
+      ),
+      sql` AND `,
+    )}
+    AND ${sql.join(
+      nullableIds.map(
+        (key) =>
+          sql`(${field(key)} = 'null'::jsonb OR (jsonb_typeof(${field(key)}) = 'number' AND (${field(key)})::text ~ '^[1-9][0-9]*$'))`,
+      ),
+      sql` AND `,
+    )}
+    AND ${sql.join(
+      requiredIds.map(
+        (key) =>
+          sql`(jsonb_typeof(${field(key)}) = 'number' AND (${field(key)})::text ~ '^[1-9][0-9]*$')`,
+      ),
+      sql` AND `,
+    )}
+    AND jsonb_typeof(${value}->'isComplete') = 'boolean'
+    AND (${value}->'isComplete' = 'true'::jsonb) =
+      (${value}->'pipelineId' = ${value}->'completePipelineId' AND ${value}->'stageId' = ${value}->'completeStageId')
+    AND (${value}->'assigneeId' = 'null'::jsonb OR
+      (jsonb_typeof(${value}->'assigneeId') = 'string' AND ${value}->>'assigneeId' ~ '^(Users|Teams):[1-9][0-9]*$'))
+    AND (${value}->'value' = 'null'::jsonb OR
+      (jsonb_typeof(${value}->'value') = 'string' AND ${value}->>'value' ~ '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'))
+    AND (${value}->'currency' = 'null'::jsonb OR
+      (jsonb_typeof(${value}->'currency') = 'string' AND length(${value}->>'currency') = 3))
+    AND jsonb_typeof(${value}->'sourceIds') = 'array'
+    AND NOT jsonb_path_exists(${value}, 'strict $.sourceIds[*] ? (@.type() != "number" || @ <= 0 || @ != @.floor())', '{}', true)
+  ) IS TRUE`
+}
+
 export const leadTrackingState = pgTable(
   'lead_tracking_state',
   {
     leadId: integer('lead_id').primaryKey(),
     version: text('version').notNull(),
-    snapshot: jsonb('snapshot').$type<LeadTrackingSnapshot>().notNull(),
+    snapshot: jsonb('snapshot').$type<LeadOutcomeSnapshot>().notNull(),
     syncedAt: timestamp('synced_at', { withTimezone: true }).notNull(),
   },
-  (table) => [index('lead_tracking_state_sync_idx').on(table.syncedAt)],
+  (table) => [
+    index('lead_tracking_state_sync_idx').on(table.syncedAt),
+    check(
+      'lead_tracking_state_snapshot_check',
+      outcomeSnapshotCheck(table.snapshot),
+    ),
+  ],
 )
 
 export const leadTrackingHistory = pgTable(
@@ -224,9 +326,9 @@ export const leadTrackingHistory = pgTable(
     leadId: integer('lead_id')
       .notNull()
       .references(() => leadTrackingState.leadId),
-    kind: text('kind').$type<'baseline' | 'stage' | 'status'>().notNull(),
-    previous: jsonb('previous').$type<LeadTrackingSnapshot>(),
-    current: jsonb('current').$type<LeadTrackingSnapshot>().notNull(),
+    kind: text('kind').$type<OutcomeObservationKind>().notNull(),
+    previous: jsonb('previous').$type<LeadOutcomeSnapshot>(),
+    current: jsonb('current').$type<LeadOutcomeSnapshot>().notNull(),
     occurredAt: timestamp('occurred_at', { withTimezone: true }),
     observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
     triggerEventId: text('trigger_event_id'),
@@ -238,6 +340,21 @@ export const leadTrackingHistory = pgTable(
     check(
       'lead_tracking_history_kind',
       sql`${table.kind} IN ('baseline', 'stage', 'status')`,
+    ),
+    uniqueIndex('lead_tracking_history_baseline_unique')
+      .on(table.leadId)
+      .where(sql`${table.kind} = 'baseline'`),
+    check(
+      'lead_tracking_history_previous_check',
+      sql`(${table.kind} = 'baseline') = (${table.previous} IS NULL)`,
+    ),
+    check(
+      'lead_tracking_history_current_check',
+      outcomeSnapshotCheck(table.current),
+    ),
+    check(
+      'lead_tracking_history_previous_snapshot_check',
+      sql`${table.previous} IS NULL OR (${outcomeSnapshotCheck(table.previous)})`,
     ),
   ],
 )

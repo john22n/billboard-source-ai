@@ -6,6 +6,34 @@ Scope is limited to new leads created by Billboard Source AI. The platform recor
 
 ## Data contract
 
+Domain terms are defined in [GLOSSARY.md](../GLOSSARY.md), with call-intake vocabulary in [CONTEXT.md](../CONTEXT.md). The following maps those concepts to the current storage model; it does not propose a migration or expand capture eligibility.
+
+### Identity and relationship boundaries
+
+| Concept                        | Current representation                                                                        | Relationship and authority                                                                                                                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Platform-created Lead          | `nutshell_leads.nutshellLeadId` with non-null `platformCreatedAt`                             | Local creation provenance gates tracing. The table's serial `id` is not the Nutshell API ID; a cached row without provenance is insufficient.                                                        |
+| Tracked Lead                   | `lead_tracking_state.leadId`                                                                  | At most one current snapshot per Nutshell API lead ID, with zero or more history rows. This snapshot owns observed stage/status; the legacy dashboard cache does not.                                |
+| Outcome Observation            | `lead_tracking_history`                                                                       | Each row belongs to one tracking state. A single refresh can append both a stage row and a status row; row count is not lead count.                                                                  |
+| Lead Evidence Record           | `lead_records.id`                                                                             | A local UUID, distinct from the numeric Nutshell API ID. Nullable unique `nutshellLeadId` links evidence logically to outcomes without requiring outcome capture to have succeeded.                  |
+| Capture Run and Source Version | `lead_capture_runs`, `lead_note_versions`, `lead_email_versions`, `lead_document_attachments` | One evidence record can have many runs and versions. Versions retain their first capture run; later runs refer to their results in manifests rather than replacing originals.                        |
+| Lead Document                  | `lead_documents`                                                                              | Content is deduplicated within one evidence record, not across leads. Multiple attachment occurrences can reference the same document; unsuccessful occurrences have no document.                    |
+| Lead Notification              | `lead_notifications`                                                                          | A separate web-lead notice, not a tracking state or evidence record. Its recipient is a local user; CRM assignee and assignment event are separate identities. Clearing it changes no sales outcome. |
+
+Evidence currently supports one configured Nutshell account: `lead_records.accountId` identifies the CRM account/instance, not the advertiser. Its Nutshell ID uniqueness is global, not scoped by account. Do not infer multi-account support from the presence of `provider` and `accountId`; adding it would require revisiting identity across provenance, outcomes, evidence, and notifications.
+
+Nutshell's numeric RPC lead ID, suffixed REST identity (such as `101-leads`), human-facing lead number, and local evidence UUID are different representations with different contracts. Use the owning integration's validated conversion; never join on a display number, advertiser name, or email address to infer lead identity.
+
+### Scenarios that constrain the model
+
+- A website lead can produce a notification without becoming eligible for platform-only outcome or evidence capture. Source classification and platform-creation provenance answer different questions.
+- A lead first observed as Won and Complete produces a baseline, not proof that it became Won or Complete at observation time. Later reopening preserves that baseline and appends observed changes.
+- Two emails carrying identical PDF bytes on the same lead retain separate attachment occurrences but can share one document. Joining those occurrences to outcome history must not multiply conversion counts.
+- A missing tracking snapshot means the outcome is unknown locally, not Open or Lost. A missing email body is a capture gap, not an empty message; an empty returned body remains distinct from unavailable content.
+- A team assigned in Nutshell is not automatically a local Sales Rep. A lead creator, current CRM assignee, and notification recipient must not be substituted for one another when attributing work or outcomes.
+
+### Snapshot and history fields
+
 - `lead_tracking_state`: one current authoritative snapshot per Nutshell API lead ID, an optimistic-concurrency version, and last successful sync time. `snapshot` contains pipeline/stage IDs and names, `isComplete`, status, assigned user/team and unambiguous user email, value/currency, source IDs, CRM creation/close dates, and the opaque CRM revision. JSONB fields can be queried directly.
 - `lead_tracking_history`: append-only observations with full previous/current snapshots. `kind` is `baseline`, `stage`, or `status`; a change affecting both stage and status produces two rows. Baseline imports are not conversions. Rep and value are frozen **at observation time**, not asserted to be historical event-time attribution.
 - `lead_tracking_inbox`: durable, deduplicated webhook references and reconciliation jobs, including event/received timestamps, attempts, lease token, retry time, and processed time. Processing failures retain the job. Replays do not reset it.
@@ -54,6 +82,19 @@ Webhooks are the primary update trigger; there is **no Sunday-only restriction**
 - Email timing is different: retained `sourceSentAt` values describe provider-supplied message times, not capture time. Source timestamps can support future turnaround analysis, but chronological adjacency is not proof of a reply. See [email reply provenance](lead-attachment-capture.md#email-reply-provenance-and-response-timing); verified reply pairing and response-time calculations are not implemented.
 
 ## Local verification
+
+### Domain constraints (migration 0026)
+
+`0026_lead_domain_constraints.sql` adds database enforcement without rewriting data:
+
+- Current and historical outcome snapshots require the expected keys and JSON types, supported sales statuses, positive stage/pipeline/source identities, and CRM user/team assignee identities. `isComplete` must agree with the pipeline and stage IDs stored in that same snapshot; Won remains independent. Historical snapshots are not reclassified against today's configuration.
+- Each lead can have at most one baseline. Only baselines have SQL NULL `previous`; transitions require a valid previous snapshot. A refresh changing both dimensions can still append one stage row and one status row.
+- Capture runs require nonnegative retrieval counts. Running runs have no end time; terminal runs have an end time at or after their start. This validates row consistency, not allowed transitions between successive updates.
+- Non-null transcript/email retry checkpoints require their respective state, a nonnegative integer attempt count, and a parseable ISO-style next-attempt timestamp. SQL NULL remains valid for capture that was never requested. Optional worker metadata and nested scan contents remain application-validated.
+
+The migration validates existing rows and builds a unique index; it can fail on legacy invalid snapshots, duplicate baselines, or inconsistent capture state. It performs no repair, backfill, or deletion. Before any separately approved shared rollout, inspect those conditions and agree on remediation rather than discarding evidence or fabricating timestamps. Run through the guarded migration runner so any failure rolls back the pending migration and its journal entry. Constraint validation/index creation also takes table locks; schedule the rollout appropriately for table size and traffic.
+
+The migration suite tests malformed JSON (including missing keys and JSON null), valid nullable fields, independent Complete/Won combinations, baseline/transition rules, lifecycle boundaries, preservation of existing data, and transactional rollback on incompatible rows using disposable PostgreSQL 18. Append-only privileges, exclusive cross-lead source ownership, and provenance foreign keys are not added by this migration.
 
 `pnpm test:db:tracking` runs real disposable PostgreSQL with synthetic Nutshell responses, covering independent Complete/Won, baseline dates, duplicate deliveries, reopening, owner/value preservation, stale concurrent fetches, protected endpoints, and reconciliation. `pnpm test:db` rehearses the full migration chain, compares it to the application schema, preserves existing data, and verifies rerun safety. CI runs both without live credentials. All test servers shut down after the suites.
 
