@@ -18,10 +18,20 @@ const tables = [
   'reported_issues',
 ]
 const added = [
+  'call_assessments',
   'lead_notifications',
   'nutshell_webhook_inbox',
   'nutshell_lead_summary_snapshot',
   'lead_discovery_state',
+  'lead_tracking_state',
+  'lead_tracking_history',
+  'lead_tracking_inbox',
+  'lead_records',
+  'lead_capture_runs',
+  'lead_documents',
+  'lead_document_attachments',
+  'lead_note_versions',
+  'lead_email_versions',
 ]
 const migrations = readMigrationFiles({
   migrationsFolder: fileURLToPath(new URL('../drizzle', import.meta.url)),
@@ -174,7 +184,16 @@ function reconcile(from, to, table) {
   )
   assert.deepEqual(
     extras.map((column) => column.name),
-    table === 'art_wizard_settings' ? ['image_settings'] : [],
+    {
+      art_wizard_settings: ['image_settings'],
+      nutshell_leads: [
+        'email_capture',
+        'email_capture_request_id',
+        'note_delivery',
+        'platform_created_at',
+        'transcript_capture',
+      ],
+    }[table] ?? [],
     'Unexpected added columns',
   )
   for (const category of ['constraints', 'indexes']) {
@@ -407,6 +426,14 @@ export async function verifyProductionData(client, report) {
     (
       await client.query(
         'SELECT count(*)::int AS n FROM art_wizard_settings WHERE image_settings IS NOT NULL',
+      )
+    ).rows[0].n,
+    0,
+  )
+  assert.equal(
+    (
+      await client.query(
+        'SELECT count(*)::int AS n FROM nutshell_leads WHERE email_capture IS NOT NULL OR email_capture_request_id IS NOT NULL OR note_delivery IS NOT NULL OR platform_created_at IS NOT NULL OR transcript_capture IS NOT NULL',
       )
     ).rows[0].n,
     0,

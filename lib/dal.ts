@@ -1,7 +1,17 @@
 import { getDb } from '@/db'
 import { getSession } from './auth'
 import { serverConfig } from './config'
-import { and, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm'
+import {
+  and,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  isNotNull,
+  lt,
+  sql,
+} from 'drizzle-orm'
 import { cache } from 'react'
 import { logAuthenticationFailure } from '@/lib/auth-diagnostics'
 import {
@@ -457,7 +467,7 @@ export async function promoteToAdmin(email: string) {
 }
 // ===================== Nutshell Lead Tracking =====================
 
-export async function upsertNutshellLead(lead: {
+type UpsertNutshellLeadInput = {
   nutshellLeadId: number
   description?: string | null
   status?: number
@@ -466,9 +476,40 @@ export async function upsertNutshellLead(lead: {
   assigneeEmail?: string | null
   createdByUserId?: string | null
   nutshellCreatedAt?: Date | null
+  platformCreatedAt?: Date
   closedAt?: Date | null
-}) {
+  noteDelivery?: import('./nutshell-notes').NoteDelivery
+  transcriptCapture?: typeof nutshellLeads.$inferInsert.transcriptCapture
+  emailCapture?: typeof nutshellLeads.$inferInsert.emailCapture
+}
+
+function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
+  const platformFields = lead.platformCreatedAt
+    ? {
+        createdByUserId: sql`coalesce(${nutshellLeads.createdByUserId}, excluded.created_by_user_id)`,
+        transcriptCapture: sql`coalesce(${nutshellLeads.transcriptCapture}, excluded.transcript_capture)`,
+        emailCapture: sql`coalesce(${nutshellLeads.emailCapture}, excluded.email_capture)`,
+      }
+    : {}
+  return {
+    description: lead.description ?? undefined,
+    status: lead.status ?? undefined,
+    value: lead.value ?? undefined,
+    currency: lead.currency ?? undefined,
+    assigneeEmail: lead.assigneeEmail ?? undefined,
+    closedAt: lead.closedAt ?? undefined,
+    platformCreatedAt: lead.platformCreatedAt,
+    noteDelivery: lead.noteDelivery,
+    // Sync may insert the cache row before newLead's creation record arrives.
+    // Fill missing ownership/intent atomically, without resetting progress.
+    ...platformFields,
+    syncedAt: now,
+  }
+}
+
+export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
   const db = await getDb()
+  const now = new Date()
   const [result] = await db
     .insert(nutshellLeads)
     .values({
@@ -480,29 +521,102 @@ export async function upsertNutshellLead(lead: {
       assigneeEmail: lead.assigneeEmail ?? null,
       createdByUserId: lead.createdByUserId ?? null,
       nutshellCreatedAt: lead.nutshellCreatedAt ?? null,
+      platformCreatedAt: lead.platformCreatedAt,
       closedAt: lead.closedAt ?? null,
-      syncedAt: new Date(),
+      noteDelivery: lead.noteDelivery,
+      transcriptCapture: lead.transcriptCapture,
+      emailCapture: lead.emailCapture,
+      syncedAt: now,
     })
     .onConflictDoUpdate({
       target: nutshellLeads.nutshellLeadId,
-      set: {
-        description: lead.description ?? undefined,
-        status: lead.status ?? undefined,
-        value: lead.value ?? undefined,
-        currency: lead.currency ?? undefined,
-        assigneeEmail: lead.assigneeEmail ?? undefined,
-        closedAt: lead.closedAt ?? undefined,
-        syncedAt: new Date(),
-      },
+      set: buildLeadConflictSet(lead, now),
     })
     .returning()
   return result
 }
 
+export async function getLeadNoteDelivery(leadId: number, userId: string) {
+  const db = await getDb()
+  const [row] = await db
+    .select({ delivery: nutshellLeads.noteDelivery })
+    .from(nutshellLeads)
+    .where(
+      and(
+        eq(nutshellLeads.nutshellLeadId, leadId),
+        eq(nutshellLeads.createdByUserId, userId),
+        isNotNull(nutshellLeads.platformCreatedAt),
+      ),
+    )
+  return row?.delivery ?? null
+}
+
+export async function claimLeadNoteRetry(
+  leadId: number,
+  userId: string,
+  previous: import('./nutshell-notes').NoteDelivery,
+) {
+  if (previous.state !== 'rejected') return null
+  const db = await getDb()
+  const rows = await db
+    .update(nutshellLeads)
+    .set({
+      noteDelivery: {
+        ...previous,
+        state: 'attempting',
+        checkedAt: new Date().toISOString(),
+      },
+    })
+    .where(
+      and(
+        eq(nutshellLeads.nutshellLeadId, leadId),
+        eq(nutshellLeads.createdByUserId, userId),
+        eq(nutshellLeads.noteDelivery, previous),
+      ),
+    )
+    .returning()
+  return rows[0]?.noteDelivery ?? null
+}
+
+export async function finishLeadNoteRetry(
+  leadId: number,
+  userId: string,
+  previous: import('./nutshell-notes').NoteDelivery,
+  delivery: import('./nutshell-notes').NoteDelivery,
+) {
+  const db = await getDb()
+  const rows = await db
+    .update(nutshellLeads)
+    .set({ noteDelivery: delivery })
+    .where(
+      and(
+        eq(nutshellLeads.nutshellLeadId, leadId),
+        eq(nutshellLeads.createdByUserId, userId),
+        eq(nutshellLeads.noteDelivery, previous),
+      ),
+    )
+    .returning()
+  return rows.length === 1
+}
+
 export async function getNutshellLeadStats() {
   const db = await getDb()
   const leads = await db
-    .select()
+    // Never send stored call transcripts to the admin summary client.
+    .select({
+      id: nutshellLeads.id,
+      nutshellLeadId: nutshellLeads.nutshellLeadId,
+      description: nutshellLeads.description,
+      status: nutshellLeads.status,
+      value: nutshellLeads.value,
+      currency: nutshellLeads.currency,
+      assigneeEmail: nutshellLeads.assigneeEmail,
+      createdByUserId: nutshellLeads.createdByUserId,
+      nutshellCreatedAt: nutshellLeads.nutshellCreatedAt,
+      closedAt: nutshellLeads.closedAt,
+      syncedAt: nutshellLeads.syncedAt,
+      createdAt: nutshellLeads.createdAt,
+    })
     .from(nutshellLeads)
     .orderBy(sql`${nutshellLeads.nutshellCreatedAt} DESC NULLS LAST`)
 

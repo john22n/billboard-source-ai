@@ -1,0 +1,60 @@
+# Complete stage and Won status tracking
+
+This feature tracks Nutshell's **pipeline stage** independently from its **sales status**. It does not change Nutshell, advance leads, or introduce a new sales pipeline. Tracking is off by default.
+
+Scope is limited to new leads created by Billboard Source AI. The platform records the returned Nutshell ID with `nutshell_leads.platform_created_at` (migration `0022`). Imported CRM rows and source tags do not establish this provenance. Historical lead discovery is removed; existing rows are not backfilled, enrolled, or deleted. Missing local creation provenance fails closed. The existing general dashboard sync and web-lead notification features are separate and retain their previous scopes.
+
+## Data contract
+
+- `lead_tracking_state`: one current authoritative snapshot per Nutshell API lead ID, an optimistic-concurrency version, and last successful sync time. `snapshot` contains pipeline/stage IDs and names, `isComplete`, status, assigned user/team and unambiguous user email, value/currency, source IDs, CRM creation/close dates, and the opaque CRM revision. JSONB fields can be queried directly.
+- `lead_tracking_history`: append-only observations with full previous/current snapshots. `kind` is `baseline`, `stage`, or `status`; a change affecting both stage and status produces two rows. Baseline imports are not conversions. Rep and value are frozen **at observation time**, not asserted to be historical event-time attribution.
+- `lead_tracking_inbox`: durable, deduplicated webhook references and reconciliation jobs, including event/received timestamps, attempts, lease token, retry time, and processed time. Processing failures retain the job. Replays do not reset it.
+
+Complete requires BOTH configured pipeline and stage IDs, never just a stage name or `completion: 100`. Won is RPC status `10`; Pending is `1`. The existing dashboard and manual sync are unchanged from production, including their legacy status interpretation; they are not the authoritative tracing record. No dashboard corrections or historical imports are part of this release. Outcome tracking includes all statuses, but only for locally recorded platform-created leads.
+
+## Tracing-only release boundary
+
+The release preserves the production dashboard, transcriber, authentication, and TaskRouter behavior. It excludes call-assessment endpoints/workers and the broad sales-sync cron. Only transcript capture, email capture, and outcome-tracking recovery jobs are added to the existing production schedule. Webhooks remain the prompt capture path.
+
+Shared migrations 0015–0025 retain their existing identities and order for compatibility with staging. Assessment and legacy reporting schema stays dormant; its presence does not enable those features. Transcript text is captured from the delivered Nutshell note with provenance, not duplicated into the legacy dashboard cache. Evidence and capture state are excluded from the admin summary payload.
+
+The new manual note-retry UI is excluded. Failed delivery remains a recorded capture gap; backend retry support is retained, but this release does not claim automatic recovery of every failed note delivery. Production migration, configuration, webhook verification, and deployment require separate approval.
+
+`occurred_at` stays NULL: this implementation observes authoritative snapshots, not a verified historical change feed. `observed_at` is when the change was detected; `trigger_event_at` is when the triggering webhook event occurred, which is **not necessarily when the observed transition occurred**. The snapshot preserves Nutshell's supplied `closedTime` separately. No migration/import invents historical completion or win dates.
+
+Reopening or moving backward updates current state but preserves history. Repeated observations of an unchanged stage/status do not create transitions. Out-of-order webhook deliveries fetch current state rather than replaying embedded customer data. An overlapping fetch cannot overwrite a newer committed observation: state and history are saved atomically with a version comparison. Conflicting workers retry with a fresh fetch. CRM revisions are treated as opaque strings, not sortable integers.
+
+## Endpoints and recovery
+
+- Existing `POST /api/webhooks/nutshell`: when enabled, additionally persists direct lead references only when their IDs have platform-creation provenance. Events cannot enroll an unrelated lead. Uses the existing webhook authentication and bounded input validation. After durable intake, Next.js `after()` starts bounded outcome processing and attempts email capture for up to five eligible platform-created leads without delaying the response. Each worker retains its feature flag, lease, and retry/eligibility checks. Existing creation-only notification processing stays immediate and unchanged. No embedded URLs, owners, or customer snapshots are trusted.
+- `GET /api/cron/process-lead-tracking`: requires `Authorization: Bearer <CRON_SECRET>`. Processes at most five due jobs, with 60-second leases and bounded exponential retry (30 seconds through 15 minutes). Each upstream request has a 20-second timeout; no new job starts after the 20-second batch budget, so an in-flight final request may extend the batch to about 40 seconds plus database overhead. It also queues up to five oldest tracked leads not successfully synced in an hour, including closed leads. This is a rotating recovery scan, not a guarantee that every lead refreshes hourly.
+- `POST /api/nutshell/reconcile-leads`: admin session required; body `{ "page": 1 }`. Queues up to 100 locally recorded platform-created IDs, across all statuses. It does not call Nutshell `findLeads`. Returns `queued` and `nextPage`; continue until `nextPage` is null. This is queue acceptance, not successful hydration. The cron drains the queue. Pages use one-based local database pagination; concurrent changes may require another pass.
+- `GET /api/nutshell/lead-tracking/{apiLeadId}`: admin session required; returns current state and ordered history. Does not accept Nutshell's human-facing lead number as an API ID. Responses are non-cacheable.
+
+Webhooks are the primary update trigger; there is **no Sunday-only restriction**. Protected recovery jobs run every minute for outcomes and transcript retries, and every five minutes for email capture. Recovery is retained because webhook delivery and post-response execution can fail, and an email may not produce a supported direct-lead webhook. Initial new-lead transcript capture remains immediate and separate. These jobs read only locally proven platform-created leads; they do not discover historical CRM leads.
+
+**No scheduler or deployment is activated by local edits.** Vercel Preview does not run cron automatically. Scheduled recovery includes platform-created IDs with no tracking snapshot, so a missed creation webhook (including one arriving before local registration) does not require a historical CRM crawl. Old out-of-scope queued jobs are completed without fetching Nutshell; out-of-scope history is not returned by tracking reads. The one-hour stale threshold above is eligibility, not an hourly refresh promise. Bounded throughput and provider latency can delay backlog clearance; monitor oldest pending work.
+
+## Activation gates
+
+1. Obtain approval for the target database migration and deployment. For the combined tracing rollout, apply the complete journal through `0025_email_capture_requests.sql` using the repository's guarded migration runner, not `db:push`. This adds the durable email request token needed to bypass idle refresh cooldowns without changing running leases or losing newer webhook requests. Existing leads and notification rows remain untouched; no historical provenance is inferred. Additive encrypted reply-provenance fields require no further migration. Staging validation does not authorize production migration or deployment.
+2. Verify the actual Nutshell pipeline and Complete stage IDs and set `NUTSHELL_COMPLETE_PIPELINE_ID` and `NUTSHELL_COMPLETE_STAGE_ID` to their positive numeric RPC IDs. The mapping is included in each snapshot; changing it reclassifies current snapshots on refresh but does not manufacture a stage transition or rewrite history.
+3. Configure the existing server-only `NUTSHELL_API_KEY`, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_WEBHOOK_SECRET`, and `CRON_SECRET`. Confirm the integration identity can read every intended lead. Enable `NUTSHELL_LEAD_TRACKING_ENABLED=true` only after approval. This flag is independent of lead notifications.
+4. Verify real stage and outcome webhook payloads against this receiver. The public vendor guide confirms these changes emit webhooks but does not specify every event's relationship shape. Only direct `leads` payload references are supported here; verify any other shape before implementing it. Scheduled reconciliation of known platform-created IDs is a fallback, not proof that all intermediate transitions are captured.
+5. Run an authorized reconciliation of platform-created IDs, monitor pending count/attempts/oldest receipt, and verify real Complete, Won, reopening, and retry cases. Confirm supported direct-lead webhooks reach the intended environment and post-response work actually runs. Verify protected recovery independently and measure backlog clearance before broad enablement. A successful local fixture is not evidence of production webhook delivery or permissions.
+
+## Reporting rules
+
+- Complete but not Won: current `snapshot->>'isComplete' = 'true'` and `snapshot->>'status' <> 'won'`.
+- Won without Complete: current status is `won` and `isComplete` is false.
+- Count unique lead IDs, not raw history rows, for conversion counts. Exclude baselines from observed conversions; distinguish them from already-won/complete imported leads.
+- Stage-entry and win durations derived from `observed_at` are **observed durations**, not exact CRM durations. Do not label them exact time-to-close.
+- Group monetary totals by currency; do not sum different currencies. Value/owner changes without stage/status changes update the current snapshot but are not separate audit events.
+- Short-lived Complete/Won transitions between fetches can be missed. Exact historical dates and exhaustive transition capture require a verified Nutshell history contract; they are not supplied by this implementation.
+- Email timing is different: retained `sourceSentAt` values describe provider-supplied message times, not capture time. Source timestamps can support future turnaround analysis, but chronological adjacency is not proof of a reply. See [email reply provenance](lead-attachment-capture.md#email-reply-provenance-and-response-timing); verified reply pairing and response-time calculations are not implemented.
+
+## Local verification
+
+`pnpm test:db:tracking` runs real disposable PostgreSQL with synthetic Nutshell responses, covering independent Complete/Won, baseline dates, duplicate deliveries, reopening, owner/value preservation, stale concurrent fetches, protected endpoints, and reconciliation. `pnpm test:db` rehearses the full migration chain, compares it to the application schema, preserves existing data, and verifies rerun safety. CI runs both without live credentials. All test servers shut down after the suites.
+
+Vendor references: [webhooks](https://developers.nutshell.com/docs/working-with-webhooks), [payload handling](https://developers.nutshell.com/docs/sample-webhook-payload), [RPC Lead contract](https://developers-rpc.nutshell.com/detail/class_lead.html), and [opaque revisions](https://developers-rpc.nutshell.com/).

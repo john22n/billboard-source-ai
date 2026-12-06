@@ -106,6 +106,83 @@
       "when": 1796141324775,
       "tag": "0014_lead_recovery_cooldown",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796186378344,
+      "tag": "0015_lead_sales_outcomes",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796193052027,
+      "tag": "0016_call_assessments",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796256000000,
+      "tag": "0017_lead_tracking",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796256000001,
+      "tag": "0018_lead_attachment_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796256000002,
+      "tag": "0019_lead_note_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796256000003,
+      "tag": "0020_lead_email_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796256000004,
+      "tag": "0021_lead_note_delivery",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796320119178,
+      "tag": "0022_platform_lead_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796323775544,
+      "tag": "0023_automatic_transcript_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796409171396,
+      "tag": "0024_automatic_email_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796496678454,
+      "tag": "0025_email_capture_requests",
+      "breakpoints": true
     }
   ]
 }

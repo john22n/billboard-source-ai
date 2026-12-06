@@ -6,7 +6,9 @@ export async function nutshellRequest(
   method: string,
   params: Record<string, unknown>,
   credentials: string,
+  signal?: AbortSignal,
 ) {
+  const timeout = AbortSignal.timeout(20_000)
   const response = await fetch('https://app.nutshell.com/api/v1/json', {
     method: 'POST',
     headers: {
@@ -20,7 +22,7 @@ export async function nutshellRequest(
       method,
       params,
     }),
-    signal: AbortSignal.timeout(20_000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     cache: 'no-store',
     redirect: 'error',
   })

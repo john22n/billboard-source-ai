@@ -16,6 +16,7 @@ async function createDatabase() {
     )
     return {
       db: drizzlePostgres({ client: pool, schema, casing: 'snake_case' }),
+      pool,
       close,
     }
   }
@@ -38,6 +39,7 @@ async function createDatabase() {
   const pool = new Pool({ connectionString: databaseUrl })
   return {
     db: drizzlePostgres({ client: pool, schema, casing: 'snake_case' }),
+    pool,
     close: () => pool.end(),
   }
 }
@@ -61,6 +63,18 @@ export function getDb() {
     }
     return db
   })
+}
+
+/** Evidence capture needs session locks, unavailable on the Neon HTTP driver. */
+export async function getPgPool(): Promise<Pool> {
+  await getDb()
+  const pending = current
+  const database = await pending
+  if (current !== pending || !database?.pool)
+    throw new Error(
+      'Evidence capture requires the PostgreSQL or Cloud SQL driver',
+    )
+  return database.pool
 }
 
 /** Operator/test shutdown; the next request can initialize a fresh pool. */

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
-import { upsertNutshellLead } from '@/lib/dal'
 import { nutshellRequest } from '@/lib/nutshell'
+import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import {
   imageReceiptData,
   imageSchema,
@@ -478,6 +478,7 @@ async function createLeadAndPersist(options: {
   lead: Record<string, unknown>
   description: string
   noteParts: string[]
+  hasTranscript: boolean
   credentials: string
   userEmail: string
   session: MockupSession
@@ -512,34 +513,23 @@ async function createLeadAndPersist(options: {
     )
   }
   const leadId = result?.result?.id
-  if (leadId && noteParts.length) {
-    try {
-      await nutshellRequest(
-        'newNote',
-        {
-          entity: { id: leadId, entityType: 'Leads' },
-          note: noteParts.join('\n'),
+  const noteText = noteParts.join('\n')
+  const { noteDelivery, recoverable } = leadId
+    ? await deliverInitialLeadNote({
+        lead: {
+          nutshellLeadId: Number(leadId),
+          description,
+          status: 0,
+          assigneeEmail: userEmail,
+          createdByUserId: session.userId,
+          nutshellCreatedAt: new Date(),
+          platformCreatedAt: new Date(),
         },
+        text: noteText,
         credentials,
-      )
-    } catch (noteError) {
-      console.error('Failed to post note to Nutshell lead:', noteError)
-    }
-  }
-  if (leadId) {
-    try {
-      await upsertNutshellLead({
-        nutshellLeadId: Number(leadId),
-        description,
-        status: 0,
-        assigneeEmail: userEmail,
-        createdByUserId: session.userId,
-        nutshellCreatedAt: new Date(),
+        hasTranscript: options.hasTranscript,
       })
-    } catch (dbError) {
-      console.error('Failed to save lead to local DB:', dbError)
-    }
-  }
+    : { noteDelivery: undefined, recoverable: false }
   let imageAttachmentFailed = false
   let imageAttachmentReceipt: string | undefined
   if (leadId && options.mockupImage) {
@@ -564,6 +554,11 @@ async function createLeadAndPersist(options: {
     accountId,
     imageAttachmentFailed,
     imageAttachmentReceipt,
+    noteDelivery,
+    noteRecovery:
+      noteDelivery && noteDelivery.state !== 'verified' && recoverable
+        ? { leadId: Number(leadId), text: noteText }
+        : undefined,
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
       : 'Lead created successfully in Nutshell',
@@ -644,6 +639,7 @@ export async function POST(req: NextRequest) {
       lead,
       description,
       noteParts,
+      hasTranscript: !!data.transcript?.trim(),
       credentials,
       userEmail,
       session,

@@ -1,5 +1,41 @@
 # Production Cloud SQL cutover
 
+## Incremental schema migrations after cutover
+
+Use `pnpm db:migrate:production-schema` for subsequent schema releases, not
+`db:migrate:production` (the historical data-copy tool) or `db:push`.
+With no arguments the new command refuses before authentication or connection.
+The incremental runner is implemented and tested locally; it has not been run
+against production. Its disposable regression suite runs in `pnpm test:db:production`
+and the existing migration CI job. No production migration is scheduled in CI.
+
+After separate migration approval, an attended operator uses
+`pnpm db:migrate:production-schema --apply --approval <file>` from a clean,
+committed checkout. The JSON approval file must contain `releaseCommit` (exact
+40-character HEAD SHA), `approvedBy`, `backupReference`, `restoreEvidence`, and
+`rollbackPlan` (nonempty references). Keep it outside tracked source. These
+references record human-reviewed evidence; the runner cannot prove a backup is
+restorable or authenticate the approver. It requires the literal terminal
+confirmation `APPLY billboard_prod` and rechecks the checkout before connecting.
+
+The CLI uses the existing local Amp GCP federation configuration, pins the
+production Cloud SQL instance, database and IAM migration identity, and ignores
+database URLs, dotenv files and caller-supplied targets. It never connects to
+Neon. The exported migration operation accepts a dedicated idle connection only;
+the CLI supplies the transport and approval boundary.
+
+The database must already have a journal matching the checkout through at least
+`0014`. Missing, edited, incomplete or newer history fails closed. The runner
+shares the cutover advisory lock, checks the runtime role and vector extension,
+and applies only pending SQL. Schema changes, journal entries and runtime grants
+commit together, after verifying effective table/sequence permissions. Lock waits
+are bounded to five seconds and each statement to sixty seconds. Correct the
+cause of a rejected migration before rerunning; transactional rollbacks can leave
+harmless sequence gaps. A lost COMMIT response is reported as unknown: inspect
+the live journal through a separately approved read-only check before retrying.
+History matching does not prove the absence of manual schema drift. No automatic
+down-migration or restore is provided; use the reviewed rollback plan.
+
 ## Recorded production release — December 2, 2026 UTC
 
 **Production is on Cloud SQL for all users.** This release record supersedes the

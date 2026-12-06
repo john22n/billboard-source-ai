@@ -2,6 +2,18 @@
   "buildCommand": "pnpm exec next build --webpack",
   "crons": [
     {
+      "path": "/api/cron/capture-transcripts",
+      "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/cron/capture-emails",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/process-lead-tracking",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/process-lead-notifications",
       "schedule": "* * * * *"
     },

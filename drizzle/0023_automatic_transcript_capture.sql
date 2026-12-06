@@ -1,0 +1,1 @@
+ALTER TABLE "nutshell_leads" ADD COLUMN "transcript_capture" jsonb;

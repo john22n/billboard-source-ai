@@ -134,7 +134,11 @@ export const nutshellLeads = pgTable('nutshell_leads', {
   id: serial('id').primaryKey(),
   nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
   description: text('description'),
-  status: integer('status').notNull().default(0), // 0=Open, 1=Won, 2=Lost, 3=Canceled
+  status: integer('status').notNull().default(0), // Legacy dashboard cache; authoritative outcomes live in lead_tracking_state.
+  stageName: text('stage_name'),
+  // First observed Won + Complete in the current qualifying period, not CRM close time.
+  saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
+  callTranscript: text('call_transcript'),
   value: numeric('value', { precision: 12, scale: 2 }),
   currency: varchar('currency', { length: 3 }).default('USD'),
   assigneeEmail: text('assignee_email'),
@@ -142,13 +146,126 @@ export const nutshellLeads = pgTable('nutshell_leads', {
     onDelete: 'set null',
   }),
   nutshellCreatedAt: timestamp('nutshell_created_at'),
+  platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
   closedAt: timestamp('closed_at'),
+  noteDelivery:
+    jsonb('note_delivery').$type<import('@/lib/nutshell-notes').NoteDelivery>(),
+  transcriptCapture: jsonb('transcript_capture').$type<{
+    state: 'pending' | 'running' | 'captured'
+    attempts: number
+    nextAttemptAt: string
+    runId?: string
+  }>(),
+  emailCapture: jsonb('email_capture').$type<{
+    state: 'idle' | 'running' | 'partial'
+    attempts: number
+    nextAttemptAt: string
+    lastSyncedAt?: string
+    knownEmailCount?: number
+    paginationComplete?: boolean
+    runId?: string
+    lastError?: string
+    scan?: {
+      nextPage: number
+      pending: {
+        emailId: string
+        decision: 'confirmed' | 'uncertain'
+        reason: string
+      }[]
+      paginationComplete: boolean
+      hasGaps: boolean
+    }
+  }>(),
+  // Separate from lease/checkpoint JSON so webhook requests cannot fence a worker.
+  emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
   syncedAt: timestamp('synced_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
 export type NutshellLead = InferSelectModel<typeof nutshellLeads>
 export type NewNutshellLead = typeof nutshellLeads.$inferInsert
+
+export interface LeadTrackingSnapshot {
+  rev: string
+  description: string | null
+  stageId: number | null
+  stageName: string | null
+  pipelineId: number | null
+  pipelineName: string | null
+  status: 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
+  isComplete: boolean
+  completePipelineId: number
+  completeStageId: number
+  assigneeId: string | null
+  assigneeEmail: string | null
+  value: string | null
+  currency: string | null
+  sourceIds: number[]
+  createdAt: string | null
+  closedAt: string | null
+}
+
+// Authoritative snapshots are separate from the legacy call-only reporting cache.
+export const leadTrackingState = pgTable(
+  'lead_tracking_state',
+  {
+    leadId: integer('lead_id').primaryKey(),
+    version: text('version').notNull(),
+    snapshot: jsonb('snapshot').$type<LeadTrackingSnapshot>().notNull(),
+    syncedAt: timestamp('synced_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [index('lead_tracking_state_sync_idx').on(table.syncedAt)],
+)
+
+export const leadTrackingHistory = pgTable(
+  'lead_tracking_history',
+  {
+    id: serial('id').primaryKey(),
+    leadId: integer('lead_id')
+      .notNull()
+      .references(() => leadTrackingState.leadId),
+    kind: text('kind').$type<'baseline' | 'stage' | 'status'>().notNull(),
+    previous: jsonb('previous').$type<LeadTrackingSnapshot>(),
+    current: jsonb('current').$type<LeadTrackingSnapshot>().notNull(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }),
+    observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+    triggerEventId: text('trigger_event_id'),
+    triggerEventAt: timestamp('trigger_event_at', { withTimezone: true }),
+    receivedAt: timestamp('received_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('lead_tracking_history_lead_idx').on(table.leadId, table.id),
+    check(
+      'lead_tracking_history_kind',
+      sql`${table.kind} IN ('baseline', 'stage', 'status')`,
+    ),
+  ],
+)
+
+export const leadTrackingInbox = pgTable(
+  'lead_tracking_inbox',
+  {
+    key: text('key').primaryKey(),
+    leadId: integer('lead_id').notNull(),
+    eventId: text('event_id'),
+    eventAt: timestamp('event_at', { withTimezone: true }),
+    receivedAt: timestamp('received_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    attempts: integer('attempts').default(0).notNull(),
+    processedAt: timestamp('processed_at', { withTimezone: true }),
+    leaseToken: text('lease_token'),
+  },
+  (table) => [
+    index('lead_tracking_inbox_retry_idx').on(
+      table.processedAt,
+      table.nextAttemptAt,
+    ),
+  ],
+)
 
 // Imported Neon aggregate, intentionally separate from individual app leads.
 export const nutshellLeadSummarySnapshot = pgTable(
@@ -347,3 +464,48 @@ export const reportedIssues = pgTable(
 )
 
 export type ReportedIssue = InferSelectModel<typeof reportedIssues>
+
+// Retained solely for the already-shared 0016 migration; no assessment runtime ships here.
+export const callAssessments = pgTable(
+  'call_assessments',
+  {
+    callSid: varchar('call_sid', { length: 34 }).primaryKey(),
+    userId: varchar('user_id', { length: 21 })
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }).notNull(),
+    transcript: jsonb('transcript').notNull(),
+    rubricVersion: text('rubric_version').notNull(),
+    model: text('model').notNull(),
+    status: text('status').notNull().default('pending'),
+    assessment: jsonb('assessment'),
+    reason: text('reason'),
+    attempts: integer('attempts').notNull().default(0),
+    leaseToken: text('lease_token'),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    assessedAt: timestamp('assessed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('call_assessments_user_date_idx').on(table.userId, table.startedAt),
+    index('call_assessments_queue_idx').on(table.status, table.nextAttemptAt),
+    check(
+      'call_assessments_status_check',
+      sql`${table.status} IN ('pending', 'processing', 'completed', 'failed', 'not_assessable')`,
+    ),
+  ],
+)
+
+export {
+  leadRecords,
+  leadCaptureRuns,
+  leadDocuments,
+  leadDocumentAttachments,
+  leadNoteVersions,
+  leadEmailVersions,
+} from './attachment-schema'
