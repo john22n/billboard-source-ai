@@ -2,7 +2,7 @@
 
 import { LoginForm } from '@/components/login-form'
 import { LaunchAnnouncement } from '@/components/launch-announcement'
-import Spline from '@splinetool/react-spline'
+import { LoginScene } from '@/components/login-scene'
 
 export default function Home() {
   return (
@@ -15,7 +15,7 @@ export default function Home() {
         </div>
       </div>
       <div className="bg-muted relative hidden lg:block">
-        <Spline scene="https://prod.spline.design/1eapv4LnOygEqB66/scene.splinecode" />
+        <LoginScene />
       </div>
       <LaunchAnnouncement />
     </div>
