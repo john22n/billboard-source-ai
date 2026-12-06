@@ -41,6 +41,63 @@ vi.mock('@/lib/config', () => ({
 import { getNutshellLeadStats, upsertNutshellLead } from './dal'
 import { POST } from '@/app/api/nutshell/sync-leads/route'
 import { GET } from '@/app/api/cron/sync-lead-sales/route'
+import deployment from '../vercel.json'
+
+it('adds only tracing recovery jobs to the production schedule', () => {
+  expect(deployment.crons).toEqual([
+    { path: '/api/cron/capture-transcripts', schedule: '* * * * *' },
+    { path: '/api/cron/capture-emails', schedule: '*/5 * * * *' },
+    { path: '/api/cron/process-lead-tracking', schedule: '* * * * *' },
+    { path: '/api/cron/process-lead-notifications', schedule: '* * * * *' },
+    { path: '/api/cron/clear-openai-logs', schedule: '0 0 * * *' },
+    { path: '/api/cron/set-workers-offline', schedule: '0 0,1 * * *' },
+    { path: '/api/cron/sync-market-data', schedule: '0 4,5 * * 1' },
+  ])
+})
+
+it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
+  'preserves production admin totals independently of tracing stage and keeps evidence server-only',
+  async () => {
+    await database.insert(nutshellLeads).values([
+      {
+        nutshellLeadId: 9001,
+        status: 1,
+        value: '125.50',
+        currency: 'USD',
+        stageName: 'Proposal',
+        callTranscript: 'private original',
+      },
+      {
+        nutshellLeadId: 9002,
+        status: 0,
+        value: '900.00',
+        stageName: 'Complete',
+      },
+      { nutshellLeadId: 9003, status: 2, value: '70.00' },
+    ])
+    const stats = await getNutshellLeadStats()
+    expect(stats).toMatchObject({
+      totalLeads: 3,
+      wonCount: 1,
+      openCount: 1,
+      lostCount: 1,
+      totalWonValue: 125.5,
+    })
+    for (const lead of stats.leads) {
+      for (const field of [
+        'callTranscript',
+        'noteDelivery',
+        'platformCreatedAt',
+        'transcriptCapture',
+        'emailCapture',
+        'emailCaptureRequestId',
+        'stageName',
+        'saleConfirmedAt',
+      ])
+        expect(lead).not.toHaveProperty(field)
+    }
+  },
+)
 
 let pool: Pool
 let database: ReturnType<typeof drizzle>
