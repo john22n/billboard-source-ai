@@ -126,6 +126,8 @@ interface LeadStats {
   leads: Omit<
     NutshellLead,
     | 'callTranscript'
+    | 'stageName'
+    | 'saleConfirmedAt'
     | 'platformCreatedAt'
     | 'noteDelivery'
     | 'transcriptCapture'

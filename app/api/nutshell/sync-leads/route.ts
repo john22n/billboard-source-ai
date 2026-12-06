@@ -1,6 +1,5 @@
 import { getSession } from '@/lib/auth'
-import { syncNutshellLead } from '@/lib/nutshell-lead-sync'
-import { nutshellRequest } from '@/lib/nutshell'
+import { upsertNutshellLead } from '@/lib/dal'
 import {
   configErrorResponseBody,
   isMissingConfig,
@@ -9,6 +8,34 @@ import {
 
 interface NutshellLead {
   id: number
+  description?: string
+  status?: number
+  value?: { amount?: number; currency?: string }
+  closedTime?: string
+  createdTime?: string
+  assignee?: { emails?: string[] }
+}
+
+async function nutshellRequest(
+  method: string,
+  params: Record<string, unknown>,
+  credentials: string,
+) {
+  const response = await fetch('https://app.nutshell.com/api/v1/json', {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${credentials}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      params,
+      id: `${method}-${Date.now()}`,
+    }),
+  })
+  return response.json()
 }
 
 const CONCURRENCY = 10
@@ -139,7 +166,32 @@ export async function POST() {
             leads,
             async (lead) => {
               try {
-                await syncNutshellLead(lead.id, credentials)
+                const detailResult = await nutshellRequest(
+                  'getLead',
+                  { leadId: lead.id },
+                  credentials,
+                )
+
+                const fullLead: NutshellLead = detailResult.result || lead
+                const valueAmount = fullLead.value?.amount
+                  ? String(fullLead.value.amount)
+                  : null
+                const assigneeEmail = fullLead.assignee?.emails?.[0] ?? null
+
+                await upsertNutshellLead({
+                  nutshellLeadId: fullLead.id,
+                  description: fullLead.description ?? null,
+                  status: fullLead.status ?? 0,
+                  value: valueAmount,
+                  currency: fullLead.value?.currency ?? 'USD',
+                  assigneeEmail,
+                  nutshellCreatedAt: fullLead.createdTime
+                    ? new Date(fullLead.createdTime)
+                    : null,
+                  closedAt: fullLead.closedTime
+                    ? new Date(fullLead.closedTime)
+                    : null,
+                })
                 synced++
               } catch {
                 console.error('Failed to sync a lead')

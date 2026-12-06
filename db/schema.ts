@@ -1,6 +1,5 @@
 import { InferSelectModel, sql } from 'drizzle-orm'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
-import type { CallAssessment, CallTranscript } from '@/lib/call-assessment'
 import {
   pgTable,
   serial,
@@ -135,7 +134,7 @@ export const nutshellLeads = pgTable('nutshell_leads', {
   id: serial('id').primaryKey(),
   nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
   description: text('description'),
-  status: integer('status').notNull().default(0), // Nutshell: 0=Open, 1=Pending, 10=Won, 11=Lost, 12=Canceled
+  status: integer('status').notNull().default(0), // Legacy dashboard cache; authoritative outcomes live in lead_tracking_state.
   stageName: text('stage_name'),
   // First observed Won + Complete in the current qualifying period, not CRM close time.
   saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
@@ -466,6 +465,7 @@ export const reportedIssues = pgTable(
 
 export type ReportedIssue = InferSelectModel<typeof reportedIssues>
 
+// Retained solely for the already-shared 0016 migration; no assessment runtime ships here.
 export const callAssessments = pgTable(
   'call_assessments',
   {
@@ -475,11 +475,11 @@ export const callAssessments = pgTable(
       .references(() => user.id, { onDelete: 'cascade' }),
     startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
     endedAt: timestamp('ended_at', { withTimezone: true }).notNull(),
-    transcript: jsonb('transcript').$type<CallTranscript>().notNull(),
+    transcript: jsonb('transcript').notNull(),
     rubricVersion: text('rubric_version').notNull(),
     model: text('model').notNull(),
     status: text('status').notNull().default('pending'),
-    assessment: jsonb('assessment').$type<CallAssessment>(),
+    assessment: jsonb('assessment'),
     reason: text('reason'),
     attempts: integer('attempts').notNull().default(0),
     leaseToken: text('lease_token'),

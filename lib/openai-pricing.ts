@@ -37,7 +37,6 @@ export interface NormalizedTokenUsage {
 const TOKEN_PRICING: Record<string, TokenPricing> = {
   'gpt-4o': { inputPerMillion: 2.5, outputPerMillion: 10 },
   'gpt-4o-mini': { inputPerMillion: 0.15, outputPerMillion: 0.6 },
-  'gpt-5.4': { inputPerMillion: 2.5, outputPerMillion: 15 },
 }
 
 const EMBEDDING_PRICING: Record<string, EmbeddingPricing> = {
@@ -58,7 +57,6 @@ const MODEL_PREFIXES: Array<[string, string]> = [
   ['text-embedding-3-small', 'text-embedding-3-small'],
   ['gpt-4o-mini', 'gpt-4o-mini'],
   ['gpt-4o', 'gpt-4o'],
-  ['gpt-5.4-2026-03-05', 'gpt-5.4'],
 ]
 
 function normalizeModelId(model: string): string {

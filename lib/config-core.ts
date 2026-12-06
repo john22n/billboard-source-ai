@@ -166,9 +166,6 @@ export interface ServerConfig {
     requireApiKey: () => string
     webhookSecret: string | null
   }
-  callAssessments: {
-    enabled: boolean
-  }
   leadTracking: {
     enabled: boolean
     completePipelineId: string | null
@@ -724,11 +721,6 @@ export function createServerConfig(env: EnvSource): ServerConfig {
     email,
     voicemail,
     nutshell,
-    callAssessments: {
-      get enabled() {
-        return optionalString(env, 'CALL_ASSESSMENTS_ENABLED') === 'true'
-      },
-    },
     leadTracking: {
       get enabled() {
         return optionalString(env, 'NUTSHELL_LEAD_TRACKING_ENABLED') === 'true'

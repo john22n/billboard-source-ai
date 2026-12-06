@@ -99,8 +99,6 @@ type NutshellResult = {
   error?: string
   missingFields?: unknown
   leadId?: number
-  noteDelivery?: { state: string; noteId: number | null }
-  noteRecovery?: { leadId: number; text: string }
   imageAttachmentFailed?: boolean
   imageAttachmentReceipt?: string
 }
@@ -112,28 +110,12 @@ type NutshellResponseActions = {
   clearAll: () => void
 }
 
-function isUnverifiedNote(result: NutshellResult) {
-  return Boolean(
-    result.noteRecovery ||
-    (result.noteDelivery && result.noteDelivery.state !== 'verified'),
-  )
-}
-
 function handleNutshellResponse(
   response: Response,
   result: NutshellResult,
   actions: NutshellResponseActions,
 ) {
   if (response.ok) {
-    if (isUnverifiedNote(result)) {
-      const message = result.noteRecovery
-        ? `Lead #${result.leadId} exists, but its note is not verified. Click Nutshell to check/retry only the note. Keep this tab open; do not resubmit the lead.`
-        : `Lead #${result.leadId} exists, but its note could not be verified or saved locally. Copy the transcript and attach it in Nutshell; do not resubmit the lead.`
-      actions.updateSubmissionStatus('error')
-      actions.updateSubmissionMessage(message)
-      showErrorToast(message)
-      return
-    }
     actions.updateSubmissionStatus('success')
     const message = result.imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached. Retry or download them from Creative Studio. Do not resubmit the Lead Form.'
@@ -1154,8 +1136,6 @@ function useNutshellSubmission(
     'idle' | 'success' | 'error'
   >('idle')
   const [nutshellMessage, setNutshellMessage] = useState('')
-  const [noteRecovery, setNoteRecovery] =
-    useState<NutshellResult['noteRecovery']>()
   const [validationErrors, setValidationErrors] = useState<string[]>([])
   const resetValidation = useCallback(() => {
     dismissToasts()
@@ -1165,7 +1145,6 @@ function useNutshellSubmission(
   }, [])
   const clearAllWithValidation = useCallback(() => {
     resetValidation()
-    setNoteRecovery(undefined)
     clearAll()
   }, [resetValidation, clearAll])
   useEffect(() => {
@@ -1191,30 +1170,22 @@ function useNutshellSubmission(
       additionalContacts,
     )
     try {
-      const response = await fetch(
-        noteRecovery
-          ? '/api/nutshell/recover-note'
-          : '/api/nutshell/create-lead',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(noteRecovery ?? payload),
-        },
-      )
+      const response = await fetch('/api/nutshell/create-lead', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
       const result: NutshellResult = await response.json()
-      if (response.ok) {
-        setNoteRecovery(result.noteRecovery)
-        if (!noteRecovery && useMockupStore.getState().epoch === mockupEpoch) {
-          useMockupStore
-            .getState()
-            .recordSubmittedLead(
-              result.leadId,
-              formData.entityName,
-              !!result.imageAttachmentFailed,
-              result.imageAttachmentReceipt,
-              payload.mockupImage,
-            )
-        }
+      if (response.ok && useMockupStore.getState().epoch === mockupEpoch) {
+        useMockupStore
+          .getState()
+          .recordSubmittedLead(
+            result.leadId,
+            formData.entityName,
+            !!result.imageAttachmentFailed,
+            result.imageAttachmentReceipt,
+            payload.mockupImage,
+          )
       }
       handleNutshellResponse(response, result, {
         updateSubmissionStatus: setNutshellStatus,
@@ -1222,7 +1193,7 @@ function useNutshellSubmission(
         setValidationErrors,
         clearAll,
       })
-      if (response.ok && !isUnverifiedNote(result)) onSuccess()
+      if (response.ok) onSuccess()
     } catch (error) {
       console.error('Error submitting to Nutshell:', error)
       setNutshellStatus('error')
@@ -1236,7 +1207,6 @@ function useNutshellSubmission(
     ballpark,
     fullTranscript,
     additionalContacts,
-    noteRecovery,
     clearAll,
     onSuccess,
   ])
@@ -1424,10 +1394,8 @@ function TranscriberContent({
 
 export default function SalesCallTranscriber({
   sessionIssuedAt,
-  assessmentsEnabled = false,
 }: {
   sessionIssuedAt: number
-  assessmentsEnabled?: boolean
 }) {
   useMockupSession()
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -1437,7 +1405,6 @@ export default function SalesCallTranscriber({
   const twilio = useTwilioContext()
   const transcription = useOpenAITranscription({
     onStatusChange: twilio.updateStatus,
-    assessmentsEnabled,
   })
   const callSession = useCallSessionProtection(
     sessionIssuedAt,
@@ -1468,7 +1435,6 @@ export default function SalesCallTranscriber({
     sessionIssuedAt,
     callSession.hasActiveCall ||
       callSession.hasPendingSubmission ||
-      transcription.isSavingAssessment ||
       nutshell.isSubmittingNutshell,
   )
   const isProcessing = isTranscriberProcessing(

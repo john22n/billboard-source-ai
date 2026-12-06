@@ -401,17 +401,6 @@ describe('server config', () => {
 })
 
 describe('public config', () => {
-  it('requires explicit opt-in for server-side call assessments', () => {
-    for (const value of [undefined, '', 'false', '1', 'TRUE']) {
-      expect(
-        createServerConfig({ CALL_ASSESSMENTS_ENABLED: value }),
-      ).toHaveProperty('callAssessments.enabled', false)
-    }
-    expect(
-      createServerConfig({ CALL_ASSESSMENTS_ENABLED: 'true' }),
-    ).toHaveProperty('callAssessments.enabled', true)
-  })
-
   it('exposes only public client configuration', () => {
     const config = createPublicConfig({
       NODE_ENV: 'development',

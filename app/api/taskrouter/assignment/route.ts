@@ -142,10 +142,9 @@ export async function POST(req: Request) {
       )
     }
 
-    // Start the account lookup while TaskRouter attributes are updated below.
-    // Neither operation depends on the other, so this removes one network
-    // round trip from the assignment's critical path.
-    const cellPhonePromise = getUserCellPhoneByEmail(workerAttrs.email)
+    // Persist the actual dialing mode with the offer. Redirect acceptance is
+    // early; native conference acceptance means the worker has connected.
+    const cellPhone = await getUserCellPhoneByEmail(workerAttrs.email)
 
     // ── MARK SALES REP AS OFFERED ────────────────────────────────────────────
     // Append this worker to excluded_workers so the next routing target
@@ -174,6 +173,7 @@ export async function POST(req: Request) {
           reservationSid,
           status: 'ringing',
           channel: null,
+          mode: cellPhone && taskAttrs.call_sid ? 'simultaneous' : 'conference',
         },
         direct_fallback_offered:
           taskAttrs.direct_fallback_offered === true || isDirectFallback,
@@ -199,7 +199,6 @@ export async function POST(req: Request) {
     // ── SIMULTANEOUS RING ────────────────────────────────────────────────────
     // Read the account on each offer so saving/removing a cell takes effect
     // without syncing TaskRouter attributes. Legacy worker flags are ignored.
-    const cellPhone = await cellPhonePromise
     const simultaneous = simultaneousRingResponse(
       appUrl,
       {

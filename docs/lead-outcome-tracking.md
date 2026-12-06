@@ -10,7 +10,15 @@ Scope is limited to new leads created by Billboard Source AI. The platform recor
 - `lead_tracking_history`: append-only observations with full previous/current snapshots. `kind` is `baseline`, `stage`, or `status`; a change affecting both stage and status produces two rows. Baseline imports are not conversions. Rep and value are frozen **at observation time**, not asserted to be historical event-time attribution.
 - `lead_tracking_inbox`: durable, deduplicated webhook references and reconciliation jobs, including event/received timestamps, attempts, lease token, retry time, and processed time. Processing failures retain the job. Replays do not reset it.
 
-Complete requires BOTH configured pipeline and stage IDs, never just a stage name or `completion: 100`. Won is RPC status `10`; Pending is `1`. The existing call-only dashboard cache retains its historical numeric representation (local `1=Won`); the sync now translates RPC statuses instead of copying them directly. Existing cached rows are not rewritten by the migration. A separately authorized sync is needed to repair previously imported values; its existing call-source/90-day scope remains unchanged. Outcome tracking includes all statuses, but only for locally recorded platform-created leads.
+Complete requires BOTH configured pipeline and stage IDs, never just a stage name or `completion: 100`. Won is RPC status `10`; Pending is `1`. The existing dashboard and manual sync are unchanged from production, including their legacy status interpretation; they are not the authoritative tracing record. No dashboard corrections or historical imports are part of this release. Outcome tracking includes all statuses, but only for locally recorded platform-created leads.
+
+## Tracing-only release boundary
+
+The release preserves the production dashboard, transcriber, authentication, and TaskRouter behavior. It excludes call-assessment endpoints/workers and the broad sales-sync cron. Only transcript capture, email capture, and outcome-tracking recovery jobs are added to the existing production schedule. Webhooks remain the prompt capture path.
+
+Shared migrations 0015–0025 retain their existing identities and order for compatibility with staging. Assessment and legacy reporting schema stays dormant; its presence does not enable those features. Transcript text is captured from the delivered Nutshell note with provenance, not duplicated into the legacy dashboard cache. Evidence and capture state are excluded from the admin summary payload.
+
+The new manual note-retry UI is excluded. Failed delivery remains a recorded capture gap; backend retry support is retained, but this release does not claim automatic recovery of every failed note delivery. Production migration, configuration, webhook verification, and deployment require separate approval.
 
 `occurred_at` stays NULL: this implementation observes authoritative snapshots, not a verified historical change feed. `observed_at` is when the change was detected; `trigger_event_at` is when the triggering webhook event occurred, which is **not necessarily when the observed transition occurred**. The snapshot preserves Nutshell's supplied `closedTime` separately. No migration/import invents historical completion or win dates.
 

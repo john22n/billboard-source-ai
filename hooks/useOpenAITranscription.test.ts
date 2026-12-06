@@ -25,9 +25,6 @@ it('keeps overlapping speakers separate and orders late completions by speech st
     'RTCPeerConnection',
     class {
       addTrack() {}
-      getSenders() {
-        return []
-      }
       createDataChannel() {
         const channel = { send: vi.fn(), close: vi.fn() }
         channels.push(channel)
@@ -58,7 +55,6 @@ it('keeps overlapping speakers separate and orders late completions by speech st
   const root = createRoot(container)
   const stream = { getAudioTracks: () => [{}] }
   const call = {
-    parameters: { CallSid: `CA${'1'.repeat(32)}` },
     getRemoteStream: () => stream,
     getLocalStream: () => stream,
   } as unknown as Call

@@ -795,62 +795,6 @@ test('lead attachment recovery retries the original files after revision and ref
   expect(createdLeads).toBe(1)
 })
 
-test('a failed transcript note keeps the form and recovers only the existing lead note', async ({
-  page,
-  wizard,
-}) => {
-  expect(wizard.requests).toHaveLength(0)
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await page.goto('/dashboard')
-  await page
-    .getByPlaceholder('Company Name', { exact: true })
-    .fill('Example AI')
-  let leads = 0
-  await page.route('**/api/nutshell/create-lead', (route) => {
-    leads++
-    return route.fulfill({
-      json: {
-        success: true,
-        leadId: 42,
-        noteDelivery: { state: 'unknown', noteId: null },
-        noteRecovery: {
-          leadId: 42,
-          text: '--- CALL TRANSCRIPT ---\nCaller: Denver please.',
-        },
-      },
-    })
-  })
-  await page.route('**/api/nutshell/recover-note', (route) => {
-    expect(route.request().postDataJSON()).toEqual({
-      leadId: 42,
-      text: '--- CALL TRANSCRIPT ---\nCaller: Denver please.',
-    })
-    return route.fulfill({
-      json: {
-        success: true,
-        leadId: 42,
-        noteDelivery: { state: 'verified', noteId: 77 },
-      },
-    })
-  })
-  await page.getByRole('button', { name: 'Nutshell', exact: true }).click()
-  await expect(
-    page
-      .getByText(
-        'Lead #42 exists, but its note is not verified. Click Nutshell to check/retry only the note. Keep this tab open; do not resubmit the lead.',
-      )
-      .first(),
-  ).toBeVisible()
-  await expect(
-    page.getByPlaceholder('Company Name', { exact: true }),
-  ).toHaveValue('Example AI')
-  await page.getByRole('button', { name: 'Nutshell', exact: true }).click()
-  await expect(
-    page.getByPlaceholder('Company Name', { exact: true }),
-  ).toHaveValue('')
-  expect(leads).toBe(1)
-})
-
 test('dashboard tools and both artwork formats fit desktop and mobile layouts', async ({
   page,
   wizard,

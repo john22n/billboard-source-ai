@@ -2,14 +2,6 @@
   "buildCommand": "pnpm exec next build --webpack",
   "crons": [
     {
-      "path": "/api/cron/process-call-assessments",
-      "schedule": "*/5 * * * *"
-    },
-    {
-      "path": "/api/cron/sync-lead-sales",
-      "schedule": "0 5 * * 1"
-    },
-    {
       "path": "/api/cron/capture-transcripts",
       "schedule": "* * * * *"
     },

@@ -6,7 +6,6 @@ import { SidebarOverlay } from '@/components/SidebarOverlay'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import SalesCallTranscriber from '@/components/SalesCallTranscriber'
 import { getSession } from '@/lib/auth'
-import { serverConfig } from '@/lib/config'
 import { LaunchAnnouncement } from '@/components/launch-announcement'
 
 export const dynamic = 'force-dynamic'
@@ -63,10 +62,7 @@ export default async function Page() {
         <LaunchAnnouncement autoDismiss />
         <div className="flex-1 min-h-0 overflow-hidden p-0 m-0">
           <Suspense fallback={<DashboardSkeleton />}>
-            <SalesCallTranscriber
-              sessionIssuedAt={session.sessionStartedAt}
-              assessmentsEnabled={serverConfig.callAssessments.enabled}
-            />
+            <SalesCallTranscriber sessionIssuedAt={session.sessionStartedAt} />
           </Suspense>
         </div>
       </SidebarInset>
