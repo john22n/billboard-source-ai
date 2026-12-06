@@ -461,6 +461,8 @@ export async function upsertNutshellLead(lead: {
   nutshellLeadId: number
   description?: string | null
   status?: number
+  stageName?: string | null
+  callTranscript?: string | null
   value?: string | null
   currency?: string | null
   assigneeEmail?: string | null
@@ -469,14 +471,25 @@ export async function upsertNutshellLead(lead: {
   closedAt?: Date | null
 }) {
   const db = await getDb()
+  const now = new Date()
+  const status =
+    lead.status === undefined ? nutshellLeads.status : sql`excluded.status`
+  const stage =
+    lead.stageName === undefined
+      ? nutshellLeads.stageName
+      : sql`excluded.stage_name`
   const [result] = await db
     .insert(nutshellLeads)
     .values({
       nutshellLeadId: lead.nutshellLeadId,
       description: lead.description ?? null,
       status: lead.status ?? 0,
+      stageName: lead.stageName ?? null,
+      callTranscript: lead.callTranscript ?? null,
+      saleConfirmedAt:
+        lead.status === 10 && lead.stageName === 'Complete' ? now : null,
       value: lead.value ?? null,
-      currency: lead.currency ?? 'USD',
+      currency: lead.currency === undefined ? 'USD' : lead.currency,
       assigneeEmail: lead.assigneeEmail ?? null,
       createdByUserId: lead.createdByUserId ?? null,
       nutshellCreatedAt: lead.nutshellCreatedAt ?? null,
@@ -486,13 +499,20 @@ export async function upsertNutshellLead(lead: {
     .onConflictDoUpdate({
       target: nutshellLeads.nutshellLeadId,
       set: {
-        description: lead.description ?? undefined,
-        status: lead.status ?? undefined,
-        value: lead.value ?? undefined,
-        currency: lead.currency ?? undefined,
-        assigneeEmail: lead.assigneeEmail ?? undefined,
-        closedAt: lead.closedAt ?? undefined,
-        syncedAt: new Date(),
+        description: lead.description,
+        status: lead.status,
+        stageName: lead.stageName,
+        // Preserve the original call and rep even after CRM reassignment.
+        callTranscript: sql`coalesce(${nutshellLeads.callTranscript}, excluded.call_transcript)`,
+        saleConfirmedAt: sql`case when ${status} = 10 and ${stage} = 'Complete'
+          then coalesce(${nutshellLeads.saleConfirmedAt}, ${now.toISOString()}::timestamptz)
+          else null end`,
+        value: lead.value,
+        currency: lead.currency,
+        assigneeEmail: lead.assigneeEmail,
+        nutshellCreatedAt: lead.nutshellCreatedAt ?? undefined,
+        closedAt: lead.closedAt,
+        syncedAt: now,
       },
     })
     .returning()
@@ -502,16 +522,36 @@ export async function upsertNutshellLead(lead: {
 export async function getNutshellLeadStats() {
   const db = await getDb()
   const leads = await db
-    .select()
+    // Never send stored call transcripts to the admin summary client.
+    .select({
+      id: nutshellLeads.id,
+      nutshellLeadId: nutshellLeads.nutshellLeadId,
+      description: nutshellLeads.description,
+      status: nutshellLeads.status,
+      stageName: nutshellLeads.stageName,
+      saleConfirmedAt: nutshellLeads.saleConfirmedAt,
+      value: nutshellLeads.value,
+      currency: nutshellLeads.currency,
+      assigneeEmail: nutshellLeads.assigneeEmail,
+      createdByUserId: nutshellLeads.createdByUserId,
+      nutshellCreatedAt: nutshellLeads.nutshellCreatedAt,
+      closedAt: nutshellLeads.closedAt,
+      syncedAt: nutshellLeads.syncedAt,
+      createdAt: nutshellLeads.createdAt,
+    })
     .from(nutshellLeads)
     .orderBy(sql`${nutshellLeads.nutshellCreatedAt} DESC NULLS LAST`)
 
   const totalLeads = leads.length
-  const wonLeads = leads.filter((l) => l.status === 1)
-  const openLeads = leads.filter((l) => l.status === 0)
-  const lostLeads = leads.filter((l) => l.status === 2)
+  const wonLeads = leads.filter(
+    (l) => l.status === 10 && l.stageName === 'Complete',
+  )
+  const openLeads = leads.filter((l) => l.status === 0 || l.status === 1)
+  const lostLeads = leads.filter((l) => l.status === 11)
 
   const totalWonValue = wonLeads.reduce((sum, l) => {
+    // The existing admin total is labeled USD; never add other currencies to it.
+    if (l.currency !== 'USD') return sum
     const val = l.value ? Number(l.value) : 0
     return sum + (Number.isFinite(val) ? val : 0)
   }, 0)

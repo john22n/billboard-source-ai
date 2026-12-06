@@ -1,5 +1,6 @@
 import { InferSelectModel, sql } from 'drizzle-orm'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
+import type { CallAssessment, CallTranscript } from '@/lib/call-assessment'
 import {
   pgTable,
   serial,
@@ -134,7 +135,11 @@ export const nutshellLeads = pgTable('nutshell_leads', {
   id: serial('id').primaryKey(),
   nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
   description: text('description'),
-  status: integer('status').notNull().default(0), // 0=Open, 1=Won, 2=Lost, 3=Canceled
+  status: integer('status').notNull().default(0), // Nutshell: 0=Open, 1=Pending, 10=Won, 11=Lost, 12=Canceled
+  stageName: text('stage_name'),
+  // First observed Won + Complete in the current qualifying period, not CRM close time.
+  saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
+  callTranscript: text('call_transcript'),
   value: numeric('value', { precision: 12, scale: 2 }),
   currency: varchar('currency', { length: 3 }).default('USD'),
   assigneeEmail: text('assignee_email'),
@@ -347,3 +352,38 @@ export const reportedIssues = pgTable(
 )
 
 export type ReportedIssue = InferSelectModel<typeof reportedIssues>
+
+export const callAssessments = pgTable(
+  'call_assessments',
+  {
+    callSid: varchar('call_sid', { length: 34 }).primaryKey(),
+    userId: varchar('user_id', { length: 21 })
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }).notNull(),
+    transcript: jsonb('transcript').$type<CallTranscript>().notNull(),
+    rubricVersion: text('rubric_version').notNull(),
+    model: text('model').notNull(),
+    status: text('status').notNull().default('pending'),
+    assessment: jsonb('assessment').$type<CallAssessment>(),
+    reason: text('reason'),
+    attempts: integer('attempts').notNull().default(0),
+    leaseToken: text('lease_token'),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    assessedAt: timestamp('assessed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('call_assessments_user_date_idx').on(table.userId, table.startedAt),
+    index('call_assessments_queue_idx').on(table.status, table.nextAttemptAt),
+    check(
+      'call_assessments_status_check',
+      sql`${table.status} IN ('pending', 'processing', 'completed', 'failed', 'not_assessable')`,
+    ),
+  ],
+)
