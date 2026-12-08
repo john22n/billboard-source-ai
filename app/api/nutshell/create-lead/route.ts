@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
+import { callTranscriptionOptions } from '@/lib/call-transcription'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import {
@@ -410,6 +411,28 @@ function buildCustomFields(data: NutshellLeadRequest) {
   return fields
 }
 
+const normalizeWords = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+
+const prompt = callTranscriptionOptions.prompt
+const promptEchoes = new Set(
+  [prompt, ...prompt.split('. ')].map(normalizeWords),
+)
+
+function omitPromptEchoes(transcript: string) {
+  return transcript
+    .split('\n')
+    .filter((line) => {
+      const speech = line.replace(/^\s*(?:Sales Rep|Caller):\s*/i, '')
+      return !promptEchoes.has(normalizeWords(speech))
+    })
+    .join('\n')
+    .trim()
+}
+
 function buildNote(data: NutshellLeadRequest) {
   const parts: string[] = []
   if (data.accomplishDetails) parts.push(`Goals: ${data.accomplishDetails}`)
@@ -574,6 +597,7 @@ export async function POST(req: NextRequest) {
     const data: NutshellLeadRequest = await req.json()
     const invalid = validationError(data)
     if (invalid) return invalid
+    data.transcript = omitPromptEchoes(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
