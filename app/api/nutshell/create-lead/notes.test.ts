@@ -221,6 +221,21 @@ const cronRequest = () =>
     headers: { authorization: 'Bearer test-cron-secret' },
   })
 
+test('omits prompt echoes while preserving spoken billboard terms in the Nutshell note', async () => {
+  const source = transcriptFixture()
+  const glossary =
+    'terms include Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED'
+  const spoken = 'Caller: What is the CPM for a digital billboard?'
+  await submitTranscript(
+    [
+      `Sales Rep: A sales call about billboard advertising. ${glossary}`,
+      spoken,
+      `Sales Rep: ${glossary}.`,
+    ].join('\n'),
+  )
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
 test.each([false, true])(
   'automatically retains the full verified transcript note (sync inserted first: %s)',
   async (syncFirst) => {

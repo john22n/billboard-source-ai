@@ -130,10 +130,10 @@ it('keeps overlapping speakers separate and orders late completions by speech st
     expect(hook.transcripts).toHaveLength(2)
     channels.forEach((channel) => {
       channel.onopen?.()
-      expect(
-        JSON.parse(channel.send.mock.calls[0][0]).session.audio.input
-          .transcription.model,
-      ).toBe('gpt-4o-transcribe')
+      const { transcription } = JSON.parse(channel.send.mock.calls[0][0])
+        .session.audio.input
+      expect(transcription.model).toBe('gpt-4o-transcribe')
+      expect(transcription.prompt).toContain('Terms include Billboard Source')
     })
   } finally {
     await act(async () => {
