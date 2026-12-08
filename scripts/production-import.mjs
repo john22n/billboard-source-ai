@@ -196,15 +196,37 @@ function reconcile(from, to, table) {
     }[table] ?? [],
     'Unexpected added columns',
   )
+  reconcileConstraintsAndIndexes(from, to, table)
+  return columns
+}
+
+function reconcileConstraintsAndIndexes(from, to, table) {
   for (const category of ['constraints', 'indexes']) {
     const select = (item) => item.table_name.replaceAll('"', '') === table
+    // These checks apply only to the new nullable checkpoint columns, which
+    // stay NULL during the historical import. All source constraints and
+    // indexes must still match exactly; do not relax reconciliation globally.
+    const addedChecks =
+      {
+        'nutshell_leads.constraints': [
+          'nutshell_leads_email_checkpoint_check',
+          'nutshell_leads_transcript_checkpoint_check',
+        ],
+      }[`${table}.${category}`] ?? []
+    const targetItems = to[category].filter(select)
     assert.deepEqual(
-      to[category].filter(select),
+      targetItems
+        .filter((item) => addedChecks.includes(item.name))
+        .map((item) => item.name),
+      addedChecks,
+      `Missing checkpoint constraints: ${table}`,
+    )
+    assert.deepEqual(
+      targetItems.filter((item) => !addedChecks.includes(item.name)),
       from[category].filter(select),
       `Schema mismatch: ${table}`,
     )
   }
-  return columns
 }
 
 async function digest(client, table, columns, consume = async () => {}) {

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from 'pg'
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterAll, beforeAll, expect, test } from 'vitest'
 import * as schema from '../db/schema'
 import { migrateDev as runMigrations } from './migrate-dev'
@@ -380,6 +381,378 @@ test.skipIf(!enabled)(
       ).rows,
     ).toEqual([{ image_settings: { quality: 'high' } }])
   },
+)
+
+const outcomeSnapshot = {
+  rev: 'opaque-r1',
+  description: null,
+  stageId: 19,
+  stageName: 'Complete',
+  pipelineId: 7,
+  pipelineName: 'Sales',
+  status: 'pending',
+  isComplete: true,
+  completePipelineId: 7,
+  completeStageId: 19,
+  assigneeId: 'Teams:24',
+  assigneeEmail: null,
+  value: '125.50',
+  currency: 'USD',
+  sourceIds: [35, 115],
+  createdAt: null,
+  closedAt: null,
+}
+
+test.skipIf(!enabled)(
+  'enforces outcome snapshot shape and Complete independently of sales status',
+  async () => {
+    await runMigrations(migrationClient)
+    await migrationClient.query(
+      `INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at) VALUES (701,'v1',$1,now())`,
+      [JSON.stringify(outcomeSnapshot)],
+    )
+    try {
+      const invalid = [
+        null,
+        [],
+        {},
+        { ...outcomeSnapshot, status: 'complete' },
+        { ...outcomeSnapshot, status: null },
+        { ...outcomeSnapshot, status: undefined },
+        { ...outcomeSnapshot, isComplete: 'true' },
+        { ...outcomeSnapshot, isComplete: false },
+        { ...outcomeSnapshot, pipelineId: 8 },
+        { ...outcomeSnapshot, stageId: null },
+        { ...outcomeSnapshot, completeStageId: 0 },
+        { ...outcomeSnapshot, assigneeId: 'local-user' },
+        { ...outcomeSnapshot, sourceIds: [35, '115'] },
+        { ...outcomeSnapshot, sourceIds: [0] },
+        { ...outcomeSnapshot, sourceIds: [1.5] },
+        { ...outcomeSnapshot, sourceIds: [[35]] },
+        { ...outcomeSnapshot, sourceIds: [null] },
+        { ...outcomeSnapshot, value: 125.5 },
+        { ...outcomeSnapshot, createdAt: 123 },
+      ]
+      for (const snapshot of invalid) {
+        await expect(
+          migrationClient.query(
+            'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=701',
+            [JSON.stringify(snapshot)],
+          ),
+          JSON.stringify(snapshot),
+        ).rejects.toMatchObject({ code: '23514' })
+      }
+      for (const snapshot of [
+        { ...outcomeSnapshot, value: '1e+21', assigneeId: 'Users:3' },
+        { ...outcomeSnapshot, status: 'won', stageId: 20, isComplete: false },
+        {
+          ...outcomeSnapshot,
+          status: 'open',
+          stageId: null,
+          pipelineId: null,
+          isComplete: false,
+          assigneeId: null,
+          value: null,
+          currency: null,
+          sourceIds: [],
+        },
+      ]) {
+        await migrationClient.query(
+          'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=701',
+          [JSON.stringify(snapshot)],
+        )
+        expect(
+          (
+            await migrationClient.query(
+              'SELECT snapshot FROM lead_tracking_state WHERE lead_id=701',
+            )
+          ).rows[0].snapshot,
+        ).toEqual(snapshot)
+      }
+    } finally {
+      await migrationClient.query(
+        'DELETE FROM lead_tracking_state WHERE lead_id=701',
+      )
+    }
+  },
+)
+
+test.skipIf(!enabled)(
+  'enforces one baseline and validates both historical snapshots',
+  async () => {
+    await runMigrations(migrationClient)
+    const snapshot = JSON.stringify(outcomeSnapshot)
+    await migrationClient.query(
+      `INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at) VALUES (702,'v1',$1,now())`,
+      [snapshot],
+    )
+    const insert = (
+      kind: string,
+      previous: string | null,
+      current = snapshot,
+    ) =>
+      migrationClient.query(
+        `INSERT INTO lead_tracking_history (lead_id,kind,previous,current,observed_at) VALUES (702,$1,$2,$3,now())`,
+        [kind, previous, current],
+      )
+    try {
+      await expect(insert('baseline', snapshot)).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('stage', null)).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('status', null)).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('stage', '{}')).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('stage', 'null')).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('baseline', null, '{}')).rejects.toMatchObject({
+        code: '23514',
+      })
+      await insert('baseline', null)
+      await expect(insert('baseline', null)).rejects.toMatchObject({
+        code: '23505',
+      })
+      const changed = JSON.stringify({
+        ...outcomeSnapshot,
+        status: 'won',
+        stageId: 20,
+        isComplete: false,
+      })
+      await insert('stage', snapshot, changed)
+      await insert('status', snapshot, changed)
+      expect(
+        (
+          await migrationClient.query(
+            'SELECT kind FROM lead_tracking_history WHERE lead_id=702 ORDER BY id',
+          )
+        ).rows,
+      ).toEqual([{ kind: 'baseline' }, { kind: 'stage' }, { kind: 'status' }])
+    } finally {
+      await migrationClient.query(
+        'DELETE FROM lead_tracking_history WHERE lead_id=702; DELETE FROM lead_tracking_state WHERE lead_id=702',
+      )
+    }
+  },
+)
+
+test.skipIf(!enabled)(
+  'enforces capture run lifecycle and retry checkpoint essentials',
+  async () => {
+    await runMigrations(migrationClient)
+    const record = (
+      await migrationClient.query(
+        `INSERT INTO lead_records (nutshell_lead_id,account_id) VALUES (703,'synthetic') RETURNING id`,
+      )
+    ).rows[0].id
+    const run = (
+      await migrationClient.query(
+        `INSERT INTO lead_capture_runs (lead_id,scope,started_at) VALUES ($1,'[]','2026-12-01T10:00:00Z') RETURNING id`,
+        [record],
+      )
+    ).rows[0].id
+    await migrationClient.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (703)',
+    )
+    try {
+      for (const [state, pages, endedAt] of [
+        ['running', -1, null],
+        ['completed', 0, null],
+        ['partial', 1, null],
+        ['failed', 0, null],
+        ['running', 0, '2026-12-01T10:01:00Z'],
+        ['completed', 1, '2026-12-01T09:59:59Z'],
+      ]) {
+        await expect(
+          migrationClient.query(
+            'UPDATE lead_capture_runs SET state=$1,pages_retrieved=$2,ended_at=$3 WHERE id=$4',
+            [state, pages, endedAt, run],
+          ),
+        ).rejects.toMatchObject({ code: '23514' })
+      }
+      for (const state of ['completed', 'partial', 'failed']) {
+        await migrationClient.query(
+          `UPDATE lead_capture_runs SET state=$1,ended_at=started_at WHERE id=$2`,
+          [state, run],
+        )
+      }
+      for (const column of ['transcript_capture', 'email_capture']) {
+        const state = column === 'transcript_capture' ? 'pending' : 'idle'
+        const valid = {
+          state,
+          attempts: 0,
+          nextAttemptAt: '2026-12-01T10:01:00Z',
+        }
+        for (const invalid of [
+          null,
+          {},
+          [],
+          { ...valid, state: 'completed' },
+          { ...valid, attempts: -1 },
+          { ...valid, attempts: 1.5 },
+          { ...valid, attempts: '0' },
+          { ...valid, attempts: undefined },
+          { ...valid, nextAttemptAt: null },
+          { ...valid, nextAttemptAt: 'not-a-date' },
+        ]) {
+          await expect(
+            migrationClient.query(
+              `UPDATE nutshell_leads SET ${column}=$1 WHERE nutshell_lead_id=703`,
+              [JSON.stringify(invalid)],
+            ),
+          ).rejects.toMatchObject({ code: '23514' })
+        }
+        for (const checkpoint of [
+          valid,
+          { ...valid, state: 'running', attempts: 1 },
+          {
+            ...valid,
+            state: column === 'transcript_capture' ? 'captured' : 'partial',
+          },
+        ]) {
+          await migrationClient.query(
+            `UPDATE nutshell_leads SET ${column}=$1 WHERE nutshell_lead_id=703`,
+            [JSON.stringify(checkpoint)],
+          )
+          expect(
+            (
+              await migrationClient.query(
+                `SELECT ${column} AS checkpoint FROM nutshell_leads WHERE nutshell_lead_id=703`,
+              )
+            ).rows[0].checkpoint,
+          ).toEqual(checkpoint)
+        }
+        await migrationClient.query(
+          `UPDATE nutshell_leads SET ${column}=NULL WHERE nutshell_lead_id=703`,
+        )
+      }
+    } finally {
+      await migrationClient.query('DELETE FROM lead_records WHERE id=$1', [
+        record,
+      ])
+      await migrationClient.query(
+        'DELETE FROM nutshell_leads WHERE nutshell_lead_id=703',
+      )
+    }
+  },
+)
+
+test.skipIf(!enabled)(
+  'upgrades existing data without repairs and rolls back constraints on incompatible rows',
+  async () => {
+    await admin.query('CREATE DATABASE constraint_upgrade')
+    const client = new Client({
+      host: directory,
+      user: 'postgres',
+      database: 'constraint_upgrade',
+    })
+    await client.connect()
+    const migrations = readMigrationFiles({ migrationsFolder: 'drizzle' })
+    const applyConstraints = async () => {
+      await client.query('BEGIN')
+      try {
+        for (const migration of migrations.slice(26))
+          for (const sql of migration.sql) await client.query(sql)
+        await client.query('COMMIT')
+      } catch (error) {
+        await client.query('ROLLBACK')
+        throw error
+      }
+    }
+    try {
+      await client.query('CREATE EXTENSION vector')
+      for (const migration of migrations.slice(0, 26))
+        for (const sql of migration.sql) await client.query(sql)
+      await client.query(
+        `INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at) VALUES (704,'existing',$1,now());`,
+        [JSON.stringify(outcomeSnapshot)],
+      )
+      await client.query(
+        `INSERT INTO lead_tracking_history (lead_id,kind,current,observed_at) SELECT lead_id,'baseline',snapshot,synced_at FROM lead_tracking_state`,
+      )
+      const record = (
+        await client.query(
+          `INSERT INTO lead_records (nutshell_lead_id,account_id) VALUES (704,'synthetic') RETURNING id`,
+        )
+      ).rows[0].id
+      await client.query(
+        `INSERT INTO lead_capture_runs (lead_id,scope,state,started_at,ended_at) VALUES ($1,'[]','completed','2026-12-01T10:00:00Z','2026-12-01T10:01:00Z')`,
+        [record],
+      )
+      await client.query(
+        'INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (704)',
+      )
+      const original = (await client.query('SELECT * FROM lead_tracking_state'))
+        .rows
+      const before = (await client.query(catalog)).rows
+      for (const scenario of [
+        {
+          damage: `UPDATE lead_tracking_state SET snapshot='{}'`,
+          repair: `UPDATE lead_tracking_state SET snapshot=$1`,
+          parameters: [JSON.stringify(outcomeSnapshot)],
+          code: '23514',
+        },
+        {
+          damage: `INSERT INTO lead_tracking_history (lead_id,kind,current,observed_at) SELECT lead_id,'baseline',snapshot,synced_at FROM lead_tracking_state`,
+          repair: `DELETE FROM lead_tracking_history WHERE id=(SELECT max(id) FROM lead_tracking_history)`,
+          parameters: [],
+          code: '23505',
+        },
+        {
+          damage: `UPDATE lead_tracking_history SET kind='status'`,
+          repair: `UPDATE lead_tracking_history SET kind='baseline'`,
+          parameters: [],
+          code: '23514',
+        },
+        {
+          damage: `UPDATE lead_capture_runs SET ended_at=NULL`,
+          repair: `UPDATE lead_capture_runs SET ended_at='2026-12-01T10:01:00Z'`,
+          parameters: [],
+          code: '23514',
+        },
+        {
+          damage: `UPDATE nutshell_leads SET email_capture='{}'`,
+          repair: `UPDATE nutshell_leads SET email_capture=NULL`,
+          parameters: [],
+          code: '23514',
+        },
+      ]) {
+        await client.query(scenario.damage)
+        const damaged = (
+          await client.query(
+            `SELECT to_jsonb(t) AS row FROM lead_tracking_state t UNION ALL SELECT to_jsonb(h) FROM lead_tracking_history h UNION ALL SELECT to_jsonb(r) FROM lead_capture_runs r UNION ALL SELECT to_jsonb(n) FROM nutshell_leads n`,
+          )
+        ).rows
+        await expect(applyConstraints()).rejects.toMatchObject({
+          code: scenario.code,
+        })
+        expect((await client.query(catalog)).rows).toEqual(before)
+        expect(
+          (
+            await client.query(
+              `SELECT to_jsonb(t) AS row FROM lead_tracking_state t UNION ALL SELECT to_jsonb(h) FROM lead_tracking_history h UNION ALL SELECT to_jsonb(r) FROM lead_capture_runs r UNION ALL SELECT to_jsonb(n) FROM nutshell_leads n`,
+            )
+          ).rows,
+        ).toEqual(damaged)
+        // Repair only synthetic fixtures, never as part of the migration.
+        await client.query(scenario.repair, scenario.parameters)
+      }
+      await applyConstraints()
+      expect(
+        (await client.query('SELECT * FROM lead_tracking_state')).rows,
+      ).toEqual(original)
+      expect((await client.query(catalog)).rows).toEqual(expectedSchema)
+    } finally {
+      await client.end()
+      await admin.query('DROP DATABASE constraint_upgrade')
+    }
+  },
+  30000,
 )
 
 test.skipIf(!enabled)(

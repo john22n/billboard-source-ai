@@ -183,6 +183,13 @@
       "when": 1796496678454,
       "tag": "0025_email_capture_requests",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796598750835,
+      "tag": "0026_lead_domain_constraints",
+      "breakpoints": true
     }
   ]
 }

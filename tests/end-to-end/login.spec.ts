@@ -5,6 +5,33 @@ import { Pool } from 'pg'
 import { databaseUrl, jwtSecret } from './environment'
 
 for (const path of ['/', '/login']) {
+  test(`login remains usable when the decorative scene fails on ${path}`, async ({
+    page,
+  }) => {
+    await page.route('https://prod.spline.design/**', (route) => route.abort())
+    // Spline rethrows asynchronous load failures during render. Wait for React
+    // to handle that failure before checking that the form survived it.
+    const sceneError = page.waitForEvent('console', {
+      predicate: (message) =>
+        message.type() === 'error' &&
+        message.text().includes('The above error occurred') &&
+        message.text().includes('Failed to fetch'),
+    })
+    await page.goto(path)
+    await sceneError
+    await expect(
+      page.getByRole('heading', { name: 'Login to your account' }),
+    ).toBeVisible()
+    await page
+      .getByLabel('Email', { exact: true })
+      .fill('scene-test@example.com')
+    await page.getByRole('button', { name: 'Continue', exact: true }).click()
+    await expect(page.getByLabel('Password', { exact: true })).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Login', exact: true }),
+    ).toBeEnabled()
+  })
+
   test(`launch announcement appears on a fresh visit to ${path}`, async ({
     page,
   }) => {

@@ -6,7 +6,9 @@ import {
   leadTrackingInbox,
   leadTrackingState,
   nutshellLeads,
-  type LeadTrackingSnapshot,
+  type LeadOutcomeSnapshot,
+  type OutcomeObservationKind,
+  type SalesStatus,
 } from '@/db/schema'
 import { serverConfig } from './config'
 import { nutshellRequest } from './nutshell'
@@ -51,7 +53,7 @@ const statuses = {
   10: 'won',
   11: 'lost',
   12: 'cancelled',
-} as const
+} as const satisfies Record<z.infer<typeof rpcLead>['status'], SalesStatus>
 
 function credentials() {
   return Buffer.from(
@@ -72,7 +74,7 @@ type Trigger = {
   receivedAt?: Date | null
 }
 
-function snapshotLead(lead: z.infer<typeof rpcLead>): LeadTrackingSnapshot {
+function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
   const complete = completeStage()
   const stage = lead.milestone ?? { id: null, name: null }
   const pipeline = lead.stageset ?? { id: null, name: null }
@@ -98,7 +100,9 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadTrackingSnapshot {
   }
 }
 
-function snapshotAssignee(assignee: z.infer<typeof rpcLead>['assignee']) {
+function snapshotAssignee(
+  assignee: z.infer<typeof rpcLead>['assignee'],
+): Pick<LeadOutcomeSnapshot, 'assigneeId' | 'assigneeEmail'> {
   if (!assignee) return { assigneeId: null, assigneeEmail: null }
   return {
     assigneeId: `${assignee.entityType}:${assignee.id}`,
@@ -110,11 +114,11 @@ function snapshotAssignee(assignee: z.infer<typeof rpcLead>['assignee']) {
 }
 
 function changeKinds(
-  before: LeadTrackingSnapshot | undefined,
-  current: LeadTrackingSnapshot,
-) {
+  before: LeadOutcomeSnapshot | undefined,
+  current: LeadOutcomeSnapshot,
+): OutcomeObservationKind[] {
   if (!before) return ['baseline']
-  const kinds: string[] = []
+  const kinds: OutcomeObservationKind[] = []
   if (
     before.stageId !== current.stageId ||
     before.pipelineId !== current.pipelineId

@@ -90,7 +90,7 @@ it.skipIf(!enabled)(
   'ignores leads without a platform creation record before reading Nutshell',
   async () => {
     await pool.query(`INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)
-      VALUES (999, 'legacy', '{"status":"won"}', now() - interval '2 hours');
+      VALUES (999, 'legacy', '{"rev":"legacy","description":null,"stageId":null,"stageName":null,"pipelineId":null,"pipelineName":null,"status":"won","isComplete":false,"completePipelineId":7,"completeStageId":19,"assigneeId":null,"assigneeEmail":null,"value":null,"currency":null,"sourceIds":[],"createdAt":null,"closedAt":null}', now() - interval '2 hours');
       INSERT INTO lead_tracking_inbox (key, lead_id) VALUES ('legacy-999', 999)`)
     const fetcher = vi.fn(() => {
       throw new Error('Unrelated lead must not be fetched')

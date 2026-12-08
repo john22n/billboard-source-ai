@@ -16,6 +16,7 @@ import {
   leadDocumentAttachments,
   leadNoteVersions,
   leadEmailVersions,
+  type AttachmentCaptureState,
 } from '@/db/attachment-schema'
 
 const origin = 'https://app.nutshell.com'
@@ -155,13 +156,6 @@ const detailSchema = z.object({
   files: z.unknown(),
 })
 type File = z.infer<typeof fileSchema>
-type State =
-  | 'captured'
-  | 'unsupported'
-  | 'unavailable'
-  | 'inaccessible'
-  | 'truncated'
-  | 'quarantined'
 type ManifestEntry = {
   emailId?: string
   emailVersionId?: string
@@ -181,7 +175,7 @@ type ManifestEntry = {
   >
 }
 class CaptureFailure extends Error {
-  constructor(readonly code: State) {
+  constructor(readonly code: AttachmentCaptureState) {
     super(code)
   }
 }
@@ -288,7 +282,7 @@ async function downloadFile(
   file: File,
   credentials: string,
   signal?: AbortSignal,
-): Promise<{ state: State; bytes?: Buffer }> {
+): Promise<{ state: AttachmentCaptureState; bytes?: Buffer }> {
   if (file.deletedTime != null || !file.isAvailable)
     return { state: 'unavailable' }
   if (file.mimetype !== 'application/pdf') return { state: 'unsupported' }

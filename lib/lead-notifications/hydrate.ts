@@ -85,7 +85,8 @@ const historyResponse = z.object({
     .default([]),
 })
 
-export type EligibleLead = {
+// Eligible for web-lead notification, not platform-only outcome/evidence capture.
+export type NotificationEligibleWebLead = {
   status: 'eligible'
   companyName: string
   leadUrl: string
@@ -95,7 +96,7 @@ export type EligibleLead = {
   assignmentEventId: string
 }
 export type HydrationResult =
-  | EligibleLead
+  | NotificationEligibleWebLead
   | { status: 'pending'; reason: HydrationPendingReason }
   | { status: 'excluded'; reason: HydrationExclusionReason }
 
