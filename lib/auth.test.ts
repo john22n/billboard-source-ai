@@ -51,7 +51,9 @@ it.each([
         }),
       }),
     )
-    expect(await getSession()).toBeNull()
+    await expect(getSession()).rejects.toThrow(
+      'Session verification unavailable',
+    )
     expect(log.mock.calls).toEqual([
       [
         JSON.stringify({

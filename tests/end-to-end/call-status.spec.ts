@@ -1,6 +1,7 @@
 import { SignJWT } from 'jose'
+import { Pool } from 'pg'
 import { expect, test } from 'playwright/test'
-import { baseUrl, jwtSecret, userId } from './environment'
+import { baseUrl, databaseUrl, jwtSecret, userId } from './environment'
 
 test('the site follows a cell call from ringing through answer and back to the queue', async ({
   page,
@@ -174,4 +175,101 @@ test('the site follows a cell call from ringing through answer and back to the q
   await expect(connectedBadge).toHaveCount(0)
   await page.getByRole('button', { name: 'Clear', exact: true }).click()
   await expect(page.getByText('📱 Caller: +13035550123')).toHaveCount(0)
+})
+
+test('availability survives reloads and closing another tab, and explicit changes synchronize', async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(120_000)
+  const pool = new Pool({ connectionString: databaseUrl })
+  const token = await new SignJWT({ userId })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('1h')
+    .sign(new TextEncoder().encode(jwtSecret))
+  await context.addCookies([
+    {
+      name: 'auth_token',
+      value: token,
+      url: baseUrl,
+      httpOnly: true,
+      sameSite: 'Lax',
+    },
+  ])
+  await context.route(
+    (url) => /^https?:$/.test(url.protocol) && url.origin !== baseUrl,
+    (route) => route.abort(),
+  )
+  await context.route('**/api/twilio-token', (route) =>
+    route.fulfill({
+      status: 503,
+      json: { error: 'Calling isolated for this test' },
+    }),
+  )
+  await context.route('**/api/twilio/client-events', (route) =>
+    route.fulfill({ status: 204 }),
+  )
+  await context.route('**/api/workers/available', (route) =>
+    route.fulfill({ json: { workers: [], currentCall: null } }),
+  )
+  // GET uses the real session and SQL. Replace only the Twilio-writing POST
+  // with a write to this disposable database, shared by both browser tabs.
+  await context.route('**/api/taskrouter/worker-status', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue()
+    const { status } = route.request().postDataJSON()
+    await pool.query('UPDATE "User" SET worker_activity = $1 WHERE id = $2', [
+      status,
+      userId,
+    ])
+    await route.fulfill({ json: { success: true, status } })
+  })
+  try {
+    await pool.query('UPDATE "User" SET worker_activity = $1 WHERE id = $2', [
+      'available',
+      userId,
+    ])
+    await page.goto('/dashboard')
+    const availability = page.getByRole('combobox', {
+      name: 'Worker availability status',
+    })
+    await expect(availability).toContainText('Available')
+    const second = await context.newPage()
+    await second.goto('/dashboard')
+    const otherAvailability = second.getByRole('combobox', {
+      name: 'Worker availability status',
+    })
+    await expect(otherAvailability).toContainText('Available')
+    await page.reload()
+    await expect(availability).toContainText('Available')
+    await second.addLocatorHandler(
+      second.getByRole('button', { name: 'Dismiss announcement' }),
+      (button) => button.click(),
+    )
+    await otherAvailability.click()
+    await second.getByRole('option', { name: 'Away', exact: true }).click()
+    await expect(otherAvailability).toContainText('Away')
+    await page.bringToFront()
+    await expect(availability).toContainText('Away', { timeout: 20_000 })
+    await second.close()
+    await page.reload()
+    await expect(availability).toContainText('Away')
+
+    await page.addLocatorHandler(
+      page.getByRole('button', { name: 'Dismiss announcement' }),
+      (button) => button.click(),
+    )
+    await availability.click()
+    await page.getByRole('option', { name: 'Offline', exact: true }).click()
+    await page.reload()
+    await expect(availability).toContainText('Offline')
+    await page.close()
+  } finally {
+    await context.unroute('**/api/taskrouter/worker-status')
+    await pool.query('UPDATE "User" SET worker_activity = $1 WHERE id = $2', [
+      'offline',
+      userId,
+    ])
+    await pool.end()
+  }
 })
