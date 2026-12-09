@@ -229,7 +229,14 @@ test('availability survives reloads and closing another tab, and explicit change
       'available',
       userId,
     ])
+    // The first status request can compile its route on a cold dev server.
+    const initialStatus = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api/taskrouter/worker-status') &&
+        response.request().method() === 'GET',
+    )
     await page.goto('/dashboard')
+    expect((await initialStatus).status()).toBe(200)
     const availability = page.getByRole('combobox', {
       name: 'Worker availability status',
     })
