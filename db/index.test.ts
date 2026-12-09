@@ -11,6 +11,7 @@ vi.mock('server-only', () => ({}))
 
 const external = vi.hoisted(() => ({
   getOptions: vi.fn(),
+  getReadyOptions: vi.fn(),
   close: vi.fn(),
   token: vi.fn(),
   verify: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@google-cloud/cloud-sql-connector', async (importOriginal) => {
         external.authClients.push(auth)
       }
       getOptions = external.getOptions
+      getReadyOptions = external.getReadyOptions
       close = external.close
     },
   }
@@ -66,6 +68,7 @@ beforeEach(() => {
   }))
     vi.stubEnv(key, value)
   external.getOptions.mockResolvedValue({})
+  external.getReadyOptions.mockImplementation(() => external.getOptions())
   external.verify.mockResolvedValue({ payload: claims })
 })
 
@@ -117,6 +120,65 @@ it('lets concurrent callers observe initialization failure and recovers on a lat
   const recovered = await getDb()
   expect(await getDb()).toBe(recovered)
   expect(external.authClients).toHaveLength(2)
+})
+
+it('bounds cold setup without leaving a late connector alive', async () => {
+  const { createCloudSqlPool } = await import('./cloud-sql')
+  const { serverConfig } = await import('../lib/config')
+  vi.useFakeTimers()
+  let finish!: (options: object) => void
+  external.getOptions.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+  )
+  let failure: unknown
+  const pending = createCloudSqlPool(serverConfig.database.cloudSql!).catch(
+    (error) => {
+      failure = error
+    },
+  )
+  try {
+    await vi.advanceTimersByTimeAsync(10_001)
+    expect(failure).toMatchObject({ code: 'ACQUISITION_DEADLINE' })
+    expect(external.close).toHaveBeenCalledTimes(1)
+  } finally {
+    finish({})
+    const resource = await pending
+    await resource?.close()
+  }
+})
+
+it('waits for connector readiness before checkout and keeps a single acquisition deadline', async () => {
+  const { createCloudSqlPool } = await import('./cloud-sql')
+  const { serverConfig } = await import('../lib/config')
+  const resource = await createCloudSqlPool(serverConfig.database.cloudSql!)
+  vi.useFakeTimers()
+  let finish!: (options: object) => void
+  external.getReadyOptions.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+  )
+  let failure: unknown
+  const pending = resource.pool.connect().then(
+    (client) => client.release(),
+    (error) => {
+      failure = error
+    },
+  )
+  try {
+    await vi.advanceTimersByTimeAsync(10_001)
+    expect(failure).toMatchObject({ code: 'ACQUISITION_DEADLINE' })
+    expect(resource.pool.totalCount).toBe(0)
+    expect(resource.pool.waitingCount).toBe(0)
+  } finally {
+    finish?.({})
+    await pending
+    await resource.close()
+  }
 })
 
 it.each([
