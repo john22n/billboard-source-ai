@@ -6,7 +6,10 @@ import {
 import { getVercelOidcToken, verifyVercelOidcToken } from '@vercel/oidc'
 import { attachDatabasePool } from '@vercel/functions'
 import { IdentityPoolClient } from 'google-auth-library'
-import { RecoveringPool } from './connection-recovery'
+import {
+  beforeAcquisitionDeadline,
+  RecoveringPool,
+} from './connection-recovery'
 import type { ServerConfig } from '@/lib/config'
 
 type CloudSqlConfig = NonNullable<ServerConfig['database']['cloudSql']>
@@ -48,24 +51,39 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
     },
   })
   const connector = new Connector({ auth })
-  const options = await connector.getOptions({
+  const connection = {
     instanceConnectionName: config.instanceConnectionName,
     ipType: IpAddressTypes.PUBLIC,
     authType: AuthTypes.IAM,
-  })
-  // Do not close a failed initial refresh: connector 1.13 close() creates an
-  // unhandled rejection in that case. No pool or refresh timer exists yet.
-  const pool = new RecoveringPool({
-    ...options,
-    user: config.user,
-    database: config.database,
-    max: 2,
-    connectionTimeoutMillis: 10_000,
-    idleTimeoutMillis: 5_000,
-    allowExitOnIdle: true,
-    // The connector owns transport encryption and certificate verification.
-    ssl: false,
-  })
+  }
+  let options: Awaited<ReturnType<Connector['getOptions']>>
+  try {
+    options = await beforeAcquisitionDeadline(
+      connector.getOptions(connection),
+      Date.now() + 10_000,
+    )
+  } catch (error) {
+    // The pinned patch handles rejected and still-pending initial refreshes.
+    connector.close()
+    throw error
+  }
+  const pool = new RecoveringPool(
+    {
+      ...options,
+      stream: () => options.stream(),
+      user: config.user,
+      database: config.database,
+      max: 2,
+      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 5_000,
+      allowExitOnIdle: true,
+      // The connector owns transport encryption and certificate verification.
+      ssl: false,
+    },
+    async () => {
+      options = await connector.getReadyOptions(connection)
+    },
+  )
   pool.on('error', () => console.error('Cloud SQL idle connection failed'))
   attachDatabasePool(pool)
   return {
