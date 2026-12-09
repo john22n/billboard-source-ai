@@ -3,6 +3,7 @@ import type { IdentityPoolClient } from 'google-auth-library'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { Socket } from 'node:net'
 import { Client, Pool } from 'pg'
 import { sql } from 'drizzle-orm'
 import { user } from './schema'
@@ -502,7 +503,11 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         ALTER DEFAULT PRIVILEGES FOR ROLE schema_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO billboard_app_dev;
       `)
       // Only Google's transport is replaced; pg, Drizzle and SQL grants are real.
-      external.getOptions.mockResolvedValue({ host: '127.0.0.1', port })
+      external.getOptions.mockResolvedValue({
+        host: '127.0.0.1',
+        port,
+        stream: () => new Socket(),
+      })
       const databases = await Promise.all([getDb(), getDb(), getDb()])
       expect(databases[0]).toBe(databases[2])
       const db = databases[0]
@@ -527,6 +532,23 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       // replay the rate-limit write. Use the real pg pool and disposable server.
       const healthy = await db.$client.connect()
       try {
+        external.getReadyOptions.mockRejectedValueOnce(
+          Object.assign(new Error('provider denied'), { code: '42501' }),
+        )
+        await expect(db.$client.query('SELECT 1')).rejects.toMatchObject({
+          code: '42501',
+        })
+        expect((await healthy.query('SELECT 31::int AS answer')).rows).toEqual([
+          { answer: 31 },
+        ])
+        const recovered = await db.$client.connect()
+        try {
+          expect(
+            (await recovered.query('SELECT 43::int AS answer')).rows,
+          ).toEqual([{ answer: 43 }])
+        } finally {
+          recovered.release(true)
+        }
         const connect = vi.spyOn(Client.prototype, 'connect')
         connect.mockImplementationOnce((callback) => {
           ;(callback as (error: Error) => void)(
