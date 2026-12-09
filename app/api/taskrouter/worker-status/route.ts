@@ -9,12 +9,49 @@ import twilio from 'twilio'
 import { getDb } from '@/db'
 import { user } from '@/db/schema'
 import { eq } from 'drizzle-orm'
-import { getSession } from '@/lib/auth'
+import { getSession, SessionUnavailableError } from '@/lib/auth'
 import {
   configErrorResponseBody,
   isMissingConfig,
   serverConfig,
 } from '@/lib/config'
+
+function workerStatusErrorResponse(error: unknown) {
+  if (error instanceof SessionUnavailableError) {
+    return Response.json(
+      { error: error.message },
+      {
+        status: 503,
+        headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' },
+      },
+    )
+  }
+  if (isMissingConfig(error)) {
+    return Response.json(configErrorResponseBody(error), { status: 500 })
+  }
+  console.error('❌ Worker status request failed')
+  return Response.json({ error: 'Internal error' }, { status: 500 })
+}
+
+async function retryWorkerUpdate(update: () => Promise<void>) {
+  const maxRetries = 3
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await update()
+      return
+    } catch (err) {
+      const twilioError = err as { status?: number; code?: number }
+      if (twilioError.status !== 409 && twilioError.code !== 20409) throw err
+      console.warn(
+        `⚠️ Worker update conflict (attempt ${attempt}/${maxRetries}), retrying...`,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt))
+    }
+  }
+  console.warn(
+    `⚠️ Worker update failed after ${maxRetries} retries, continuing with DB update`,
+  )
+}
 
 export async function GET() {
   try {
@@ -45,13 +82,12 @@ export async function GET() {
       },
       {
         headers: {
-          'Cache-Control': 'private, max-age=5, stale-while-revalidate=10',
+          'Cache-Control': 'no-store',
         },
       },
     )
-  } catch {
-    console.error('❌ Worker status lookup failed')
-    return Response.json({ error: 'Internal error' }, { status: 500 })
+  } catch (error) {
+    return workerStatusErrorResponse(error)
   }
 }
 
@@ -131,9 +167,6 @@ export async function POST(req: Request) {
 
     // Update worker activity in TaskRouter with retry for conflicts
     if (workerSid) {
-      const maxRetries = 3
-      let lastError: Error | null = null
-
       // ── Preserve custom worker attributes (simultaneous_ring, cell_phone) ──
       // Fetch the current Twilio worker attributes and merge them so that any
       // custom fields set via the Console (e.g. simultaneous_ring: true,
@@ -175,42 +208,16 @@ export async function POST(req: Request) {
         mergedAttributes.contact_uri = `client:${currentUser.email}`
       }
 
-      for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        try {
-          await client.taskrouter.v1
-            .workspaces(workspaceSid)
-            .workers(workerSid)
-            .update({
-              activitySid: activitySids[effectiveStatus],
-              attributes: JSON.stringify(mergedAttributes),
-            })
-
-          console.log(`✅ Worker status updated to: ${effectiveStatus}`)
-          lastError = null
-          break
-        } catch (err) {
-          lastError = err as Error
-          const twilioError = err as { status?: number; code?: number }
-
-          // 409 Conflict - another update in progress, retry after short delay
-          if (twilioError.status === 409 || twilioError.code === 20409) {
-            console.warn(
-              `⚠️ Worker update conflict (attempt ${attempt}/${maxRetries}), retrying...`,
-            )
-            await new Promise((resolve) => setTimeout(resolve, 100 * attempt))
-            continue
-          }
-
-          // Other errors - don't retry
-          throw err
-        }
-      }
-
-      if (lastError) {
-        console.warn(
-          `⚠️ Worker update failed after ${maxRetries} retries, continuing with DB update`,
-        )
-      }
+      await retryWorkerUpdate(async () => {
+        await client.taskrouter.v1
+          .workspaces(workspaceSid)
+          .workers(workerSid)
+          .update({
+            activitySid: activitySids[effectiveStatus],
+            attributes: JSON.stringify(mergedAttributes),
+          })
+        console.log(`✅ Worker status updated to: ${effectiveStatus}`)
+      })
     }
 
     // Update database
@@ -228,10 +235,6 @@ export async function POST(req: Request) {
       workerSid,
     })
   } catch (error) {
-    if (isMissingConfig(error)) {
-      return Response.json(configErrorResponseBody(error), { status: 500 })
-    }
-    console.error('❌ Worker status update failed')
-    return Response.json({ error: 'Internal error' }, { status: 500 })
+    return workerStatusErrorResponse(error)
   }
 }

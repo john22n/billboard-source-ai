@@ -17,6 +17,16 @@ function clearIssueReportWhenOffline(status: WorkerActivity) {
   if (status === 'offline') clearPersistedIssueReport()
 }
 
+async function fetchWorkerStatus(): Promise<WorkerActivity | null> {
+  const response = await fetch('/api/taskrouter/worker-status', {
+    cache: 'no-store',
+  })
+  if (response.status === 401) return null
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error || 'Failed to fetch status')
+  return data.status || 'offline'
+}
+
 interface WorkerStatusContextType {
   status: WorkerActivity
   isLoading: boolean
@@ -52,25 +62,9 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [isSessionExpired, setIsSessionExpired] = useState(false)
-  const statusRef = useRef<WorkerActivity>('offline')
   const authFailedRef = useRef(false)
-
-  /* ---------------------------------------------------- */
-  /* Set worker offline (used when session expires)       */
-  /* ---------------------------------------------------- */
-  const setWorkerOffline = useCallback(() => {
-    clearPersistedIssueReport()
-    try {
-      navigator.sendBeacon(
-        '/api/taskrouter/worker-status',
-        JSON.stringify({ status: 'offline' }),
-      )
-    } catch (error) {
-      console.error('Failed to send offline beacon:', error)
-    }
-    setStatusState('offline')
-    statusRef.current = 'offline'
-  }, [])
+  const requestVersion = useRef(0)
+  const updatingRef = useRef(false)
 
   /* ---------------------------------------------------- */
   /* Handle session expiration                            */
@@ -81,40 +75,36 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     setIsSessionExpired(true)
     setError('Session expired - please log in again')
     setIsLoading(false)
-    setWorkerOffline()
-  }, [setWorkerOffline])
+    clearPersistedIssueReport()
+    // This tab cannot authenticate. It must not change another tab's worker.
+    setStatusState('offline')
+  }, [])
 
   /* ---------------------------------------------------- */
   /* Load current status                                  */
   /* ---------------------------------------------------- */
   const refresh = useCallback(async () => {
-    if (authFailedRef.current) return
+    if (authFailedRef.current || updatingRef.current) return
+    const version = ++requestVersion.current
 
     try {
-      const res = await fetch('/api/taskrouter/worker-status')
-      const data = await res.json()
+      const newStatus = await fetchWorkerStatus()
+      if (version !== requestVersion.current) return
 
-      if (res.status === 401) {
+      if (newStatus === null) {
         handleSessionExpired()
         return
       }
 
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to fetch status')
-      }
-
-      const newStatus = (data.status || 'offline') as WorkerActivity
       clearIssueReportWhenOffline(newStatus)
-      if (newStatus !== statusRef.current) {
-        setStatusState(newStatus)
-        statusRef.current = newStatus
-      }
+      setStatusState(newStatus)
       setError(null)
     } catch (err) {
+      if (version !== requestVersion.current) return
       console.error('Failed to fetch worker status:', err)
       setError(err instanceof Error ? err.message : 'Unknown error')
     } finally {
-      setIsLoading(false)
+      if (version === requestVersion.current) setIsLoading(false)
     }
   }, [handleSessionExpired])
 
@@ -127,6 +117,9 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
         throw new Error('Session expired - please log in again')
       }
 
+      // Ignore reads started before this explicit choice; do not poll mid-write.
+      ++requestVersion.current
+      updatingRef.current = true
       try {
         setIsLoading(true)
         setError(null)
@@ -149,12 +142,12 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
 
         clearIssueReportWhenOffline(newStatus)
         setStatusState(newStatus)
-        statusRef.current = newStatus
       } catch (err) {
         console.error('Failed to update worker status:', err)
         setError(err instanceof Error ? err.message : 'Unknown error')
         throw err
       } finally {
+        updatingRef.current = false
         setIsLoading(false)
       }
     },
@@ -174,16 +167,27 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
   }, [refresh])
 
   /* ---------------------------------------------------- */
-  /* A new dashboard session starts offline. The rep must */
-  /* explicitly choose Available before receiving calls.  */
+  /* Availability belongs to the rep, not a mounted tab.  */
   /* ---------------------------------------------------- */
   useEffect(() => {
-    // Establish the server-side status for each newly mounted dashboard session.
+    const requests = requestVersion
+    const refreshVisible = () => {
+      if (!document.hidden) void refresh()
+    }
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    void updateStatus('offline').catch(() => {
-      // updateStatus exposes the error through context.
-    })
-  }, [updateStatus])
+    void refresh()
+    const interval = setInterval(refreshVisible, 15_000)
+    window.addEventListener('focus', refreshVisible)
+    window.addEventListener('online', refreshVisible)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      ++requests.current
+      clearInterval(interval)
+      window.removeEventListener('focus', refreshVisible)
+      window.removeEventListener('online', refreshVisible)
+      document.removeEventListener('visibilitychange', refreshVisible)
+    }
+  }, [refresh])
 
   const value: WorkerStatusContextType = {
     status,
