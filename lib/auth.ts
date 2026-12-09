@@ -19,6 +19,12 @@ interface JWTPayload {
   [key: string]: string | number | boolean | null | undefined
 }
 
+export class SessionUnavailableError extends Error {
+  constructor() {
+    super('Session verification unavailable')
+  }
+}
+
 const JWT_SECRET = new TextEncoder().encode(serverConfig.auth.jwtSecret)
 
 // A work session lasts ten hours. Calls renew this window when
@@ -205,7 +211,9 @@ export const getSession = cache(async () => {
       return null
     }
     logAuthenticationFailure(stage, error)
-    return null
+    // A failed lookup is not evidence of an invalid login. Fail closed without
+    // redirecting to login or telling background clients the session expired.
+    throw new SessionUnavailableError()
   }
 })
 
