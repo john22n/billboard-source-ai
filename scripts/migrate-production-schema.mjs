@@ -5,8 +5,10 @@ import { homedir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { z } from 'zod'
+import { verifyProductionPromotion } from './verify-production-promotion.mjs'
 
 const owner = 'amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const runtime = 'vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
@@ -174,22 +176,8 @@ function readCliApproval() {
   return validateApproval(readFileSync(args[2], 'utf8'))
 }
 
-function readGithubApproval() {
-  const trusted = {
-    GITHUB_ACTIONS: 'true',
-    GITHUB_EVENT_NAME: 'push',
-    GITHUB_REF: 'refs/heads/main',
-    GITHUB_REPOSITORY: 'john22n/billboard-source-ai',
-    GITHUB_WORKFLOW_REF:
-      'john22n/billboard-source-ai/.github/workflows/ci-cd.yml@refs/heads/main',
-  }
-  for (const [key, value] of Object.entries(trusted)) {
-    assert.equal(
-      process.env[key],
-      value,
-      'Production CI requires the trusted main push workflow',
-    )
-  }
+async function readGithubApproval() {
+  const candidate = await verifyProductionPromotion()
   assert(
     process.env.PROD_SCHEMA_APPROVAL,
     'Production release approval is missing',
@@ -197,14 +185,16 @@ function readGithubApproval() {
   const approval = validateApproval(process.env.PROD_SCHEMA_APPROVAL)
   assert.equal(
     approval.releaseCommit,
-    process.env.GITHUB_SHA,
-    'Release approval does not match workflow SHA',
+    candidate.releaseCommit,
+    'Release approval does not match verified CI source SHA',
   )
   return approval
 }
 
 async function approveRollout(githubRelease) {
-  const approval = githubRelease ? readGithubApproval() : readCliApproval()
+  const approval = githubRelease
+    ? await readGithubApproval()
+    : readCliApproval()
   const cwd = fileURLToPath(new URL('..', import.meta.url))
   const assertCheckout = () => {
     assert.equal(
@@ -275,9 +265,17 @@ async function productionAuth(githubRelease) {
 }
 
 async function main() {
-  const githubRelease =
-    process.argv.length === 3 && process.argv[2] === '--github-release'
+  const args = process.argv.slice(2)
+  const verifyOnly = isDeepStrictEqual(args, [
+    '--github-release',
+    '--verify-only',
+  ])
+  const githubRelease = [
+    ['--github-release'],
+    ['--github-release', '--verify-only'],
+  ].some((mode) => isDeepStrictEqual(args, mode))
   await approveRollout(githubRelease)
+  if (verifyOnly) return
   const { Connector, AuthTypes, IpAddressTypes } =
     await import('@google-cloud/cloud-sql-connector')
   const { Client } = await import('pg')

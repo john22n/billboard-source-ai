@@ -348,7 +348,9 @@ test('CI refuses a preview ref even with production release inputs', () => {
     },
   )
   expect(result.status).not.toBe(0)
-  expect(result.stderr).toContain('requires the trusted main push workflow')
+  expect(result.stderr).toContain(
+    'trusted enabled production promotion workflow',
+  )
 })
 
 test('CLI requires complete approval evidence and the exact reviewed commit', () => {

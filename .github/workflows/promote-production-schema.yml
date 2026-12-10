@@ -1,0 +1,98 @@
+name: Promote production schema
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NODE_VERSION: 22
+  PNPM_VERSION: 10.33.2
+
+jobs:
+  candidate:
+    name: Verify production schema candidate
+    if: >-
+      vars.PROD_MIGRATIONS_ENABLED == 'true' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.repository_id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release-sha: ${{ steps.verify.outputs.release-sha }}
+    steps:
+      # Control code comes from the trusted default-branch workflow revision,
+      # never from an upstream artifact or an unverified candidate checkout.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - id: verify
+        run: node scripts/verify-production-promotion.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
+
+  promote:
+    name: Approve and promote verified schema
+    needs: candidate
+    if: vars.PROD_MIGRATIONS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: cloud-sql-production
+    # Independent of main CI. Never cancel a possibly active migration.
+    concurrency:
+      group: cloud-sql-billboard-prod-migrations
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Revalidate after environment approval
+        id: verify
+        run: node scripts/verify-production-promotion.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.verify.outputs.release-sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - name: Validate release approval before Google authentication
+        run: node scripts/migrate-production-schema.mjs --github-release --verify-only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
+          PROD_SCHEMA_APPROVAL: ${{ secrets.PROD_SCHEMA_APPROVAL }}
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: cs-poc-l0o7at4xalxqxcyxekiay2j
+          workload_identity_provider: projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/providers/github-actions
+          service_account: amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com
+      - name: Apply approved production schema (no data import)
+        run: node scripts/migrate-production-schema.mjs --github-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
+          PROD_SCHEMA_APPROVAL: ${{ secrets.PROD_SCHEMA_APPROVAL }}
