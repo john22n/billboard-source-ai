@@ -22,20 +22,6 @@ export function useAutoLogout(sessionIssuedAt: number, logoutBlocked = false) {
   const router = useRouter()
   const hasLoggedOutRef = useRef(false)
 
-  useEffect(() => {
-    const setWorkerOffline = () => {
-      clearPersistedIssueReport()
-      navigator.sendBeacon(
-        '/api/taskrouter/worker-status',
-        JSON.stringify({ status: 'offline' }),
-      )
-    }
-
-    window.addEventListener('pagehide', setWorkerOffline)
-
-    return () => window.removeEventListener('pagehide', setWorkerOffline)
-  }, [])
-
   const performLogout = useCallback(async () => {
     if (hasLoggedOutRef.current) return
     hasLoggedOutRef.current = true

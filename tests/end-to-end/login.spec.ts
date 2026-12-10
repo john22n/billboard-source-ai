@@ -186,6 +186,44 @@ test('password login recovers after database failure, survives reload, and ends 
     await expect(
       page.getByRole('tablist', { name: 'Form views' }),
     ).toBeVisible()
+
+    // A verified login must not become Unauthorized when its account lookup
+    // fails. Break only the disposable database, then reuse the same cookie.
+    await pool.query(
+      'ALTER TABLE "User" RENAME COLUMN email TO unavailable_email',
+    )
+    try {
+      expect(
+        (await page.request.get('/api/taskrouter/worker-status')).status(),
+      ).toBe(503)
+      expect(
+        (
+          await page.request.post('/api/taskrouter/worker-status', {
+            data: { status: 'offline' },
+          })
+        ).status(),
+      ).toBe(503)
+      await page.reload()
+      await expect(page).toHaveURL(/\/dashboard$/)
+      await expect(
+        page.getByRole('heading', { name: 'Something went wrong' }),
+      ).toBeVisible()
+    } finally {
+      await pool.query(
+        'ALTER TABLE "User" RENAME COLUMN unavailable_email TO email',
+      )
+    }
+    await page.reload()
+    await expect(
+      page.getByRole('tablist', { name: 'Form views' }),
+    ).toBeVisible()
+    expect(
+      (await context.cookies()).find((entry) => entry.name === 'auth_token')
+        ?.value,
+    ).toBe(cookie!.value)
+    expect(
+      (await page.request.get('/api/taskrouter/worker-status')).status(),
+    ).toBe(200)
     expect((await page.request.post('/api/auth/logout')).status()).toBe(200)
     expect(
       (await context.cookies()).find((cookie) => cookie.name === 'auth_token'),

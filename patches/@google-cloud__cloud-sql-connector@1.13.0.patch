@@ -1,0 +1,438 @@
+diff --git a/dist/cjs/cloud-sql-instance.js b/dist/cjs/cloud-sql-instance.js
+index 2855824a042a2ac88c9a811fc6695372baf0de3f..34a98cabe695b8a5bb7f11103ea10c9cda10b12f 100644
+--- a/dist/cjs/cloud-sql-instance.js
++++ b/dist/cjs/cloud-sql-instance.js
+@@ -137,13 +137,74 @@ class CloudSQLInstance {
+             strict: true,
+         });
+     }
++    assertReady() {
++        if (this.closed || this.lastRefreshError || !this.isValid(this) ||
++            Date.parse(this.ephemeralCert?.expirationTime || '') - Date.now() <= 30000) {
++            throw this.lastRefreshError || new errors_1.CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++    }
++    async refreshOnDemand() {
++        if (this.closed) {
++            throw new errors_1.CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++        try {
++            const nextValues = await this.performRefresh();
++            if (this.closed) {
++                throw new errors_1.CloudSQLConnectorError({
++                    code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++                });
++            }
++            this.updateValues(nextValues);
++            this.initialized = true;
++            this.lastRefreshError = undefined;
++            this.lastRefreshFailedAt = undefined;
++            this.assertReady();
++        }
++        catch (err) {
++            this.lastRefreshError = err;
++            this.lastRefreshFailedAt = Date.now();
++            throw err;
++        }
++    }
++    async ensureReady() {
++        // Readiness-managed instances renew on demand in the active request
++        // context so background timers never replay a stale request's credentials.
++        this.onDemandRefresh = true;
++        this.cancelRefresh();
++        if (this.closed) {
++            throw new errors_1.CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++        if (this.readiness) {
++            await this.readiness;
++            this.assertReady();
++            return;
++        }
++        if (this.lastRefreshError && this.lastRefreshFailedAt !== undefined) {
++            const elapsed = Date.now() - this.lastRefreshFailedAt;
++            if (elapsed >= 0 && elapsed < this.limitRateInterval) {
++                throw this.lastRefreshError;
++            }
++        }
++        if (!this.lastRefreshError) {
++            try { this.assertReady(); return; } catch (_) { /* refresh below */ }
++        }
++        this.readiness = this.refreshOnDemand()
++            .finally(() => { this.readiness = undefined; });
++        await this.readiness;
++    }
+     forceRefresh() {
+         // if a refresh is already ongoing, just await for its promise to fulfill
+         // so that a new instance info is available before reconnecting
+         if (this.next) {
+             return new Promise(resolve => {
+                 if (this.next) {
+-                    this.next.finally(resolve);
++                    this.next.then(resolve, resolve);
+                 }
+                 else {
+                     resolve();
+@@ -159,7 +220,7 @@ class CloudSQLInstance {
+                 if (this.next) {
+                     // If there is a refresh promise in progress, resolve this promise
+                     // when the refresh is complete.
+-                    this.next.finally(resolve);
++                    this.next.then(resolve, resolve);
+                 }
+                 else {
+                     // Else resolve immediately.
+@@ -196,16 +257,19 @@ class CloudSQLInstance {
+         // In case the throttle mechanism is already initialized, we add the
+         // extra wait time `limitRateInterval` in order to limit the rate of
+         // requests to Cloud SQL Admin APIs.
++        const runRefresh = () => (this.closed || this.onDemandRefresh)
++            ? Promise.resolve(undefined)
++            : this.performRefresh();
+         this.next = (this.throttle && this.scheduledRefreshID
+-            ? this.throttle(this.performRefresh).call(this)
++            ? this.throttle(runRefresh)()
+             : this.performRefresh())
+             // These needs to be part of the chain of promise referenced in
+             // next in order to avoid race conditions
+             .then((nextValues) => {
+             // in case the id at the moment of starting this refresh cycle has
+             // changed, that means that it has been canceled
+-            if (currentRefreshId !== this.scheduledRefreshID || this.closed) {
+-                if (this.closed) {
++            if (currentRefreshId !== this.scheduledRefreshID || this.closed || this.onDemandRefresh) {
++                if (this.closed || this.onDemandRefresh) {
+                     this.next = undefined;
+                 }
+                 return;
+@@ -213,6 +277,9 @@ class CloudSQLInstance {
+             // In case the performRefresh method succeeded
+             // then we go ahead and update values
+             this.updateValues(nextValues);
++            this.initialized = true;
++            this.lastRefreshError = undefined;
++            this.lastRefreshFailedAt = undefined;
+             let refreshInterval = 3600000; // 1 hour default
+             if (this.ephemeralCert) {
+                 refreshInterval = (0, time_1.getRefreshInterval)(this.ephemeralCert.expirationTime);
+@@ -223,10 +290,16 @@ class CloudSQLInstance {
+             this.next = undefined;
+         })
+             .catch((err) => {
++            if ((this.initialized || this.establishedConnection) && (this.closed || this.onDemandRefresh)) {
++                this.next = undefined;
++                return;
++            }
++            this.lastRefreshError = err;
++            this.next = undefined;
+             // In case there's already an active connection we won't throw
+             // refresh errors to the final user, scheduling a new
+             // immediate refresh instead.
+-            if (this.establishedConnection) {
++            if (this.initialized || this.establishedConnection) {
+                 if (currentRefreshId === this.scheduledRefreshID) {
+                     this.scheduleRefresh(0);
+                 }
+@@ -504,10 +577,12 @@ class CloudSQLInstance {
+         this.serverCaCert = serverCaCert;
+     }
+     scheduleRefresh(delay) {
+-        if (this.closed) {
++        if (this.closed || this.onDemandRefresh) {
+             return;
+         }
+-        this.scheduledRefreshID = setTimeout(() => this.refresh(), delay);
++        // Initial refresh still rejects to its caller; scheduled failures are
++        // retained in lastRefreshError for readiness callers to observe.
++        this.scheduledRefreshID = setTimeout(() => { void this.refresh().catch(() => {}); }, delay);
+     }
+     cancelRefresh() {
+         // If refresh has not yet started, then cancel the setTimeout
+diff --git a/dist/cjs/connector.d.ts b/dist/cjs/connector.d.ts
+index 03f6578d31003c247aa7aa2acee9e6bf6c1e10d7..2944bc1772ddd781d247be4a03ed7f948da23db9 100644
+--- a/dist/cjs/connector.d.ts
++++ b/dist/cjs/connector.d.ts
+@@ -74,6 +74,7 @@ export declare class Connector {
+     constructor(opts?: ConnectorOptions);
+     private getSqlDataState;
+     getOptions(opts: ConnectionOptions): Promise<DriverOptions>;
++    getReadyOptions(opts: ConnectionOptions): Promise<DriverOptions>;
+     private getFallbackIpType;
+     private createDirectSocket;
+     private developerEditionOptions;
+diff --git a/dist/cjs/connector.js b/dist/cjs/connector.js
+index 93360bf73c988f33c6fe83760a2dab58a29a5a3c..aff1f51bdd1af70658ad6f600bab82f4e0701d64 100644
+--- a/dist/cjs/connector.js
++++ b/dist/cjs/connector.js
+@@ -105,7 +105,12 @@ class CloudSQLInstanceMap extends Map {
+         });
+         this.set(key, new CacheEntry(promise));
+         // Wait for the cache entry to resolve.
+-        await promise;
++        try {
++            await promise;
++        } catch (error) {
++            if (this.get(key)?.promise === promise) this.delete(key);
++            throw error;
++        }
+     }
+     getInstance(opts) {
+         const connectionInstance = this.get(this.cacheKey(opts));
+@@ -200,6 +205,22 @@ class Connector {
+             stream: () => this.createDirectSocket(instances, resolvedOpts),
+         };
+     }
++    // Readiness belongs to the connector, not its consumers.
++    async getReadyOptions(opts) {
++        if (this.readinessClosed) throw new Error('Connector closed');
++        if (opts.ipType === ip_addresses_1.IpAddressTypes.SQL_DATA || opts.domainName) {
++            throw new Error('Readiness supports direct named instances only');
++        }
++        const normalized = { ...opts, ipType: opts.ipType || ip_addresses_1.IpAddressTypes.PUBLIC };
++        const driver = await this.getOptions(normalized);
++        if (this.readinessClosed) throw new Error('Connector closed');
++        const instance = this.instances.getInstance(normalized);
++        await instance.ensureReady();
++        return { stream: () => {
++            instance.assertReady();
++            return driver.stream();
++        }};
++    }
+     async getFallbackIpType(instanceInfo) {
+         const metadata = await this.sqlAdminFetcher.getInstanceMetadata(instanceInfo);
+         if (metadata.ipAddresses.private) {
+@@ -405,8 +426,9 @@ class Connector {
+     //
+     // Also clear up any local proxy servers and socket connections.
+     close() {
++        this.readinessClosed = true;
+         for (const instance of this.instances.values()) {
+-            instance.promise.then(inst => inst.close());
++            instance.promise.then(inst => inst.close(), () => {});
+         }
+         for (const server of this.localProxies) {
+             server.close();
+diff --git a/dist/mjs/cloud-sql-instance.js b/dist/mjs/cloud-sql-instance.js
+index b60fa3ba7e5eab33fc579cb147d8a0ccbc796a50..9d0de648b70cc91da6bc4f03da9259c232d03d0a 100644
+--- a/dist/mjs/cloud-sql-instance.js
++++ b/dist/mjs/cloud-sql-instance.js
+@@ -130,13 +130,74 @@ export class CloudSQLInstance {
+             strict: true,
+         });
+     }
++    assertReady() {
++        if (this.closed || this.lastRefreshError || !this.isValid(this) ||
++            Date.parse(this.ephemeralCert?.expirationTime || '') - Date.now() <= 30000) {
++            throw this.lastRefreshError || new CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++    }
++    async refreshOnDemand() {
++        if (this.closed) {
++            throw new CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++        try {
++            const nextValues = await this.performRefresh();
++            if (this.closed) {
++                throw new CloudSQLConnectorError({
++                    code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++                });
++            }
++            this.updateValues(nextValues);
++            this.initialized = true;
++            this.lastRefreshError = undefined;
++            this.lastRefreshFailedAt = undefined;
++            this.assertReady();
++        }
++        catch (err) {
++            this.lastRefreshError = err;
++            this.lastRefreshFailedAt = Date.now();
++            throw err;
++        }
++    }
++    async ensureReady() {
++        // Readiness-managed instances renew on demand in the active request
++        // context so background timers never replay a stale request's credentials.
++        this.onDemandRefresh = true;
++        this.cancelRefresh();
++        if (this.closed) {
++            throw new CloudSQLConnectorError({
++                code: 'REFRESH_UNAVAILABLE', message: 'Connector credentials are not ready'
++            });
++        }
++        if (this.readiness) {
++            await this.readiness;
++            this.assertReady();
++            return;
++        }
++        if (this.lastRefreshError && this.lastRefreshFailedAt !== undefined) {
++            const elapsed = Date.now() - this.lastRefreshFailedAt;
++            if (elapsed >= 0 && elapsed < this.limitRateInterval) {
++                throw this.lastRefreshError;
++            }
++        }
++        if (!this.lastRefreshError) {
++            try { this.assertReady(); return; } catch (_) { /* refresh below */ }
++        }
++        this.readiness = this.refreshOnDemand()
++            .finally(() => { this.readiness = undefined; });
++        await this.readiness;
++    }
+     forceRefresh() {
+         // if a refresh is already ongoing, just await for its promise to fulfill
+         // so that a new instance info is available before reconnecting
+         if (this.next) {
+             return new Promise(resolve => {
+                 if (this.next) {
+-                    this.next.finally(resolve);
++                    this.next.then(resolve, resolve);
+                 }
+                 else {
+                     resolve();
+@@ -152,7 +213,7 @@ export class CloudSQLInstance {
+                 if (this.next) {
+                     // If there is a refresh promise in progress, resolve this promise
+                     // when the refresh is complete.
+-                    this.next.finally(resolve);
++                    this.next.then(resolve, resolve);
+                 }
+                 else {
+                     // Else resolve immediately.
+@@ -189,16 +250,19 @@ export class CloudSQLInstance {
+         // In case the throttle mechanism is already initialized, we add the
+         // extra wait time `limitRateInterval` in order to limit the rate of
+         // requests to Cloud SQL Admin APIs.
++        const runRefresh = () => (this.closed || this.onDemandRefresh)
++            ? Promise.resolve(undefined)
++            : this.performRefresh();
+         this.next = (this.throttle && this.scheduledRefreshID
+-            ? this.throttle(this.performRefresh).call(this)
++            ? this.throttle(runRefresh)()
+             : this.performRefresh())
+             // These needs to be part of the chain of promise referenced in
+             // next in order to avoid race conditions
+             .then((nextValues) => {
+             // in case the id at the moment of starting this refresh cycle has
+             // changed, that means that it has been canceled
+-            if (currentRefreshId !== this.scheduledRefreshID || this.closed) {
+-                if (this.closed) {
++            if (currentRefreshId !== this.scheduledRefreshID || this.closed || this.onDemandRefresh) {
++                if (this.closed || this.onDemandRefresh) {
+                     this.next = undefined;
+                 }
+                 return;
+@@ -206,6 +270,9 @@ export class CloudSQLInstance {
+             // In case the performRefresh method succeeded
+             // then we go ahead and update values
+             this.updateValues(nextValues);
++            this.initialized = true;
++            this.lastRefreshError = undefined;
++            this.lastRefreshFailedAt = undefined;
+             let refreshInterval = 3600000; // 1 hour default
+             if (this.ephemeralCert) {
+                 refreshInterval = getRefreshInterval(this.ephemeralCert.expirationTime);
+@@ -216,10 +283,16 @@ export class CloudSQLInstance {
+             this.next = undefined;
+         })
+             .catch((err) => {
++            if ((this.initialized || this.establishedConnection) && (this.closed || this.onDemandRefresh)) {
++                this.next = undefined;
++                return;
++            }
++            this.lastRefreshError = err;
++            this.next = undefined;
+             // In case there's already an active connection we won't throw
+             // refresh errors to the final user, scheduling a new
+             // immediate refresh instead.
+-            if (this.establishedConnection) {
++            if (this.initialized || this.establishedConnection) {
+                 if (currentRefreshId === this.scheduledRefreshID) {
+                     this.scheduleRefresh(0);
+                 }
+@@ -497,10 +570,12 @@ export class CloudSQLInstance {
+         this.serverCaCert = serverCaCert;
+     }
+     scheduleRefresh(delay) {
+-        if (this.closed) {
++        if (this.closed || this.onDemandRefresh) {
+             return;
+         }
+-        this.scheduledRefreshID = setTimeout(() => this.refresh(), delay);
++        // Initial refresh still rejects to its caller; scheduled failures are
++        // retained in lastRefreshError for readiness callers to observe.
++        this.scheduledRefreshID = setTimeout(() => { void this.refresh().catch(() => {}); }, delay);
+     }
+     cancelRefresh() {
+         // If refresh has not yet started, then cancel the setTimeout
+diff --git a/dist/mjs/connector.d.ts b/dist/mjs/connector.d.ts
+index 52af23b058f9639e3b182c380099d4a36ac97486..1c0dbb9dfca334b632860176aa0388192626d2b8 100644
+--- a/dist/mjs/connector.d.ts
++++ b/dist/mjs/connector.d.ts
+@@ -74,6 +74,7 @@ export declare class Connector {
+     constructor(opts?: ConnectorOptions);
+     private getSqlDataState;
+     getOptions(opts: ConnectionOptions): Promise<DriverOptions>;
++    getReadyOptions(opts: ConnectionOptions): Promise<DriverOptions>;
+     private getFallbackIpType;
+     private createDirectSocket;
+     private developerEditionOptions;
+diff --git a/dist/mjs/connector.js b/dist/mjs/connector.js
+index eaf3307f5eedfa8eeb923d648599325ecb7b907b..ecbd21b8adc3b5ebf627878a01cfef35b9397b84 100644
+--- a/dist/mjs/connector.js
++++ b/dist/mjs/connector.js
+@@ -101,7 +101,12 @@ class CloudSQLInstanceMap extends Map {
+         });
+         this.set(key, new CacheEntry(promise));
+         // Wait for the cache entry to resolve.
+-        await promise;
++        try {
++            await promise;
++        } catch (error) {
++            if (this.get(key)?.promise === promise) this.delete(key);
++            throw error;
++        }
+     }
+     getInstance(opts) {
+         const connectionInstance = this.get(this.cacheKey(opts));
+@@ -196,6 +201,22 @@ export class Connector {
+             stream: () => this.createDirectSocket(instances, resolvedOpts),
+         };
+     }
++    // Readiness belongs to the connector, not its consumers.
++    async getReadyOptions(opts) {
++        if (this.readinessClosed) throw new Error('Connector closed');
++        if (opts.ipType === IpAddressTypes.SQL_DATA || opts.domainName) {
++            throw new Error('Readiness supports direct named instances only');
++        }
++        const normalized = { ...opts, ipType: opts.ipType || IpAddressTypes.PUBLIC };
++        const driver = await this.getOptions(normalized);
++        if (this.readinessClosed) throw new Error('Connector closed');
++        const instance = this.instances.getInstance(normalized);
++        await instance.ensureReady();
++        return { stream: () => {
++            instance.assertReady();
++            return driver.stream();
++        }};
++    }
+     async getFallbackIpType(instanceInfo) {
+         const metadata = await this.sqlAdminFetcher.getInstanceMetadata(instanceInfo);
+         if (metadata.ipAddresses.private) {
+@@ -401,8 +422,9 @@ export class Connector {
+     //
+     // Also clear up any local proxy servers and socket connections.
+     close() {
++        this.readinessClosed = true;
+         for (const instance of this.instances.values()) {
+-            instance.promise.then(inst => inst.close());
++            instance.promise.then(inst => inst.close(), () => {});
+         }
+         for (const server of this.localProxies) {
+             server.close();

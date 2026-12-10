@@ -38,6 +38,56 @@ it('logs only allowlisted metadata from nested provider failures', () => {
   ])
 })
 
+it('preserves expanded connector, OIDC/JOSE, transport, and top-level HTTP status metadata', () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  logAuthenticationFailure('session.account', {
+    name: 'DrizzleQueryError',
+    cause: {
+      name: 'CloudSQLConnectorError',
+      code: 'REFRESH_UNAVAILABLE',
+      cause: {
+        name: 'FetchError',
+        code: 'UND_ERR_CONNECT_TIMEOUT',
+        status: 503,
+        cause: new DOMException('timed out', 'TimeoutError'),
+      },
+    },
+  })
+  logAuthenticationFailure('session.account', {
+    name: 'Error',
+    code: 'ACQUISITION_DEADLINE',
+    cause: {
+      name: 'JWKSTimeout',
+      code: 'ERR_JWKS_TIMEOUT',
+      cause: {
+        name: 'Error',
+        code: 'ERR_SSL_SSLV3_ALERT_CERTIFICATE_EXPIRED',
+      },
+    },
+  })
+  expect(log.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+    {
+      event: 'authentication_failure',
+      stage: 'session.account',
+      errors: [
+        { name: 'DrizzleQueryError' },
+        { name: 'CloudSQLConnectorError', code: 'REFRESH_UNAVAILABLE' },
+        { name: 'FetchError', code: 'UND_ERR_CONNECT_TIMEOUT', status: 503 },
+        { name: 'TimeoutError', code: 'TIMEOUT_ERR' },
+      ],
+    },
+    {
+      event: 'authentication_failure',
+      stage: 'session.account',
+      errors: [
+        { name: 'Error', code: 'ACQUISITION_DEADLINE' },
+        { name: 'JWKSTimeout', code: 'ERR_JWKS_TIMEOUT' },
+        { name: 'Error', code: 'ERR_SSL_SSLV3_ALERT_CERTIFICATE_EXPIRED' },
+      ],
+    },
+  ])
+})
+
 it('bounds cyclic causes and excludes unrecognized names, statuses, and thrown strings', () => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {})
   const error = {
