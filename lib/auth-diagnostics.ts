@@ -32,6 +32,15 @@ const names = new Map<unknown, string>(
     'RangeError',
     'SyntaxError',
     'AggregateError',
+    'DOMException',
+    'AbortError',
+    'TimeoutError',
+    'FetchError',
+    'SocketError',
+    'ConnectTimeoutError',
+    'HeadersTimeoutError',
+    'BodyTimeoutError',
+    'DrizzleError',
     'DrizzleQueryError',
     'DatabaseError',
     'GaxiosError',
@@ -40,26 +49,67 @@ const names = new Map<unknown, string>(
     'VercelOidcTokenValidationError',
     'AccessTokenMissingError',
     'RefreshAccessTokenFailedError',
+    'JOSEError',
+    'JOSEAlgNotAllowed',
+    'JOSENotSupported',
+    'JWSInvalid',
+    'JWTInvalid',
+    'JWKInvalid',
+    'JWKSInvalid',
+    'JWKSNoMatchingKey',
+    'JWKSMultipleMatchingKeys',
+    'JWKSTimeout',
     'JWTExpired',
     'JWTClaimValidationFailed',
     'JWSSignatureVerificationFailed',
     'ConfigError',
   ].map((name) => [name, name]),
 )
-const codes = new Map<unknown, string>(
-  [
+const codes = new Map<unknown, string>([
+  ...[
+    'ACQUISITION_DEADLINE',
+    'REFRESH_UNAVAILABLE',
     'ECONNRESET',
     'ECONNREFUSED',
     'ETIMEDOUT',
     'ENOTFOUND',
     'EAI_AGAIN',
     'EPIPE',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ERR_SOCKET_CLOSED',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+    'UND_ERR_SOCKET',
+    'UND_ERR_ABORTED',
+    'UND_ERR_CLOSED',
+    'UND_ERR_DESTROYED',
+    'ERR_JOSE_GENERIC',
+    'ERR_JOSE_ALG_NOT_ALLOWED',
+    'ERR_JOSE_NOT_SUPPORTED',
+    'ERR_JWS_INVALID',
+    'ERR_JWT_INVALID',
+    'ERR_JWK_INVALID',
+    'ERR_JWKS_INVALID',
+    'ERR_JWKS_NO_MATCHING_KEY',
+    'ERR_JWKS_MULTIPLE_MATCHING_KEYS',
+    'ERR_JWKS_TIMEOUT',
     'ERR_JWT_EXPIRED',
     'ERR_JWT_CLAIM_VALIDATION_FAILED',
     'ERR_JWS_SIGNATURE_VERIFICATION_FAILED',
     'ERR_VERCEL_OIDC_TOKEN_VALIDATION',
     'CERT_HAS_EXPIRED',
     'ERR_TLS_CERT_ALTNAME_INVALID',
+    'ERR_TLS_CERT_EXPIRED',
+    'ERR_TLS_HANDSHAKE_TIMEOUT',
+    'ERR_SSL_SSLV3_ALERT_CERTIFICATE_EXPIRED',
+    'ERR_SSL_TLSV1_ALERT_EXPIRED_CERTIFICATE',
+    'ERR_SSL_WRONG_VERSION_NUMBER',
+    'ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
     '08001',
     '08003',
     '08006',
@@ -79,22 +129,43 @@ const codes = new Map<unknown, string>(
     'ENOACCESSTOKEN',
     'ENOIAM',
     'ENOINSTANCEINFO',
+    'EBADINSTANCEINFO',
     'ENOSQLADMIN',
     'ENOSQLADMINEPH',
     'ENOSQLADMINRESOLVE',
     'ENOSQLADMINVERIFYCERT',
+    'EBADSQLADMINVERIFYCERT',
+    'ENOSQLADMINREGION',
+    'EBADSQLADMINREGION',
+    'ENOPUBLICSQLADMINIPADDRESS',
+    'ENOPRIVATESQLADMINIPADDRESS',
+    'ENOPSCSQLADMINIPADDRESS',
+    'ENOSQLADMINIPADDRESS',
     'EPARSESQLADMINEPH',
     'ERESOURCEEXHAUSTED',
     'ERRCLOSED',
-  ].map((code) => [code, code]),
-)
+  ].map((code): [unknown, string] => [code, code]),
+  [20, 'ABORT_ERR'],
+  [23, 'TIMEOUT_ERR'],
+])
 
 type DiagnosticError = {
   name?: unknown
   code?: unknown
+  status?: unknown
   cause?: unknown
   errors?: unknown
   response?: { status?: unknown }
+}
+
+function safeHttpStatus(value: DiagnosticError) {
+  const status = value.response?.status ?? value.status
+  return typeof status === 'number' &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 599
+    ? status
+    : undefined
 }
 
 function safeErrorMetadata(value: DiagnosticError) {
@@ -103,18 +174,7 @@ function safeErrorMetadata(value: DiagnosticError) {
     value.code === undefined
       ? undefined
       : (codes.get(value.code) ?? 'unrecognized')
-  const status = value.response?.status
-  return {
-    name,
-    code,
-    status:
-      typeof status === 'number' &&
-      Number.isInteger(status) &&
-      status >= 400 &&
-      status <= 599
-        ? status
-        : undefined,
-  }
+  return { name, code, status: safeHttpStatus(value) }
 }
 
 /** One bounded JSON event containing only static labels and HTTP status codes. */
