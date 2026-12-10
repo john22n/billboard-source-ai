@@ -15,7 +15,7 @@ overrides:
 
 patchedDependencies:
   '@google-cloud/cloud-sql-connector@1.13.0':
-    hash: ad2bb725ec2093b6f062f549a7260a1925f8b42625f51be5b9644a6d483e28b7
+    hash: 69f65320e68eaac8bf32c913cf3f93a92a39ef7e9425595b327c0c43bd90740f
     path: patches/@google-cloud__cloud-sql-connector@1.13.0.patch
 
 importers:
@@ -44,7 +44,7 @@ importers:
         version: 3.2.2(react@19.2.4)
       '@google-cloud/cloud-sql-connector':
         specifier: 1.13.0
-        version: 1.13.0(patch_hash=ad2bb725ec2093b6f062f549a7260a1925f8b42625f51be5b9644a6d483e28b7)
+        version: 1.13.0(patch_hash=69f65320e68eaac8bf32c913cf3f93a92a39ef7e9425595b327c0c43bd90740f)
       '@neondatabase/serverless':
         specifier: ^1.0.2
         version: 1.0.2
@@ -10038,7 +10038,7 @@ snapshots:
 
   '@foliojs-fork/restructure@2.0.2': {}
 
-  '@google-cloud/cloud-sql-connector@1.13.0(patch_hash=ad2bb725ec2093b6f062f549a7260a1925f8b42625f51be5b9644a6d483e28b7)':
+  '@google-cloud/cloud-sql-connector@1.13.0(patch_hash=69f65320e68eaac8bf32c913cf3f93a92a39ef7e9425595b327c0c43bd90740f)':
     dependencies:
       '@google-cloud/sql': 0.32.0
       '@googleapis/sqladmin': 42.0.0

@@ -60,6 +60,10 @@ it.each([
   ],
   [
     'password.authenticate',
+    () => mocks.getUserByEmail.mockRejectedValueOnce(failure()),
+  ],
+  [
+    'password.authenticate',
     () => mocks.verifyPassword.mockRejectedValueOnce(failure()),
   ],
   [

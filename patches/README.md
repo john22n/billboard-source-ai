@@ -1,11 +1,13 @@
 # Cloud SQL connector readiness
 
 The connector is pinned to 1.13.0 with matching CommonJS, ESM and declaration
-patches. `getReadyOptions` waits for usable credentials before a new connection
-and rejects a known renewal failure until background renewal succeeds. Its
-returned stream factory checks freshness again synchronously. The application
-does not read connector-private state. The added API supports the named-instance
-direct transport used here, not DNS failover or SQL_DATA.
+patches. `getReadyOptions` waits for usable credentials before a new connection,
+renews on demand inside the active caller's async context so background timers
+never replay an expired request OIDC token, and throttles retries after a failed
+on-demand renewal for `limitRateInterval` (30s) before letting a later request
+recover. Its returned stream factory checks freshness again synchronously. The
+application does not read connector-private state. The added API supports the
+named-instance direct transport used here, not DNS failover or SQL_DATA.
 
 The patch also removes failed initialization cache entries, handles rejection
 when closing an initializing connector, and prevents scheduled/forced renewal

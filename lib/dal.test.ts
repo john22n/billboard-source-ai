@@ -7,12 +7,24 @@ import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import { nutshellLeads, user } from '@/db/schema'
 
+const dbMocks = vi.hoisted(() => ({
+  getDb: vi.fn(),
+}))
+
 vi.mock('server-only', () => ({}))
-vi.mock('@/db', () => ({ getDb: async () => database }))
+vi.mock('@/db', () => ({ getDb: () => dbMocks.getDb() }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => null }))
 
-import { getNutshellLeadStats } from './dal'
+import { getNutshellLeadStats, getUserByEmail } from './dal'
 import deployment from '../vercel.json'
+
+it('propagates database lookup failures from getUserByEmail instead of returning null', async () => {
+  const failure = Object.assign(new Error('database unavailable'), {
+    code: 'ACQUISITION_DEADLINE',
+  })
+  dbMocks.getDb.mockRejectedValueOnce(failure)
+  await expect(getUserByEmail('rep@billboardsource.com')).rejects.toBe(failure)
+})
 
 it('adds only tracing recovery jobs to the production schedule', () => {
   expect(deployment.crons).toEqual([
@@ -59,6 +71,7 @@ beforeAll(async () => {
   started = true
   pool = new Pool({ host: directory, user: 'postgres', database: 'postgres' })
   database = drizzle(pool)
+  dbMocks.getDb.mockImplementation(async () => database)
   for (const statement of await generateMigration(
     generateDrizzleJson({}),
     generateDrizzleJson({ user, nutshellLeads }),
