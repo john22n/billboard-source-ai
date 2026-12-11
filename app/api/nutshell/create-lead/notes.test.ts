@@ -221,6 +221,38 @@ const cronRequest = () =>
     headers: { authorization: 'Bearer test-cron-secret' },
   })
 
+test.each([
+  'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats. Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC). Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',
+  'Billboard Source offers various advertising options, including bulletin, poster, digital billboard, static bulletin, and LED.',
+])(
+  'omits promotional boilerplate from the delivered transcript: %s',
+  async (boilerplate) => {
+    const source = transcriptFixture()
+    const spoken = 'Caller: What is the CPM for a digital billboard in Denver?'
+    const response = await submitTranscript(
+      `Caller: ${boilerplate}\n\n${spoken}`,
+    )
+    expect(response.status).toBe(200)
+    expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+  },
+)
+
+test('preserves real speech beside boilerplate and legitimate advertising discussions', async () => {
+  const source = transcriptFixture()
+  const spoken = 'Caller: My budget is $8,500 for Denver.'
+  const formats =
+    'Sales Rep: Billboard Source offers bulletin, poster, digital billboard, static bulletin, and LED. Which format do you want?'
+  await submitTranscript(
+    [
+      `${spoken} Billboard Source offers various advertising options, including bulletin, poster, digital billboard, static bulletin, and LED. Please email me the rates.`,
+      formats,
+    ].join('\n'),
+  )
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(
+    `${spoken} Please email me the rates.\n${formats}`,
+  )
+})
+
 test('omits prompt echoes while preserving spoken billboard terms in the Nutshell note', async () => {
   const source = transcriptFixture()
   const glossary =
