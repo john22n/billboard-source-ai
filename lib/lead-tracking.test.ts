@@ -126,7 +126,6 @@ it.skipIf(!enabled)(
             milestone: null,
             stageset: null,
             assignee: null,
-            value: null,
             sources: [],
           },
         })
@@ -140,7 +139,20 @@ it.skipIf(!enabled)(
       processed: 1,
       failed: 0,
     })
-    expect((await readTrackedLead(404)).current?.snapshot.status).toBe('open')
+    const result = await readTrackedLead(404)
+    expect(result.current?.snapshot).toMatchObject({
+      status: 'open',
+      value: null,
+      currency: null,
+    })
+    expect(result.history).toHaveLength(1)
+    expect(result.history[0]).toMatchObject({
+      kind: 'baseline',
+      previous: null,
+      current: { value: null, currency: null },
+    })
+    await refreshTrackedLead(404)
+    expect((await readTrackedLead(404)).history).toHaveLength(1)
     expect(await readTrackedLead(999)).toEqual({ current: null, history: [] })
   },
 )
