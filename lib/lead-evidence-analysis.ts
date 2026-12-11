@@ -26,9 +26,34 @@ const referenceSchema = z
     passage: z.string().min(1).max(10000),
   })
   .strict()
+const linkSchema = z
+  .object({
+    factId: z.string().uuid(),
+    revisionId: z.string().uuid(),
+  })
+  .strict()
+const constraintSchema = z
+  .object({
+    state: z.enum([
+      'customer_confirmed',
+      'action_documented',
+      'explicitly_unresolved',
+      'unknown',
+    ]),
+    obstacle: linkSchema.nullable(),
+    action: linkSchema.nullable(),
+    response: linkSchema.nullable(),
+  })
+  .strict()
 const factSchema = z
   .object({
-    category: z.enum(['starting_condition', 'salesperson_action']),
+    category: z.enum([
+      'starting_condition',
+      'salesperson_action',
+      'customer_obstacle',
+      'customer_response',
+      'constraint',
+    ]),
     dimension: z.enum([
       'purpose',
       'market',
@@ -38,7 +63,14 @@ const factSchema = z
       'decision_participants',
       'readiness',
       'action',
+      'obstacle',
+      'response',
+      'resolution',
     ]),
+    response: z
+      .enum(['accepts', 'rejects', 'obstacle_remains', 'unknown'])
+      .optional(),
+    constraint: constraintSchema.optional(),
     statement: z.string().trim().min(1).max(10000),
     knowledge: z.enum(['supported', 'unknown']),
     evidenceBasis: z
@@ -61,6 +93,40 @@ const factSchema = z
   .strict()
   .refine(
     (fact) =>
+      (fact.category === 'customer_obstacle') ===
+      (fact.dimension === 'obstacle'),
+  )
+  .refine(
+    (fact) =>
+      (fact.category === 'customer_response') ===
+      (fact.dimension === 'response'),
+  )
+  .refine(
+    (fact) =>
+      (fact.category === 'constraint') === (fact.dimension === 'resolution'),
+  )
+  .refine((fact) => (fact.category === 'constraint') === !!fact.constraint)
+  .refine((fact) => (fact.category === 'customer_response') === !!fact.response)
+  .refine(
+    (fact) =>
+      !['customer_obstacle', 'customer_response'].includes(fact.category) ||
+      fact.claimantRole === 'customer',
+  )
+  .refine(
+    (fact) =>
+      fact.response !== 'accepts' ||
+      (fact.reviewStatus === 'reviewed' && fact.knowledge === 'supported'),
+  )
+  .refine(
+    (fact) =>
+      !fact.constraint ||
+      (fact.claimantRole === 'analyst_inference' &&
+        fact.references.length === 0 &&
+        (fact.constraint.state === 'unknown') ===
+          (fact.knowledge === 'unknown')),
+  )
+  .refine(
+    (fact) =>
       (fact.category === 'salesperson_action') ===
       (fact.dimension === 'action'),
   )
@@ -72,7 +138,8 @@ const factSchema = z
   .refine(
     (fact) =>
       fact.knowledge === 'unknown' ||
-      (fact.reviewStatus === 'reviewed' && fact.references.length > 0),
+      (fact.reviewStatus === 'reviewed' &&
+        (fact.references.length > 0 || !!fact.constraint)),
   )
 
 export class AnalysisError extends Error {
@@ -113,6 +180,7 @@ export function createEvidenceAnalysis(options: {
   async function validateReferences(
     references: z.infer<typeof referenceSchema>[],
     coverage: Awaited<ReturnType<typeof gate>>['coverage'],
+    requireCurrent = false,
   ) {
     const evidence = await capture.read(leadId)
     const versions = [
@@ -146,6 +214,40 @@ export function createEvidenceAnalysis(options: {
           (s) => s.sourceId === version.sourceId,
         )
         assertAssociationState(source)
+        if (requireCurrent) {
+          const observations = evidence.runs.flatMap((run) =>
+            z
+              .array(
+                z.object({
+                  emailVersionId: z.string().optional(),
+                  noteVersionId: z.string().optional(),
+                }),
+              )
+              .parse(run.manifest),
+          )
+          const latest = observations
+            .map((entry) =>
+              ref.kind === 'note' ? entry.noteVersionId : entry.emailVersionId,
+            )
+            .filter((id) =>
+              versions.some(
+                (v) =>
+                  v.id === id &&
+                  v.kind === ref.kind &&
+                  v.sourceId === version.sourceId,
+              ),
+            )
+            .at(-1)
+          if (
+            latest !== ref.versionId ||
+            source?.state !== 'retained' ||
+            source.freshness === 'stale'
+          )
+            throw new AnalysisError(
+              400,
+              'Current source support requires renewed review',
+            )
+        }
         const run = evidence.runs.find((r) => r.id === version.captureRunId)
         assertReviewedAssociation(run?.scope, version.sourceId)
         // Detect legacy or independently retained cross-lead source identities too.
@@ -245,12 +347,22 @@ export function createEvidenceAnalysis(options: {
       [...latest.values()].map(async (fact) => {
         try {
           await validateReferences(fact.references, coverage)
-          return { ...fact, currentlySupported: fact.knowledge === 'supported' }
+          await validateConstraint(fact, latest, coverage)
+          return {
+            ...fact,
+            currentlySupported: fact.knowledge === 'supported',
+            ...(fact.constraint
+              ? { currentResolution: fact.constraint.state }
+              : {}),
+          }
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error
           return {
             ...fact,
             currentlySupported: false,
+            ...(fact.constraint
+              ? { currentResolution: 'unknown' as const }
+              : {}),
             supportLimitation: 'Source references require renewed review',
           }
         }
@@ -282,6 +394,17 @@ export function createEvidenceAnalysis(options: {
         [leadId],
       )
       const owner = await analysisOwner(client)
+      const linkedRows = await client.query(
+        'SELECT * FROM lead_analysis_revisions WHERE lead_id=$1 ORDER BY revision, created_at, id',
+        [owner.id],
+      )
+      const latest = new Map(
+        linkedRows.rows.map((row) => {
+          const stored = decode(row)
+          return [stored.factId, stored] as const
+        }),
+      )
+      await validateConstraint(fact, latest, coverage)
       const previous = await previousRevision(client, owner.id, fact)
       const stored = revisionMetadata(fact, previous)
       const { revisionId } = stored
@@ -312,6 +435,67 @@ export function createEvidenceAnalysis(options: {
       throw error
     } finally {
       client.release()
+    }
+  }
+  async function validateConstraint(
+    fact: z.infer<typeof factSchema>,
+    latest: Map<string, Stored>,
+    coverage: Awaited<ReturnType<typeof gate>>['coverage'],
+  ) {
+    const constraint = fact.constraint
+    if (!constraint) return
+    const linked = new Map<string, Stored>()
+    const categories = {
+      obstacle: 'customer_obstacle',
+      action: 'salesperson_action',
+      response: 'customer_response',
+    }
+    for (const role of ['obstacle', 'action', 'response'] as const) {
+      const link = constraint[role]
+      if (!link) continue
+      const evidence = latest.get(link.factId)
+      const expected = z.object({
+        revisionId: z.literal(link.revisionId),
+        leadId: z.literal(leadId),
+        category: z.literal(categories[role]),
+        location: z.literal(fact.location),
+        offer: z.literal(fact.offer),
+        claimantRole: z.literal(role === 'action' ? 'salesperson' : 'customer'),
+        reviewStatus: z.literal('reviewed'),
+        knowledge: z.literal('supported'),
+        evidenceBasis: z.literal('retained_text'),
+        references: z.array(z.unknown()).min(1),
+      })
+      if (!evidence || !expected.safeParse(evidence).success)
+        throw new AnalysisError(
+          400,
+          'Constraint link requires current reviewed evidence in the same scope and role',
+        )
+      await validateReferences(evidence.references, coverage, true)
+      linked.set(role, evidence)
+    }
+    if (!supportsResolution(constraint.state, linked))
+      throw new AnalysisError(
+        400,
+        'Resolution not supported by linked customer evidence',
+      )
+  }
+  function supportsResolution(
+    state: z.infer<typeof constraintSchema>['state'],
+    linked: Map<string, Stored>,
+  ) {
+    if (state === 'unknown') return true
+    if (!linked.has('obstacle')) return false
+    const response = linked.get('response')?.response
+    switch (state) {
+      case 'customer_confirmed':
+        return linked.has('action') && response === 'accepts'
+      case 'action_documented':
+        return linked.has('action') && !linked.has('response')
+      case 'explicitly_unresolved':
+        return new Set<Stored['response']>(['rejects', 'obstacle_remains']).has(
+          response,
+        )
     }
   }
   async function analysisOwner(client: PoolClient) {
