@@ -236,7 +236,7 @@ it.runIf(enabled)(
     )
     const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
     let body =
-      'Customer rejects A. Seller offered A. Event on 2026-12-01 at 09:00 UTC; payment at 11:00 UTC; signature reported.'
+      'Customer rejects A. Seller offered A. Event on 2026-12-01 at 09:00 UTC; payment at 11:00 UTC; signatures reported at 09:00, 10:00 and 11:00 UTC.'
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
@@ -370,6 +370,9 @@ it.runIf(enabled)(
       ['payment', '2026-12-01T11:00:00Z'],
       ['installation', '2099-01-01T00:00:00Z'],
       ['signature', null],
+      ['signature', '2026-12-01T09:00:00Z'],
+      ['signature', '2026-12-01T10:00:00Z'],
+      ['signature', '2026-12-01T11:00:00Z'],
     ]) {
       await analysis.write({
         ...base,
@@ -380,6 +383,11 @@ it.runIf(enabled)(
       })
     }
     const baseline = await (await POST(request())).json()
+    expect(baseline.groups[0].dimensions['milestone.signature']).toEqual([
+      { state: 'reported', phase: 'unknown', window: 'unknown', leads: 1 },
+      { state: 'reported', phase: 'unknown', window: 'within', leads: 1 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
     expect(
       baseline.groups[0].dimensions['starting_condition.budget'],
     ).toContainEqual({
@@ -436,12 +444,25 @@ it.runIf(enabled)(
       { state: 'reported', phase: 'pre_close', window: 'within', leads: 1 },
       { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
     ])
-    expect(rich.groups[0].dimensions['milestone.signature']).toContainEqual({
-      state: 'reported',
-      phase: 'closing',
-      window: 'unknown',
-      leads: 1,
+    expect(rich.dimensionRoles).toMatchObject({
+      'milestone.signature': 'closing_evidence',
     })
+    expect(rich.groups[0].dimensions['milestone.signature']).toEqual([
+      { state: 'reported', phase: 'closing', window: 'within', leads: 1 },
+      { state: 'reported', phase: 'post_close', window: 'within', leads: 1 },
+      { state: 'reported', phase: 'pre_close', window: 'within', leads: 1 },
+      { state: 'reported', phase: 'unknown', window: 'unknown', leads: 1 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
+    const signatures = (await analysis.read()).facts.filter(
+      (fact) => fact.milestone?.kind === 'signature',
+    )
+    expect(signatures).toHaveLength(4)
+    for (const fact of signatures)
+      expect(fact).toMatchObject({
+        currentlySupported: true,
+        timing: { analyticalRole: 'closing_evidence' },
+      })
     expect(rich.groups[0].dimensions['milestone.installation']).toEqual([
       { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
     ])
@@ -1650,7 +1671,7 @@ it.skipIf(!enabled)(
       timing: { phase: 'pre_close' },
     })
     expect(await find(signature.factId)).toMatchObject({
-      timing: { phase: 'closing' },
+      timing: { phase: 'unknown', analyticalRole: 'closing_evidence' },
       currentMilestoneStatus: 'reported',
     })
     expect(await find(unknown.factId)).toMatchObject({
@@ -1804,6 +1825,11 @@ it.skipIf(!enabled)(
       currentlySupported: false,
       currentMilestoneStatus: 'unknown',
       timing: { phase: 'unknown' },
+    })
+    expect(await find(signature.factId)).toMatchObject({
+      currentlySupported: false,
+      currentMilestoneStatus: 'unknown',
+      timing: { phase: 'unknown', analyticalRole: 'unknown' },
     })
     expect(
       (await analysis.read()).history.find((f) => f.factId === payment.factId),
