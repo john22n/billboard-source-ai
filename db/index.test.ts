@@ -10,6 +10,10 @@ import { user } from './schema'
 
 vi.mock('server-only', () => ({}))
 
+vi.mock('node:timers/promises', () => ({
+  setTimeout: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+}))
+
 const external = vi.hoisted(() => ({
   getOptions: vi.fn(),
   getReadyOptions: vi.fn(),
@@ -69,7 +73,9 @@ beforeEach(() => {
   }))
     vi.stubEnv(key, value)
   external.getOptions.mockResolvedValue({})
-  external.getReadyOptions.mockImplementation(() => external.getOptions())
+  external.getReadyOptions.mockImplementation((options: unknown) =>
+    external.getOptions(options),
+  )
   external.verify.mockResolvedValue({ payload: claims })
 })
 
@@ -231,6 +237,100 @@ it('bounds setup recovery to one retry and allows a later request to recover', a
   const { getDb } = await import(entryPath)
   await expect(getDb()).rejects.toBe(error)
   expect(await getDb()).toBeDefined()
+})
+
+it('recovers six shared initializations from one signing-key timeout within the original deadline', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0)
+  external.token.mockResolvedValue('synthetic-subject')
+  external.verify.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              Object.assign(new Error('keys unavailable'), {
+                code: 'ERR_JWKS_TIMEOUT',
+              }),
+            ),
+          5000,
+        ),
+      ),
+  )
+  external.getOptions.mockImplementationOnce(async () => {
+    await external.authClients[0].retrieveSubjectToken()
+    return {}
+  })
+  const { getDb } = await import(entryPath)
+  const pending = Promise.allSettled(Array.from({ length: 6 }, () => getDb()))
+  await vi.advanceTimersByTimeAsync(5200)
+  const results = await pending
+  expect(results.every((result) => result.status === 'fulfilled')).toBe(true)
+  expect(external.authClients).toHaveLength(1)
+  expect(external.token).toHaveBeenCalledTimes(1)
+  expect(external.verify).toHaveBeenCalledTimes(2)
+  expect(external.verify.mock.calls.map(([token]) => token)).toEqual([
+    'synthetic-subject',
+    'synthetic-subject',
+  ])
+})
+
+it.each(['timeout', 'stall'] as const)(
+  'bounds signing-key recovery after a second %s without an outer retry',
+  async (second) => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    external.token.mockResolvedValue('synthetic-subject')
+    const error = Object.assign(new Error('keys unavailable'), {
+      code: 'ERR_JWKS_TIMEOUT',
+    })
+    external.verify.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          if (second === 'stall' && external.verify.mock.calls.length === 2)
+            return
+          setTimeout(() => reject(error), 4000)
+        }),
+    )
+    external.getOptions.mockImplementationOnce(async () => {
+      await external.authClients[0].retrieveSubjectToken()
+      return {}
+    })
+    const { getDb } = await import(entryPath)
+    let failure: unknown
+    const pending = getDb().catch((error: unknown) => {
+      failure = error
+    })
+    await vi.advanceTimersByTimeAsync(10000)
+    await pending
+    expect(failure).toMatchObject({
+      code: second === 'stall' ? 'ACQUISITION_DEADLINE' : 'ERR_JWKS_TIMEOUT',
+    })
+    expect(external.verify).toHaveBeenCalledTimes(2)
+    expect(external.authClients).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(external.verify).toHaveBeenCalledTimes(2)
+  },
+)
+
+it('does not start a signing-key retry when backoff crosses the refresh deadline', async () => {
+  vi.useFakeTimers()
+  external.token.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => setTimeout(() => resolve('synthetic'), 9900)),
+  )
+  external.verify.mockRejectedValueOnce(
+    Object.assign(new Error('keys unavailable'), { code: 'ERR_JWKS_TIMEOUT' }),
+  )
+  external.getOptions.mockImplementationOnce(async () => {
+    await external.authClients[0].retrieveSubjectToken()
+    return {}
+  })
+  const { getDb } = await import(entryPath)
+  const pending = getDb().catch((error: unknown) => error)
+  await vi.advanceTimersByTimeAsync(10500)
+  expect(await pending).toMatchObject({ code: 'ACQUISITION_DEADLINE' })
+  expect(external.verify).toHaveBeenCalledTimes(1)
 })
 
 it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
