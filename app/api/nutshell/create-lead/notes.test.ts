@@ -221,6 +221,42 @@ const cronRequest = () =>
     headers: { authorization: 'Bearer test-cron-secret' },
   })
 
+test('rechecks delivered notes without replacing originals or delivery provenance', async () => {
+  const source = transcriptFixture()
+  await submitTranscript('Caller: I need a board near Denver.')
+  for (const task of background.tasks.splice(0)) await task()
+  const capture = savedEvidence()
+  const original = (await capture.read(42)).notes[0]
+  const originalText = source.text
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(Date.now() + 86400001)
+  await retryCapture(cronRequest())
+  expect((await capture.read(42)).notes).toHaveLength(1)
+  expect((await capture.read(42)).runs).toHaveLength(2)
+  vi.setSystemTime(Date.now() + 86400001)
+  source.text += '\nCaller: My budget changed.'
+  await retryCapture(cronRequest())
+  const revised = await capture.read(42)
+  expect(revised.notes).toHaveLength(2)
+  expect(revised.notes[0].id).toBe(original.id)
+  expect(await capture.noteOriginal(42, original.id)).toMatchObject({
+    note: originalText,
+  })
+  expect(revised.notes[1].contentKind).toBe('unknown')
+  expect(await capture.coverage(42)).toMatchObject({
+    expectedSources: {
+      transcriptNote: { deliveryState: 'verified', retained: true },
+    },
+    notes: {
+      counts: { uniqueSources: 1, versions: 2, attempts: 3 },
+      needsInvestigation: true,
+      sources: [
+        { state: 'source_changed', lastSuccessfulAt: new Date().toISOString() },
+      ],
+    },
+  })
+})
+
 test('omits prompt echoes while preserving spoken billboard terms in the Nutshell note', async () => {
   const source = transcriptFixture()
   const glossary =
