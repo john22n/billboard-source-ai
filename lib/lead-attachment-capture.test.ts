@@ -134,6 +134,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   await pool?.end()
   if (started)
     execFileSync('pg_ctl', ['-D', directory, '-m', 'fast', '-w', 'stop'], {
@@ -178,9 +179,24 @@ it.skipIf(!enabled)(
       keyRecoveryRotation: 'https://example.test/approvals/keys',
     }
     vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
+    session.role = null
+    expect(
+      (await GET(new Request('http://example.test'), context)).status,
+    ).toBe(403)
     session.role = 'user'
     expect((await POST(request(unknown), context)).status).toBe(403)
+    expect(
+      (await GET(new Request('http://example.test'), context)).status,
+    ).toBe(403)
     session.role = 'admin'
+    expect(
+      (await POST(request(unknown), { params: Promise.resolve({ id: '999' }) }))
+        .status,
+    ).toBe(404)
+    expect(
+      (await POST(request(unknown), { params: Promise.resolve({ id: '0' }) }))
+        .status,
+    ).toBe(400)
     const created = await POST(request(unknown), context)
     expect(created.status).toBe(201)
     const first = await created.json()
@@ -222,6 +238,253 @@ it.skipIf(!enabled)(
       'SELECT encrypted_content FROM lead_analysis_revisions',
     )
     expect(JSON.stringify(stored.rows)).not.toContain('Budget unknown')
+
+    // Contradictory synthetic email revisions remain individually addressable.
+    let text = 'Customer: budget is 1000. Seller: I can offer board A.'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [
+            {
+              id: '201-emails',
+              body: text,
+              sentTime: 1796119200,
+              links: { files: [] },
+            },
+          ],
+          files: [],
+        }),
+      ),
+    )
+    const capture = await importer()
+    await capture.capture(scope)
+    const original = (await capture.read(101)).emails[0]
+    const ref = {
+      kind: 'email',
+      versionId: original.id,
+      field: 'body',
+      start: 0,
+      end: 25,
+      passage: 'Customer: budget is 1000.',
+    }
+    ref.end = ref.passage.length
+    const supported = {
+      ...unknown,
+      knowledge: 'supported',
+      claimantRole: 'customer',
+      statement: 'Customer reports budget 1000',
+      references: [ref],
+    }
+    const supportedResponse = await POST(request(supported), context)
+    expect(supportedResponse.status).toBe(201)
+    const supportedFact = (await supportedResponse.json()).fact
+    expect(supportedFact.references[0]).toMatchObject({
+      sourceId: '201-emails',
+      sourceTime: '2026-12-01T10:00:00.000Z',
+      attribution: 'text_identity_verified_not_semantically_verified',
+    })
+    const currentRead = await (
+      await GET(new Request('http://example.test'), context)
+    ).json()
+    expect(
+      currentRead.facts.find(
+        (f: { factId: string }) => f.factId === supportedFact.factId,
+      ).currentlySupported,
+    ).toBe(true)
+    text = 'Customer: budget is now 500.'
+    await capture.capture(scope)
+    expect((await capture.emailOriginal(101, original.id)).body).toBe(
+      'Customer: budget is 1000. Seller: I can offer board A.',
+    )
+    for (const invalid of [
+      { ...supported, reviewerId: 'forged-admin' },
+      { ...supported, reviewStatus: 'unreviewed' },
+      { ...supported, references: [] },
+      {
+        ...supported,
+        references: [{ ...ref, passage: 'Customer accepts board A.' }],
+      },
+      { ...supported, references: [{ ...ref, end: ref.end + 1 }] },
+      { ...supported, references: [{ ...ref, kind: 'pdf' }] },
+      { ...supported, references: [{ ...ref, field: 'note' }] },
+      { ...supported, dimension: 'action' },
+    ])
+      expect((await POST(request(invalid), context)).status).toBe(400)
+    const otherLead = { params: Promise.resolve({ id: '102' }) }
+    expect((await POST(request(supported), otherLead)).status).toBe(400)
+    expect(
+      (
+        await POST(
+          request({
+            ...unknown,
+            factId: first.fact.factId,
+            expectedRevisionId: first.fact.revisionId,
+          }),
+          otherLead,
+        )
+      ).status,
+    ).toBe(409)
+    expect(
+      (
+        await POST(
+          request({ ...supported, evidenceBasis: 'document_content' }),
+          context,
+        )
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await POST(
+          request({
+            ...unknown,
+            evidenceBasis: 'document_content',
+            statement: 'Contract contents unknown: PDF not parsed',
+          }),
+          context,
+        )
+      ).status,
+    ).toBe(201)
+    await capture.capture({
+      ...scope,
+      emails: [{ ...scope.emails[0], decision: 'uncertain' }],
+    })
+    expect((await POST(request(supported), context)).status).toBe(400)
+    const afterConflict = await (
+      await GET(new Request('http://example.test'), context)
+    ).json()
+    expect(
+      afterConflict.facts.find(
+        (f: { factId: string }) => f.factId === supportedFact.factId,
+      ).currentlySupported,
+    ).toBe(false)
+    expect(
+      afterConflict.history.find(
+        (f: { revisionId: string }) =>
+          f.revisionId === supportedFact.revisionId,
+      ).statement,
+    ).toBe('Customer reports budget 1000')
+    const noteText = 'Seller: I will check board A.'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('/api/v1/json')
+          ? Response.json({
+              result: {
+                id: 101,
+                notes: [
+                  {
+                    id: 401,
+                    entityType: 'Notes',
+                    note: noteText,
+                    lead: { id: 101 },
+                  },
+                ],
+              },
+            })
+          : Response.json({
+              meta: { instanceId: 'synthetic-account' },
+              leads: [{ id: '101-leads' }],
+            }),
+      ),
+    )
+    await capture.capture({
+      leadId: 101,
+      notes: [
+        {
+          noteId: 401,
+          decision: 'confirmed',
+          reviewer: 'synthetic-reviewer',
+          reason: 'Synthetic lead association reviewed',
+          reviewedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    })
+    const noteVersion = (await capture.read(101)).notes[0]
+    const action = await POST(
+      request({
+        ...supported,
+        category: 'salesperson_action',
+        dimension: 'action',
+        claimantRole: 'salesperson',
+        location: 'board A',
+        offer: 'offer A',
+        statement: 'Seller offered to check board A; acceptance unknown',
+        references: [
+          {
+            kind: 'note',
+            versionId: noteVersion.id,
+            field: 'note',
+            start: 0,
+            end: noteText.length,
+            passage: noteText,
+          },
+        ],
+      }),
+      context,
+    )
+    expect(action.status).toBe(201)
+    expect((await action.json()).fact.references[0].sourceTime).toBeNull()
+    const latestUnknown = (await revised.json()).fact
+    const concurrent = await Promise.all(
+      [1, 2].map(() =>
+        POST(
+          request({
+            ...unknown,
+            factId: latestUnknown.factId,
+            expectedRevisionId: latestUnknown.revisionId,
+          }),
+          context,
+        ),
+      ),
+    )
+    expect(concurrent.map((response) => response.status).sort()).toEqual([
+      201, 409,
+    ])
+    await pool.query(
+      "UPDATE lead_records SET account_id='wrong-account' WHERE nutshell_lead_id=101",
+    )
+    expect(
+      (await GET(new Request('http://example.test'), context)).status,
+    ).toBe(503)
+    await pool.query(
+      "UPDATE lead_records SET account_id='synthetic-account' WHERE nutshell_lead_id=101",
+    )
+    const saved = await pool.query(
+      'SELECT encrypted_content FROM lead_analysis_revisions WHERE id=$1',
+      [first.fact.revisionId],
+    )
+    await pool.query(
+      "UPDATE lead_analysis_revisions SET encrypted_content='corrupt' WHERE id=$1",
+      [first.fact.revisionId],
+    )
+    expect(
+      (await GET(new Request('http://example.test'), context)).status,
+    ).toBe(503)
+    await pool.query(
+      'UPDATE lead_analysis_revisions SET encrypted_content=$1 WHERE id=$2',
+      [saved.rows[0].encrypted_content, first.fact.revisionId],
+    )
+    expect((await capture.analysisGate(101, 'future-contract')).available).toBe(
+      false,
+    )
+    for (const invalidApproval of [
+      { ...approval, capacity: '' },
+      { ...approval, retentionPolicy: 'not-a-reference' },
+      { ...approval, permittedReaders: undefined },
+      { ...approval, deletionHandling: undefined },
+      { ...approval, keyRecoveryRotation: undefined },
+      { ...approval, accountId: 'another-account' },
+    ]) {
+      vi.stubEnv(
+        'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
+        JSON.stringify(invalidApproval),
+      )
+      expect(
+        (await GET(new Request('http://example.test'), context)).status,
+      ).toBe(503)
+    }
     vi.unstubAllEnvs()
   },
 )

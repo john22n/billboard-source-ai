@@ -139,6 +139,28 @@ export const leadDocumentAttachments = pgTable(
 
 // Original notes can contain a transcript, a summary, or both. Never overwrite
 // their text with extracted dialogue or infer authorship from the note's owner.
+// Derived revisions hold no duplicate original body; passages and interpretations
+// are sensitive and live inside the authenticated encryption envelope.
+export const leadAnalysisRevisions = pgTable(
+  'lead_analysis_revisions',
+  {
+    id: uuid('id').primaryKey(),
+    leadId: uuid('lead_id')
+      .notNull()
+      .references(() => leadRecords.id, { onDelete: 'cascade' }),
+    factId: uuid('fact_id').notNull(),
+    revision: integer('revision').notNull(),
+    encryptedContent: text('encrypted_content').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    unique('lead_analysis_fact_revision_unique').on(t.factId, t.revision),
+    check('lead_analysis_revision_positive', sql`${t.revision} > 0`),
+  ],
+)
+
 export const leadNoteVersions = pgTable(
   'lead_note_versions',
   {

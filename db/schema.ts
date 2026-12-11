@@ -668,4 +668,5 @@ export {
   leadDocumentAttachments,
   leadNoteVersions,
   leadEmailVersions,
+  leadAnalysisRevisions,
 } from './attachment-schema'
