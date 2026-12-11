@@ -1172,7 +1172,11 @@ export function createAttachmentCapture(options: {
   }
   /** Server capability: HTTP callers must additionally enforce an admin session. */
   async function analysisGate(id: number, requiredContractVersion: string) {
-    return evidenceAnalysisGate(await coverage(id), requiredContractVersion)
+    return evidenceAnalysisGate(
+      await coverage(id),
+      requiredContractVersion,
+      accountId,
+    )
   }
   return {
     capture,

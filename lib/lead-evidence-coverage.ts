@@ -1,6 +1,7 @@
 import type { NutshellLeadCache, leadTrackingState } from '@/db/schema'
 import type { createAttachmentCapture } from './lead-attachment-capture'
 import { z } from 'zod'
+import { analysisApproval } from './lead-analysis-approval'
 
 const coverageContractVersion = 'lead-evidence-coverage-v1'
 
@@ -8,18 +9,23 @@ const coverageContractVersion = 'lead-evidence-coverage-v1'
 export function evidenceAnalysisGate(
   coverage: ReturnType<typeof buildEvidenceCoverage>,
   requiredContractVersion: string,
+  accountId = '',
 ) {
+  const approval = analysisApproval(accountId)
   return {
-    available: false,
+    available:
+      !!approval && requiredContractVersion === coverage.contractVersion,
     contractAccepted: requiredContractVersion === coverage.contractVersion,
     individualInspectionAvailable: true,
-    outstandingGates: [
-      'production_coverage_capacity_assessment',
-      'retention_duration_approval',
-      'permitted_readers_approval',
-      'deletion_handling_approval',
-      'encryption_key_recovery_rotation_approval',
-    ],
+    outstandingGates: approval
+      ? []
+      : [
+          'production_coverage_capacity_assessment',
+          'retention_duration_approval',
+          'permitted_readers_approval',
+          'deletion_handling_approval',
+          'encryption_key_recovery_rotation_approval',
+        ],
     comparisonRequirement: 'disclose_or_exclude_gaps_for_stated_question',
     coverage,
   }
