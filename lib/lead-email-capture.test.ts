@@ -692,6 +692,56 @@ test('cron drains multiple due leads and continues past an upstream failure', as
   expect(await response.json()).toMatchObject({ processed: 3, failed: 1 })
 })
 
+test('coverage distinguishes failed discovery from a successful empty provider-visible sweep', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (701, now())',
+  )
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    credentials: 'synthetic',
+    allowedLeadIds: [701],
+  })
+  expect((await reader.coverage(701)).emails.discovery.state).toBe(
+    'never_checked',
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(null, { status: 503 })),
+  )
+  await expect(processEmailCapture(701)).rejects.toThrow()
+  const failed = await reader.coverage(701)
+  expect(failed.emails.discovery.state).toBe('attempted_without_success')
+  expect(failed.emails.discovery.sweepCompletedAt).toBeNull()
+  expect(failed.emails.consecutiveWorkerAttempts).toBe(1)
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', '"2020-01-01T00:00:00Z"') WHERE nutshell_lead_id = 701`,
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url.includes('/rest/leads/')
+        ? Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            leads: [{ id: '701-leads' }],
+          })
+        : Response.json({ result: [] }),
+    ),
+  )
+  await processEmailCapture(701)
+  const empty = await reader.coverage(701)
+  expect(empty.emails.discovery).toMatchObject({
+    state: 'checked_empty',
+    completeMailbox: false,
+    observedEmailCount: 0,
+  })
+  expect(empty.emails.discovery.sweepCompletedAt).toEqual(expect.any(String))
+  expect(empty.emails.counts).toMatchObject({ uniqueSources: 0, versions: 0 })
+  expect(empty.emails.checks.freshness).toBe('fresh')
+})
+
 test('backs off on upstream failure and refuses mismatched Nutshell account', async () => {
   const { processEmailCapture } = await import(workerEntry)
   await pool.query(

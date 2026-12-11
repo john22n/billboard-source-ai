@@ -8,7 +8,8 @@ import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { and, asc, eq, ne, isNotNull } from 'drizzle-orm'
 import { z } from 'zod'
-import { nutshellLeads } from '@/db/schema'
+import { nutshellLeads, leadTrackingState } from '@/db/schema'
+import { buildEvidenceCoverage } from './lead-evidence-coverage'
 import {
   leadRecords,
   leadCaptureRuns,
@@ -1035,9 +1036,76 @@ export function createAttachmentCapture(options: {
       throw new Error('Email integrity failure')
     return emailContentSchema.parse(JSON.parse(bytes.toString('utf8')))
   }
+  async function coverage(id: number) {
+    await authorize(id)
+    const [owner] = await db
+      .select()
+      .from(leadRecords)
+      .where(eq(leadRecords.nutshellLeadId, id))
+    if (
+      owner &&
+      (owner.accountId !== accountId || owner.provider !== 'nutshell')
+    )
+      throw new Error('Lead account mismatch')
+    const [provenance] = await db
+      .select()
+      .from(nutshellLeads)
+      .where(eq(nutshellLeads.nutshellLeadId, id))
+    const [outcome] = await db
+      .select()
+      .from(leadTrackingState)
+      .where(eq(leadTrackingState.leadId, id))
+    const evidence = await read(id)
+    return buildEvidenceCoverage(
+      provenance,
+      evidence,
+      outcome,
+      new Date(),
+      await emailBodyAvailability(id, evidence),
+    )
+  }
+  async function emailBodyAvailability(
+    id: number,
+    evidence: Awaited<ReturnType<typeof read>>,
+  ) {
+    const latestEmails = new Map(
+      evidence.emails.map((email) => [email.emailId, email]),
+    )
+    const byVersion = new Map(evidence.emails.map((email) => [email.id, email]))
+    for (const run of evidence.runs) {
+      const entries = z
+        .array(z.object({ emailVersionId: z.string().optional() }))
+        .parse(run.manifest)
+      for (const entry of entries) {
+        const version = entry.emailVersionId
+          ? byVersion.get(entry.emailVersionId)
+          : undefined
+        if (version) latestEmails.set(version.emailId, version)
+      }
+    }
+    const bodies = new Map<string, 'missing' | 'empty' | 'nonempty'>()
+    for (const [emailId, version] of latestEmails) {
+      // Legacy originals have no empty-body metadata column. Reduce decrypted
+      // content to availability here; never return headers, addresses or text.
+      const content = await emailOriginal(id, version.id)
+      const available = [content.body, content.bodyHtml].filter(
+        (value) => value !== null,
+      )
+      bodies.set(
+        emailId,
+        available.length === 0
+          ? 'missing'
+          : available.every((value) => value === '')
+            ? 'empty'
+            : 'nonempty',
+      )
+    }
+    return bodies
+  }
   return {
     capture,
     read,
+    coverage,
     original,
     noteOriginal,
     emailOriginal,
