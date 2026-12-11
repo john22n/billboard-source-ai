@@ -9,7 +9,10 @@ import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { and, asc, eq, ne, isNotNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { nutshellLeads, leadTrackingState } from '@/db/schema'
-import { buildEvidenceCoverage } from './lead-evidence-coverage'
+import {
+  buildEvidenceCoverage,
+  evidenceAnalysisGate,
+} from './lead-evidence-coverage'
 import {
   leadRecords,
   leadCaptureRuns,
@@ -1167,10 +1170,15 @@ export function createAttachmentCapture(options: {
     }
     return bodies
   }
+  /** Server capability: HTTP callers must additionally enforce an admin session. */
+  async function analysisGate(id: number, requiredContractVersion: string) {
+    return evidenceAnalysisGate(await coverage(id), requiredContractVersion)
+  }
   return {
     capture,
     read,
     coverage,
+    analysisGate,
     original,
     noteOriginal,
     emailOriginal,
