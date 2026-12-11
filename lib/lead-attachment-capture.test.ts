@@ -139,6 +139,42 @@ afterAll(async () => {
 })
 
 it.skipIf(!enabled)(
+  'gates analysis on the coverage version and unapproved release without bypassing lead authorization',
+  async () => {
+    const capture = await importer([101, 999])
+    const gate = Reflect.get(capture, 'analysisGate')
+    const result = await gate(101, 'lead-evidence-coverage-v1')
+    expect(result.coverage.contractVersion).toBe('lead-evidence-coverage-v1')
+    expect(result).toMatchObject({
+      available: false,
+      contractAccepted: true,
+      individualInspectionAvailable: true,
+      outstandingGates: [
+        'production_coverage_capacity_assessment',
+        'retention_duration_approval',
+        'permitted_readers_approval',
+        'deletion_handling_approval',
+        'encryption_key_recovery_rotation_approval',
+      ],
+    })
+    expect(result.coverage.limitations.length).toBeGreaterThan(0)
+    expect(await gate(101, 'unknown-version')).toMatchObject({
+      available: false,
+      contractAccepted: false,
+    })
+    await expect(gate(102, 'lead-evidence-coverage-v1')).rejects.toThrow(
+      'Lead access denied',
+    )
+    await expect(gate(999, 'lead-evidence-coverage-v1')).rejects.toThrow(
+      'Lead was not created by this platform',
+    )
+    expect(
+      (await pool.query('SELECT count(*) FROM lead_records')).rows[0].count,
+    ).toBe('0')
+  },
+)
+
+it.skipIf(!enabled)(
   'reports never checked separately from a checked-empty provider-visible sweep without enrolling history',
   async () => {
     const capture = await importer([101, 999])
