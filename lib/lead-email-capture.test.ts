@@ -407,6 +407,250 @@ test('captures full platform email exchanges from webhook post-response work, is
   })
 })
 
+test('rechecks edits, access loss, explicit deletion and changed associations without losing originals', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (502, now())',
+  )
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    credentials: 'synthetic',
+    allowedLeadIds: [502],
+  })
+  let mode = 'initial'
+  let emailReads = 0
+  const revisedPdf = Buffer.from(
+    '%PDF-1.4\nRevised synthetic proposal\n%%EOF\n',
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/502-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '502-leads' }],
+        })
+      if (url.endsWith('/json'))
+        return Response.json({
+          result: [
+            {
+              id: 7011,
+              entityType: 'Emails',
+              leads: mode === 'shared' ? [502, 999] : [502],
+            },
+          ],
+        })
+      if (url.endsWith('-files'))
+        return new Response(mode === 'initial' ? samplePdf : revisedPdf, {
+          headers: { 'content-type': 'application/pdf' },
+        })
+      emailReads++
+      const accessStatus = new Map([
+        ['denied', 403],
+        ['not-found', 404],
+      ]).get(mode)
+      if (accessStatus) return new Response(null, { status: accessStatus })
+      const detail = restEmail(7011, {
+        subject: 'Proposal',
+        body: mode === 'initial' ? 'Original terms' : 'Revised terms',
+        from: ['rep@example.test'],
+        to: ['buyer@example.test'],
+        withPdf: true,
+      })
+      return Response.json(
+        mode === 'deleted'
+          ? {
+              ...detail,
+              emails: [{ ...detail.emails[0], deletedTime: 1796320100 }],
+              files: [{ ...detail.files[0], deletedTime: 1796320100 }],
+            }
+          : detail,
+      )
+    }),
+  )
+  async function sweep(next: string) {
+    mode = next
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+    )
+    return processEmailCapture(502)
+  }
+  await processEmailCapture(502)
+  const initial = await reader.read(502)
+  await sweep('edited')
+  const edited = await reader.read(502)
+  expect(edited.emails).toHaveLength(2)
+  expect(edited.attachments).toHaveLength(2)
+  expect(edited.emails[0]).toEqual(initial.emails[0])
+  expect(await reader.emailOriginal(502, initial.emails[0].id)).toMatchObject({
+    body: 'Original terms',
+  })
+  expect(
+    await reader.original(502, initial.attachments[0].documentId!),
+  ).toEqual(samplePdf)
+  expect(await reader.original(502, edited.attachments[1].documentId!)).toEqual(
+    revisedPdf,
+  )
+  const checked = (await reader.coverage(502)).emails.sources[0]
+  expect(checked.lastSuccessfulAt).toEqual(expect.any(String))
+  expect(edited.runs.at(-1)!.manifest).toEqual([
+    expect.objectContaining({
+      attemptedAt: checked.lastAttemptedAt,
+      checkedAt: checked.lastSuccessfulAt,
+      files: [
+        expect.objectContaining({
+          attemptedAt: expect.any(String),
+          checkedAt: expect.any(String),
+        }),
+      ],
+    }),
+  ])
+  for (const failure of ['denied', 'not-found']) {
+    await sweep(failure)
+    const report = await reader.coverage(502)
+    expect(report.emails.sources[0]).toMatchObject({
+      state: 'inaccessible',
+      retained: true,
+      versions: 2,
+      lastSuccessfulAt: checked.lastSuccessfulAt,
+    })
+    expect(report.emails.counts).toMatchObject({ deleted: 0, inaccessible: 1 })
+  }
+  await sweep('deleted')
+  const deleted = await reader.coverage(502)
+  expect(deleted.emails.sources[0]).toMatchObject({
+    state: 'deleted',
+    retained: true,
+    versions: 3,
+  })
+  expect(deleted.attachments.sources[0]).toMatchObject({
+    state: 'deleted',
+    retained: true,
+  })
+  expect(deleted.emails.counts.deleted).toBe(1)
+  const readsBeforeShared = emailReads
+  await sweep('shared')
+  expect(emailReads).toBe(readsBeforeShared)
+  expect((await reader.coverage(502)).emails.sources[0].state).toBe('ambiguous')
+  expect((await reader.coverage(502)).attachments.sources[0].state).toBe(
+    'ambiguous',
+  )
+  await sweep('recovered')
+  const recovered = await reader.coverage(502)
+  expect(recovered.emails.sources[0]).toMatchObject({
+    state: 'retained',
+    versions: 3,
+    attempts: 7,
+  })
+  expect(recovered.attachments.sources[0]).toMatchObject({
+    state: 'retained',
+    versions: 3,
+  })
+  expect((await reader.read(502)).emails[0]).toEqual(initial.emails[0])
+})
+
+test('reserves new-source capacity before bounded rechecks and resumes interrupted rechecks', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (503, now())',
+  )
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    credentials: 'synthetic',
+    allowedLeadIds: [503],
+  })
+  let count = 20
+  let interrupt = false
+  const controller = new AbortController()
+  const reads: number[] = []
+  let timelineReads = 0
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/503-leads'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          leads: [{ id: '503-leads' }],
+        })
+      if (url.endsWith('/json')) {
+        timelineReads++
+        return Response.json({
+          result: Array.from({ length: count }, (_, i) => ({
+            id: 7100 + i,
+            entityType: 'Emails',
+            leads: [503],
+          })),
+        })
+      }
+      const id = Number(url.match(/\/(\d+)-emails$/)?.[1])
+      reads.push(id)
+      if (interrupt && id === 7101) {
+        controller.abort()
+        throw controller.signal.reason
+      }
+      return Response.json(
+        restEmail(id, {
+          subject: 'Synthetic',
+          body: 'Exact original',
+          from: ['rep@example.test'],
+          to: ['buyer@example.test'],
+        }),
+      )
+    }),
+  )
+  async function due() {
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+    )
+    reads.length = 0
+  }
+  await processEmailCapture(503)
+  const original = await reader.read(503)
+  count = 40
+  await due()
+  interrupt = true
+  await expect(processEmailCapture(503, controller.signal)).rejects.toThrow()
+  // Fifteen new messages are retained before any old source spends the budget.
+  expect(reads).toEqual([
+    ...Array.from({ length: 15 }, (_, i) => 7120 + i),
+    7100,
+    7101,
+  ])
+  interrupt = false
+  await due()
+  await processEmailCapture(503)
+  expect(timelineReads).toBe(2)
+  expect(reads).toEqual([
+    ...Array.from({ length: 5 }, (_, i) => 7135 + i),
+    7101,
+    7102,
+    7103,
+    7104,
+    7105,
+  ])
+  for (let slice = 0; slice < 3; slice++) {
+    await due()
+    await processEmailCapture(503)
+    expect(reads.length).toBeLessThanOrEqual(5)
+  }
+  const report = await reader.coverage(503)
+  expect(report.emails.counts).toMatchObject({
+    uniqueSources: 40,
+    versions: 40,
+  })
+  expect(report.emails.discovery).toMatchObject({
+    paginationComplete: true,
+    observedEmailCount: 40,
+  })
+  expect((await reader.read(503)).emails.slice(0, 20)).toEqual(original.emails)
+})
+
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
   const { processEmailCapture } = await import(workerEntry)
   const closedOld = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000)

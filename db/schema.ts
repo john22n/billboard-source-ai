@@ -187,6 +187,8 @@ export const nutshellLeads = pgTable(
       runId?: string
       lastError?: string
       scan?: {
+        // Successes since this sweep began suppress interrupted duplicate reads.
+        startedAt?: string
         nextPage: number
         pending: {
           emailId: string

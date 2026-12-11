@@ -23,8 +23,19 @@ const entrySchema = z.object({
   state: z.string(),
   failure: z.string().optional(),
   contentState: z.string().optional(),
+  attemptedAt: z.string().optional(),
+  checkedAt: z.string().optional(),
+  sourceDeletedAt: z.string().nullable().optional(),
   files: z
-    .array(z.object({ fileId: z.string(), state: z.string() }))
+    .array(
+      z.object({
+        fileId: z.string(),
+        state: z.string(),
+        attemptedAt: z.string().optional(),
+        checkedAt: z.string().optional(),
+        sourceDeletedAt: z.string().nullable().optional(),
+      }),
+    )
     .optional(),
 })
 
@@ -32,7 +43,8 @@ function state(value: string) {
   if (['captured', 'completed'].includes(value)) return 'retained'
   if (['uncertain', 'association_conflict'].includes(value)) return 'ambiguous'
   if (['missing', 'unavailable'].includes(value)) return 'missing'
-  if (['inaccessible', 'unsupported', 'rejected'].includes(value)) return value
+  if (['inaccessible', 'unsupported', 'rejected', 'deleted'].includes(value))
+    return value
   return 'unknown'
 }
 
@@ -56,8 +68,11 @@ function observations(entry: z.infer<typeof entrySchema>, category: Category) {
       ? [
           {
             id: entry.emailId,
-            state:
-              entry.contentState === 'missing'
+            attemptedAt: entry.attemptedAt,
+            checkedAt: entry.checkedAt,
+            state: entry.sourceDeletedAt
+              ? 'deleted'
+              : entry.contentState === 'missing'
                 ? 'missing'
                 : (entry.failure ?? entry.state),
           },
@@ -65,7 +80,9 @@ function observations(entry: z.infer<typeof entrySchema>, category: Category) {
       : []
   return (entry.files ?? []).map((file) => ({
     id: `${entry.emailId}/${file.fileId}`,
-    state: file.state,
+    state: file.sourceDeletedAt ? 'deleted' : file.state,
+    attemptedAt: file.attemptedAt,
+    checkedAt: file.checkedAt,
   }))
 }
 
@@ -77,8 +94,12 @@ function sourceChecks(evidence: Evidence, category: Category) {
       .flatMap((entry) =>
         observations(entry, category).map((observation) => ({
           ...observation,
-          startedAt: run.startedAt,
-          endedAt: run.endedAt,
+          startedAt:
+            ('attemptedAt' in observation ? observation.attemptedAt : null) ??
+            run.startedAt,
+          endedAt:
+            ('checkedAt' in observation ? observation.checkedAt : null) ??
+            (state(observation.state) === 'retained' ? run.endedAt : null),
         })),
       ),
   )
@@ -119,8 +140,7 @@ function sources(
     source.attempts++
     source.state = state(observation.state)
     source.lastAttemptedAt = observation.startedAt
-    if (source.state === 'retained')
-      source.lastSuccessfulAt = observation.endedAt
+    if (observation.endedAt) source.lastSuccessfulAt = observation.endedAt
   }
   for (const reference of pending) {
     const source = get(reference.emailId)
@@ -150,6 +170,7 @@ function categoryReport(
       retained: rows.filter((row) => row.retained).length,
       missing: rows.filter((row) => row.state === 'missing').length,
       inaccessible: rows.filter((row) => row.state === 'inaccessible').length,
+      deleted: rows.filter((row) => row.state === 'deleted').length,
       unsupported: rows.filter((row) => row.state === 'unsupported').length,
       ambiguous: rows.filter((row) => row.state === 'ambiguous').length,
       unknown: rows.filter((row) => row.state === 'unknown').length,
@@ -172,7 +193,7 @@ function categoryReport(
       ['missing', 'inaccessible', 'unknown'].includes(row.state),
     ),
     needsInvestigation: rows.some((row) =>
-      ['ambiguous', 'unsupported', 'unknown'].includes(row.state),
+      ['ambiguous', 'unsupported', 'unknown', 'deleted'].includes(row.state),
     ),
   }
 }
@@ -286,8 +307,20 @@ function emailReport(
     now,
     emailCadenceMs,
   )
+  const ambiguousParents = new Set(
+    emails.sources
+      .filter((source) => source.state === 'ambiguous')
+      .map((source) => source.sourceId),
+  )
   const attachments = categoryReport(
-    sources(evidence, 'attachments', bodies),
+    sources(evidence, 'attachments', bodies).map((source) => ({
+      ...source,
+      // Historical bytes remain retained, but cannot establish current ownership.
+      // Do not manufacture an attachment fetch or check timestamp for this gap.
+      state: ambiguousParents.has(source.sourceId.split('/')[0])
+        ? 'ambiguous'
+        : source.state,
+    })),
     email.nextAttemptAt,
     now,
     emailCadenceMs,

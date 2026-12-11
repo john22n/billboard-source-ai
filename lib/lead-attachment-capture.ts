@@ -161,6 +161,9 @@ type ManifestEntry = {
   emailId?: string
   emailVersionId?: string
   contentState?: string
+  attemptedAt?: string
+  checkedAt?: string
+  sourceDeletedAt?: string | null
   noteId?: number
   noteVersionId?: string
   versionHash?: string
@@ -170,6 +173,8 @@ type ManifestEntry = {
     ReturnType<typeof fileMetadata> & {
       observedAt: string
       state: string
+      attemptedAt?: string
+      checkedAt?: string
       attachmentId?: string
       versionHash?: string
     }
@@ -440,7 +445,15 @@ export function createAttachmentCapture(options: {
             eq(leadDocumentAttachments.versionHash, versionHash),
           ),
         )
-      return { state, attachmentId: attachment.id, versionHash }
+      return {
+        state,
+        attachmentId: attachment.id,
+        versionHash,
+        checkedAt:
+          state === 'captured' || file.deletedTime != null
+            ? new Date().toISOString()
+            : undefined,
+      }
     })
   }
   async function readEmail(emailId: string) {
@@ -531,7 +544,13 @@ export function createAttachmentCapture(options: {
           eq(leadEmailVersions.versionHash, versionHash),
         ),
       )
-    return { emailVersionId: version.id, versionHash, contentState }
+    return {
+      emailVersionId: version.id,
+      versionHash,
+      contentState,
+      checkedAt: new Date().toISOString(),
+      sourceDeletedAt: metadata.sourceDeletedAt?.toISOString() ?? null,
+    }
   }
   async function listNotes(crmLeadId: number) {
     // RPC does not expose the account ID. Verify the same credential's REST
@@ -671,6 +690,7 @@ export function createAttachmentCapture(options: {
         const entry: ManifestEntry = {
           emailId: source.emailId,
           state: source.decision === 'confirmed' ? 'listing' : source.decision,
+          attemptedAt: new Date().toISOString(),
         }
         manifest.push(entry)
         await save()
@@ -738,6 +758,8 @@ export function createAttachmentCapture(options: {
         await save()
         for (let i = 0; i < files.length; i++) {
           options.signal?.throwIfAborted()
+          entry.files[i].attemptedAt = new Date().toISOString()
+          await save()
           const result = await storeFile(
             database,
             record.id,
