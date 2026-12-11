@@ -257,6 +257,37 @@ test('rechecks delivered notes without replacing originals or delivery provenanc
   })
 })
 
+test.each([
+  ['Caller: I need a board.', 'single_label_observed', 1],
+  ['I need a board. Can you help?', 'no_recognized_labels', 0],
+  ['Caller: I need a board.\nRep: I can help.', 'multiple_labels_observed', 2],
+] as const)(
+  'reports conservative quality for %s',
+  async (transcript, limitation, labels) => {
+    transcriptFixture()
+    await submitTranscript(transcript)
+    for (const task of background.tasks.splice(0)) await task()
+    const capture = savedEvidence()
+    const version = (await capture.read(42)).notes[0]
+    expect(await capture.coverage(42)).toMatchObject({
+      notes: {
+        sources: [
+          {
+            quality: {
+              noteVersionId: version.id,
+              method: 'recognized-line-labels-v1',
+              limitation,
+              distinctLabels: labels,
+              completeness: 'unknown',
+              speakerIdentities: 'unknown',
+            },
+          },
+        ],
+      },
+    })
+  },
+)
+
 test('omits prompt echoes while preserving spoken billboard terms in the Nutshell note', async () => {
   const source = transcriptFixture()
   const glossary =
