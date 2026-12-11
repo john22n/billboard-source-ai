@@ -5,8 +5,10 @@ import { homedir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { z } from 'zod'
+import { verifyProductionPromotion } from './verify-production-promotion.mjs'
 
 const owner = 'amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const runtime = 'vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
@@ -146,12 +148,7 @@ export async function migrateProductionSchema(client) {
   }
 }
 
-async function approveRollout() {
-  const args = process.argv.slice(2)
-  assert(
-    args.length === 3 && args[0] === '--apply' && args[1] === '--approval',
-    'No changes made. Requires --apply --approval <reviewed-approval.json>',
-  )
+function validateApproval(raw) {
   const reference = z.string().trim().min(1)
   const parsed = z
     .object({
@@ -162,11 +159,42 @@ async function approveRollout() {
       rollbackPlan: reference,
     })
     .strict()
-    .safeParse(JSON.parse(readFileSync(args[2], 'utf8')))
+    .safeParse(JSON.parse(raw))
   assert(
     parsed.success,
     'Invalid approval: reviewed commit, approver, backup, restore evidence and rollback plan are required',
   )
+  return parsed.data
+}
+
+function readCliApproval() {
+  const args = process.argv.slice(2)
+  assert(
+    args.length === 3 && args[0] === '--apply' && args[1] === '--approval',
+    'No changes made. Requires --apply --approval <reviewed-approval.json>',
+  )
+  return validateApproval(readFileSync(args[2], 'utf8'))
+}
+
+async function readGithubApproval() {
+  const candidate = await verifyProductionPromotion()
+  assert(
+    process.env.PROD_SCHEMA_APPROVAL,
+    'Production release approval is missing',
+  )
+  const approval = validateApproval(process.env.PROD_SCHEMA_APPROVAL)
+  assert.equal(
+    approval.releaseCommit,
+    candidate.releaseCommit,
+    'Release approval does not match verified CI source SHA',
+  )
+  return approval
+}
+
+async function approveRollout(githubRelease) {
+  const approval = githubRelease
+    ? await readGithubApproval()
+    : readCliApproval()
   const cwd = fileURLToPath(new URL('..', import.meta.url))
   const assertCheckout = () => {
     assert.equal(
@@ -174,7 +202,7 @@ async function approveRollout() {
         cwd,
         encoding: 'utf8',
       }).trim(),
-      parsed.data.releaseCommit,
+      approval.releaseCommit,
       'Checkout differs from reviewed commit',
     )
     assert.equal(
@@ -187,6 +215,7 @@ async function approveRollout() {
     )
   }
   assertCheckout()
+  if (githubRelease) return
   assert(process.stdin.isTTY, 'Approval requires an attended terminal')
   const terminal = createInterface({
     input: process.stdin,
@@ -194,7 +223,7 @@ async function approveRollout() {
   })
   try {
     const answer = await terminal.question(
-      `Apply pending schema migrations to ${instance}/billboard_prod at ${parsed.data.releaseCommit}? Type APPLY billboard_prod: `,
+      `Apply pending schema migrations to ${instance}/billboard_prod at ${approval.releaseCommit}? Type APPLY billboard_prod: `,
     )
     assert.equal(
       answer,
@@ -207,31 +236,50 @@ async function approveRollout() {
   assertCheckout()
 }
 
-async function main() {
-  await approveRollout()
-  // No dotenv, DATABASE_URL, proxy port, ADC or caller-supplied target. Reuse
-  // the reviewed production federation, never the legacy Neon copy connection.
+async function productionAuth(githubRelease) {
   const { ExternalAccountClient } = await import('google-auth-library')
-  const { Connector, AuthTypes, IpAddressTypes } =
-    await import('@google-cloud/cloud-sql-connector')
-  const { Client } = await import('pg')
   const config = JSON.parse(
     readFileSync(
-      join(homedir(), '.config/amp-gcp/external-account.json'),
+      githubRelease
+        ? process.env.GOOGLE_APPLICATION_CREDENTIALS
+        : join(homedir(), '.config/amp-gcp/external-account.json'),
       'utf8',
     ),
   )
   assert.equal(config.type, 'external_account')
-  config.audience =
-    '//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/amp-billboard-prod/providers/amp-oidc'
+  if (githubRelease) {
+    assert.equal(
+      config.audience,
+      '//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/providers/github-actions',
+    )
+  } else {
+    config.audience =
+      '//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/amp-billboard-prod/providers/amp-oidc'
+  }
   config.service_account_impersonation_url = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${owner}.gserviceaccount.com:generateAccessToken`
   config.scopes = [
     'https://www.googleapis.com/auth/sqlservice.admin',
     'https://www.googleapis.com/auth/sqlservice.login',
   ]
-  const connector = new Connector({
-    auth: ExternalAccountClient.fromJSON(config),
-  })
+  return ExternalAccountClient.fromJSON(config)
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  const verifyOnly = isDeepStrictEqual(args, [
+    '--github-release',
+    '--verify-only',
+  ])
+  const githubRelease = [
+    ['--github-release'],
+    ['--github-release', '--verify-only'],
+  ].some((mode) => isDeepStrictEqual(args, mode))
+  await approveRollout(githubRelease)
+  if (verifyOnly) return
+  const { Connector, AuthTypes, IpAddressTypes } =
+    await import('@google-cloud/cloud-sql-connector')
+  const { Client } = await import('pg')
+  const connector = new Connector({ auth: await productionAuth(githubRelease) })
   let ready = false
   let client
   try {

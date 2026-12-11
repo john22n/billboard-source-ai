@@ -331,6 +331,28 @@ test.each([
   },
 )
 
+test('CI refuses a preview ref even with production release inputs', () => {
+  const result = spawnSync(
+    process.execPath,
+    ['scripts/migrate-production-schema.mjs', '--github-release'],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_ACTIONS: 'true',
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_REPOSITORY: 'john22n/billboard-source-ai',
+        GITHUB_REF: 'refs/heads/preview',
+        GOOGLE_APPLICATION_CREDENTIALS: '/nonexistent/credentials',
+      },
+    },
+  )
+  expect(result.status).not.toBe(0)
+  expect(result.stderr).toContain(
+    'trusted enabled production promotion workflow',
+  )
+})
+
 test('CLI requires complete approval evidence and the exact reviewed commit', () => {
   mkdirSync(resolve('.amp/in/orb-backup'), { recursive: true })
   const dir = mkdtempSync(resolve('.amp/in/orb-backup/schema-approval-'))

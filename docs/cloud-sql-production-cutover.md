@@ -6,8 +6,35 @@ Use `pnpm db:migrate:production-schema` for subsequent schema releases, not
 `db:migrate:production` (the historical data-copy tool) or `db:push`.
 With no arguments the new command refuses before authentication or connection.
 The incremental runner is implemented and tested locally; it has not been run
-against production. Its disposable regression suite runs in `pnpm test:db:production`
-and the existing migration CI job. No production migration is scheduled in CI.
+against production as part of this change. Its disposable regression suite runs in `pnpm test:db:production`.
+
+### GitHub schema promotion (opt-in)
+
+Vercel application deployments and database migrations are independent. PR previews rehearse on disposable PostgreSQL; they must not apply branch-specific DDL to a database shared with staging. On a trusted push to `main`, CI checks the same commit and applies pending migrations to `billboard_dev` (the non-production target). The separate `promote-production-schema.yml` workflow automatically requests promotion when `CI` completes, only if the repository variable `PROD_MIGRATIONS_ENABLED` is `true`. No manual dispatch is needed. This does not hold a Vercel deployment: keep schema and application changes backward compatible or coordinate the app rollout separately.
+
+The read-only candidate check verifies the source repository, workflow, push event, run attempt and exact SHA through GitHub's API. Quality, browser, security, disposable migration, dev identity and dev migration jobs must each have succeeded; overall CI success with skipped dev migration is insufficient. The candidate must still be current `main`. The workflow uses the source run's `head_sha`, not the promotion workflow's `GITHUB_SHA`, and downloads no upstream artifacts.
+
+Production approval waits in its own workflow and concurrency group, leaving main CI and its existing dev serialization independent. After environment approval, admission is checked again from trusted workflow code before checking out the candidate. The runner validates exact-SHA approval and clean checkout before Google authentication, then repeats admission before database access. Advancing main while approval waits makes the old request ineligible; use the newer successful main run. GitHub concurrency is not a FIFO queue and may replace pending requests. A running migration is never canceled by a newer request and finishes under its transaction and advisory lock; the main-ref check is an admission check, not an atomic lock on branch updates.
+
+Before enabling production, an administrator must:
+
+1. Create the dedicated **GitHub** environment `cloud-sql-production` (not Vercel's `Production` environment). Restrict deployments to `main`, require an independent reviewer, prevent self-review and disable administrator bypass. If these protections are unavailable, keep CI production migration disabled and use the attended CLI below.
+2. Configure a separate Google WIF pool `github-billboard-prod`, provider `github-actions`, GitHub Actions issuer and default audience. Map `google.subject=assertion.sub` and `attribute.repository_id=assertion.repository_id`. Require **all** of the following provider conditions:
+
+   ```text
+   assertion.repository_id == '1016437788' &&
+   assertion.repository_owner_id == '15069297' &&
+   assertion.sub == 'repo:john22n/billboard-source-ai:environment:cloud-sql-production' &&
+   assertion.ref == 'refs/heads/main' && assertion.event_name == 'workflow_run' &&
+   assertion.workflow_ref == 'john22n/billboard-source-ai/.github/workflows/promote-production-schema.yml@refs/heads/main'
+   ```
+
+3. Grant `roles/iam.workloadIdentityUser` on **only** the existing production migration service account `amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com` to `principalSet://iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/attribute.repository_id/1016437788`. Verify the provider, binding and account's existing production-instance-only SQL permissions before enabling the repository switch. Do not grant project-wide SQL administration, reuse dev federation, or put migration credentials in Vercel.
+4. For a release, set `PROD_SCHEMA_APPROVAL` as a **secret on that GitHub environment only**. Use the JSON fields below, referencing the exact `main` push SHA (not the PR head), backup, restore evidence and rollback plan. Set the evidence before approving the waiting environment job. Missing/stale approval fails closed. The runner checks the clean checkout and uses the same pinned production target, role checks, advisory lock and transaction as the attended CLI. A rerun after an ambiguous commit requires inspection first. Disable the repository switch between releases if production promotion is not desired on subsequent pushes.
+
+These code changes do not enable the repository switch or change environment protections, WIF or IAM. The production provider must trust this new workflow/event rather than the old CI push context before activation. Ensure a reviewer other than the initiating actor is available. Disabling the switch prevents new eligible requests; it does not revoke credentials or stop an already-running migration. Rerunning the source CI supersedes its earlier attempt: only an attempt with every required job successful qualifies, so rerun all jobs rather than only failed jobs. This workflow must exist on the default branch to receive completion events; its live approval and queue behavior cannot be exercised by a PR run alone.
+
+### Attended alternative
 
 After separate migration approval, an attended operator uses
 `pnpm db:migrate:production-schema --apply --approval <file>` from a clean,
