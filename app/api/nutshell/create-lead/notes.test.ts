@@ -371,6 +371,9 @@ test.each(['unavailable', 'denied', 'missing', 'interrupted'] as const)(
       source.written = failure !== 'missing'
       await retryCapture(cronRequest())
       const gap = await capture.coverage(42)
+      expect(gap.notes.checks).toMatchObject({
+        lastWorkerAttemptedAt: new Date().toISOString(),
+      })
       expect(gap.notes.checks.lastSuccessfulAt).toBe(
         before.notes.checks.lastSuccessfulAt,
       )

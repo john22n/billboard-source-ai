@@ -175,6 +175,55 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'keeps stale sources visible when a different source was freshly checked',
+  async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/301-files'))
+          return new Response(pdf, {
+            headers: { 'content-type': 'application/pdf' },
+          })
+        return Response.json(
+          email(
+            '301-files',
+            url.includes('202-emails') ? '202-emails' : '201-emails',
+          ),
+        )
+      }),
+    )
+    const capture = await importer()
+    await capture.capture({
+      ...scope,
+      emails: [scope.emails[0], { ...scope.emails[0], emailId: '202-emails' }],
+    })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(Date.now() + 3600000)
+      await capture.capture(scope)
+      const report = await capture.coverage(101)
+      expect(report.emails.checks.freshness).toBe('stale')
+      expect(report.emails.sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sourceId: '201-emails',
+            freshness: 'fresh',
+          }),
+          expect.objectContaining({
+            sourceId: '202-emails',
+            freshness: 'stale',
+          }),
+        ]),
+      )
+      expect(report.attachments.checks.freshness).toBe('stale')
+      expect(report.emails.discovery.sweepCompletedAt).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+it.skipIf(!enabled)(
   'reports never checked separately from a checked-empty provider-visible sweep without enrolling history',
   async () => {
     const capture = await importer([101, 999])
@@ -186,6 +235,7 @@ it.skipIf(!enabled)(
       provenance: 'nutshell_leads.platform_created_at',
     })
     expect(unseen.emails.discovery.state).toBe('never_checked')
+    expect(unseen.emails.checks.lastAttemptedAt).toBeNull()
     expect(unseen.emails.counts).toMatchObject({
       uniqueSources: 0,
       versions: 0,

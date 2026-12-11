@@ -967,6 +967,9 @@ test('coverage distinguishes failed discovery from a successful empty provider-v
   const failed = await reader.coverage(701)
   expect(failed.emails.discovery.state).toBe('attempted_without_success')
   expect(failed.emails.discovery.sweepCompletedAt).toBeNull()
+  expect(failed.emails.checks.lastAttemptedAt).toEqual(expect.any(String))
+  expect(failed.emails.checks.lastSuccessfulAt).toBeNull()
+  expect(failed.emails.checks.freshness).toBe('unknown')
   expect(failed.emails.consecutiveWorkerAttempts).toBe(1)
   await pool.query(
     `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', '"2020-01-01T00:00:00Z"') WHERE nutshell_lead_id = 701`,
