@@ -1813,6 +1813,28 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'finishes metadata-only captures when the application clock is behind the database clock',
+  async () => {
+    const capture = await importer([104])
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    try {
+      const run = await capture.capture({
+        leadId: 104,
+        emails: [{ ...scope.emails[0], decision: 'rejected' }],
+      })
+      expect(run.state).toBe('completed')
+      const retained = (await capture.read(104)).runs[0]
+      expect(Date.parse(retained.endedAt!)).toBeGreaterThanOrEqual(
+        Date.parse(retained.startedAt),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+it.skipIf(!enabled)(
   'records reviewed rejected and uncertain associations without requesting their contents, and denies out-of-scope access',
   async () => {
     const existing = await existingDocument()
