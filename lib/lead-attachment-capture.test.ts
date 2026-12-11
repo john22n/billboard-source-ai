@@ -42,7 +42,7 @@ it.runIf(enabled)(
       selectionKind: 'outcome_enriched',
       observationWindow: {
         start: '2026-01-01T00:00:00Z',
-        end: '2027-01-01T00:00:00Z',
+        end: '2099-01-01T00:00:00Z',
       },
       gapPolicy: 'disclose',
     }
@@ -82,9 +82,34 @@ it.runIf(enabled)(
     ]) {
       await pool.query(
         "INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES ($1, 'baseline', $2, '2026-12-01T12:00:00Z')",
-        [id, JSON.stringify({ status, isComplete: complete, closedAt: null })],
+        [
+          id,
+          JSON.stringify({
+            rev: 'baseline',
+            description: null,
+            stageId: complete ? 19 : 18,
+            stageName: null,
+            pipelineId: 7,
+            pipelineName: null,
+            status,
+            isComplete: complete,
+            completePipelineId: 7,
+            completeStageId: 19,
+            assigneeId: null,
+            assigneeEmail: null,
+            value: null,
+            currency: null,
+            sourceIds: [],
+            createdAt: null,
+            closedAt: null,
+          }),
+        ],
       )
     }
+    await pool.query(`INSERT INTO lead_tracking_history (lead_id, kind, previous, current, observed_at)
+      SELECT lead_id, 'baseline', NULL, snapshot, synced_at FROM lead_tracking_state;
+      INSERT INTO lead_tracking_history (lead_id, kind, previous, current, observed_at)
+      SELECT lead_id, 'status', jsonb_set(snapshot, '{status}', '"open"'), snapshot, synced_at FROM lead_tracking_state CROSS JOIN generate_series(1,3) WHERE lead_id=101`)
     const response = await POST(request())
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -120,10 +145,10 @@ it.runIf(enabled)(
     expect(report.groups[4].complete.unknown).toBe(1)
     expect(report.groups[0].coverage.leadsWithGaps).toBe(2)
     expect(report.groups[0].dimensions['starting_condition.budget']).toEqual([
-      { state: 'unknown', phase: 'unknown', leads: 2 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
     ])
     expect(report.groups[0].dimensions['customer_response.response']).toEqual([
-      { state: 'unknown', phase: 'unknown', leads: 2 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
     ])
     expect(JSON.stringify(report)).not.toMatch(/conversionRate|conversion_rate/)
     const excluded = await (
@@ -164,6 +189,398 @@ it.runIf(enabled)(
         )
       ).status,
     ).toBe(400)
+    expect(
+      (
+        await POST(
+          new Request('http://example.test/comparison', {
+            method: 'POST',
+            headers: {
+              origin: 'https://other.test',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(selection),
+          }),
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await POST(
+          new Request('http://example.test/comparison', {
+            method: 'POST',
+            body: '{}',
+          }),
+        )
+      ).status,
+    ).toBe(415)
+    expect(
+      (
+        await POST(
+          new Request('http://example.test/comparison', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{',
+          }),
+        )
+      ).status,
+    ).toBe(400)
+    expect(
+      (await POST(request({ ...selection, question: 'x'.repeat(21000) })))
+        .status,
+    ).toBe(413)
+    expect((await POST(request({ ...selection, approval: {} }))).status).toBe(
+      400,
+    )
+    expect((await POST(request({ ...selection, leadIds: [] }))).status).toBe(
+      400,
+    )
+    const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
+    let body =
+      'Customer rejects A. Seller offered A. Event on 2026-12-01 at 09:00 UTC; payment at 11:00 UTC; signature reported.'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [{ id: '201-emails', body, links: { files: [] } }],
+        }),
+      ),
+    )
+    const capture = await importer()
+    await capture.capture(scope)
+    await capture.capture(scope)
+    const version = (await capture.read(101)).emails[0]
+    const reference = {
+      kind: 'email',
+      versionId: version.id,
+      field: 'body',
+      start: 0,
+      end: body.length,
+      passage: body,
+    }
+    const analysis = createEvidenceAnalysis({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7),
+      leadId: 101,
+      reviewerId: 'synthetic-admin',
+    })
+    const base = {
+      statement: 'Synthetic reviewed evidence',
+      knowledge: 'supported',
+      claimantRole: 'customer',
+      reviewStatus: 'reviewed',
+      location: 'A',
+      offer: null,
+      definitionVersion: 'comparison-v1',
+      references: [reference],
+      eventTime: { at: '2026-12-01T09:00:00Z', referenceIndex: 0 },
+    }
+    await analysis.write({
+      ...base,
+      category: 'exchange',
+      dimension: 'exchange',
+      exchange: { classification: 'personal', basis: 'human_content' },
+    })
+    await analysis.write({
+      ...base,
+      category: 'reply_relationship',
+      dimension: 'reply_relationship',
+      knowledge: 'unknown',
+      references: [],
+      eventTime: null,
+      reply: {
+        status: 'unavailable',
+        basis: 'unavailable',
+        from: null,
+        to: null,
+      },
+    })
+    const budget = {
+      ...base,
+      category: 'starting_condition',
+      dimension: 'budget',
+    }
+    await analysis.write(budget)
+    await analysis.write(budget)
+    const action = (
+      await analysis.write({
+        ...base,
+        category: 'salesperson_action',
+        dimension: 'action',
+        claimantRole: 'salesperson',
+      })
+    ).fact
+    const obstacle = (
+      await analysis.write({
+        ...base,
+        category: 'customer_obstacle',
+        dimension: 'obstacle',
+      })
+    ).fact
+    const responseFact = {
+      ...base,
+      category: 'customer_response',
+      dimension: 'response',
+      response: 'accepts',
+    }
+    const accepted = (await analysis.write(responseFact)).fact
+    const rejected = (
+      await analysis.write({
+        ...responseFact,
+        response: 'rejects',
+        factId: accepted.factId,
+        expectedRevisionId: accepted.revisionId,
+      })
+    ).fact
+    const link = (f: { factId: string; revisionId: string }) => ({
+      factId: f.factId,
+      revisionId: f.revisionId,
+    })
+    await analysis.write({
+      ...base,
+      category: 'constraint',
+      dimension: 'resolution',
+      claimantRole: 'analyst_inference',
+      eventTime: null,
+      references: [],
+      constraint: {
+        state: 'action_documented',
+        obstacle: link(obstacle),
+        action: link(action),
+        response: null,
+      },
+    })
+    await analysis.write({
+      ...base,
+      category: 'constraint',
+      dimension: 'resolution',
+      claimantRole: 'analyst_inference',
+      eventTime: null,
+      references: [],
+      constraint: {
+        state: 'explicitly_unresolved',
+        obstacle: link(obstacle),
+        action: link(action),
+        response: link(rejected),
+      },
+    })
+    for (const [kind, at] of [
+      ['payment', '2026-12-01T09:00:00Z'],
+      ['payment', '2026-12-01T11:00:00Z'],
+      ['installation', '2099-01-01T00:00:00Z'],
+      ['signature', null],
+    ]) {
+      await analysis.write({
+        ...base,
+        category: 'milestone',
+        dimension: 'milestone',
+        milestone: { kind, status: 'reported', basis: 'event_report' },
+        eventTime: at ? { at, referenceIndex: 0 } : null,
+      })
+    }
+    const baseline = await (await POST(request())).json()
+    expect(
+      baseline.groups[0].dimensions['starting_condition.budget'],
+    ).toContainEqual({
+      state: 'documented',
+      phase: 'unknown',
+      window: 'within',
+      leads: 1,
+    })
+    await pool.query(
+      `UPDATE lead_tracking_state SET snapshot = jsonb_set(snapshot, '{closedAt}', '"2026-12-01T10:00:00Z"') WHERE lead_id=101`,
+    )
+    const rich = await (await POST(request())).json()
+    expect(rich.groups[0].leads).toBe(2)
+    expect(rich.groups[0].coverage.categories.emails).toMatchObject({
+      leadsWithRetainedSources: 1,
+      leadsWithMissingSources: 0,
+    })
+    expect(
+      rich.groups[1].coverage.categories.emails.leadsWithRetainedSources,
+    ).toBe(0)
+    expect(rich.groups[0].dimensions['exchange.exchange']).toContainEqual({
+      state: 'personal',
+      phase: 'pre_close',
+      window: 'within',
+      leads: 1,
+    })
+    expect(
+      rich.groups[0].dimensions['reply_relationship.reply_relationship'],
+    ).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    expect(rich.groups[0].dimensions['starting_condition.budget']).toEqual([
+      { state: 'documented', phase: 'pre_close', window: 'within', leads: 1 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
+    expect(rich.groups[0].dimensions['customer_response.response']).toEqual([
+      { state: 'rejects', phase: 'pre_close', window: 'within', leads: 1 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
+    expect(rich.groups[0].dimensions['constraint.resolution']).toContainEqual({
+      state: 'action_documented',
+      phase: 'unknown',
+      window: 'unknown',
+      leads: 1,
+    })
+    expect(rich.groups[0].dimensions['constraint.resolution']).toContainEqual({
+      state: 'explicitly_unresolved',
+      phase: 'unknown',
+      window: 'unknown',
+      leads: 1,
+    })
+    expect(rich.groups[0].dimensions['milestone.payment']).toEqual([
+      { state: 'reported', phase: 'post_close', window: 'within', leads: 1 },
+      { state: 'reported', phase: 'pre_close', window: 'within', leads: 1 },
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
+    expect(rich.groups[0].dimensions['milestone.signature']).toContainEqual({
+      state: 'reported',
+      phase: 'closing',
+      window: 'unknown',
+      leads: 1,
+    })
+    expect(rich.groups[0].dimensions['milestone.installation']).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    expect(rich.leads[0].evidenceWindow.outside).toBe(1)
+    const bounded = await (
+      await POST(
+        request({
+          ...selection,
+          leadIds: [101],
+          observationWindow: {
+            start: '2026-12-01T09:00:00Z',
+            end: '2026-12-01T12:00:00Z',
+          },
+        }),
+      )
+    ).json()
+    expect(bounded.groups[4].leads).toBe(1)
+    expect(bounded.groups[4].complete.unknown).toBe(1)
+    expect(bounded.groups[4].dimensions['customer_response.response']).toEqual([
+      { state: 'rejects', phase: 'pre_close', window: 'within', leads: 1 },
+    ])
+    expect((await analysis.read()).history.length).toBeGreaterThan(
+      (await analysis.read()).facts.length,
+    )
+    body += ' Revised source.'
+    await capture.capture(scope)
+    const revised = await (await POST(request())).json()
+    expect(revised.groups[0].dimensions['exchange.exchange']).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    expect(revised.groups[0].dimensions['customer_response.response']).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    expect(revised.groups[0].dimensions['constraint.resolution']).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    expect(revised.groups[0].dimensions['milestone.payment']).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 2 },
+    ])
+    const cohort = await (
+      await POST(request({ ...selection, selectionKind: 'cohort' }))
+    ).json()
+    expect(cohort.counts).toEqual(revised.counts)
+    expect(cohort.selection.selectionKind).toBe('cohort')
+    // Successful inspected source coverage need not have any analytical facts.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/files/'))
+          return new Response(pdf, {
+            headers: { 'content-type': 'application/pdf' },
+          })
+        if (url.endsWith('/api/v1/json'))
+          return Response.json({
+            result: {
+              id: 102,
+              notes: [
+                {
+                  id: 402,
+                  entityType: 'Notes',
+                  rev: '1',
+                  note: 'Synthetic original note',
+                  noteMarkup: null,
+                  noteHtml: null,
+                },
+              ],
+            },
+          })
+        if (url.includes('/rest/leads/'))
+          return Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            leads: [{ id: '102-leads' }],
+          })
+        return Response.json(email('302-files', '202-emails'))
+      }),
+    )
+    const cleanCapture = await importer([102])
+    await cleanCapture.capture({
+      leadId: 102,
+      emails: [{ ...scope.emails[0], emailId: '202-emails' }],
+      notes: [
+        {
+          noteId: 402,
+          decision: 'confirmed',
+          reviewer: 'synthetic-admin',
+          reason: 'Reviewed synthetic original',
+          reviewedAt: '2026-12-01T12:00:00Z',
+          contentKind: 'note',
+        },
+      ],
+    })
+    await pool.query(
+      'UPDATE lead_tracking_state SET synced_at=now() WHERE lead_id=102',
+    )
+    await pool.query(
+      'UPDATE nutshell_leads SET email_capture=$1 WHERE nutshell_lead_id=102',
+      [
+        JSON.stringify({
+          state: 'idle',
+          attempts: 0,
+          nextAttemptAt: new Date(Date.now() + 900000).toISOString(),
+          lastSyncedAt: new Date().toISOString(),
+          knownEmailCount: 1,
+          paginationComplete: true,
+        }),
+      ],
+    )
+    const selectivelyExcluded = await (
+      await POST(
+        request({
+          ...selection,
+          gapPolicy: 'exclude',
+          question:
+            'Compare leads with current inspected coverage and outcomes, disclosing analytical unknowns',
+        }),
+      )
+    ).json()
+    expect(
+      selectivelyExcluded.exclusions.find(
+        (entry: { leadId: number }) => entry.leadId === 102,
+      ),
+    ).toBeUndefined()
+    expect(selectivelyExcluded.counts).toEqual({
+      requested: 9,
+      selected: 8,
+      included: 1,
+      excluded: 7,
+    })
+    expect(selectivelyExcluded.groups[0].leadIds).toEqual([102])
+    expect(
+      selectivelyExcluded.groups[0].dimensions['constraint.resolution'],
+    ).toEqual([
+      { state: 'unknown', phase: 'unknown', window: 'unknown', leads: 1 },
+    ])
+    await pool.query(
+      "UPDATE lead_records SET account_id='different-account' WHERE nutshell_lead_id=101",
+    )
+    expect((await POST(request())).status).toBe(503)
+    vi.unstubAllGlobals()
     vi.unstubAllEnvs()
   },
 )
@@ -1947,6 +2364,28 @@ it.skipIf(!enabled)(
     expect(recovered.runs[0]).toEqual(failed.runs[0])
     await capture.capture(request)
     expect((await capture.read(103)).attachments).toEqual(recovered.attachments)
+  },
+)
+
+it.skipIf(!enabled)(
+  'finishes metadata-only captures when the application clock is behind the database clock',
+  async () => {
+    const capture = await importer([104])
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    try {
+      const run = await capture.capture({
+        leadId: 104,
+        emails: [{ ...scope.emails[0], decision: 'rejected' }],
+      })
+      expect(run.state).toBe('completed')
+      const retained = (await capture.read(104)).runs[0]
+      expect(Date.parse(retained.endedAt!)).toBeGreaterThanOrEqual(
+        Date.parse(retained.startedAt),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
   },
 )
 

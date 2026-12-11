@@ -283,6 +283,46 @@ GET adds these **current** fields for #197: `currentExchangeClassification`, `cu
 
 Source times remain on references, capture times remain `firstObservedAt`/capture-run provenance, and review/extraction times remain `reviewedAt`/`extractedAt`. POST returns the immutable interpretation, not a timing report; GET computes current timing against the current authoritative snapshot. #197 must consume GET's current fields with coverage, separate reported from independently verified milestones, exclude closing/post-close/unknown timing from early predictors, keep Won separate from Complete, and never aggregate history as confirmed events. Conflicting human interpretations are not automatically reconciled; revise the same fact identity and explicitly disclose unresolved contradictions. This does not prove live completeness, causality, payment reconciliation or document execution.
 
+### Descriptive comparison report (#197)
+
+`POST /api/nutshell/lead-tracking/comparison` is an admin-only **read**, with `Cache-Control: no-store` on handled successes/errors. It uses the same account configuration, approval and per-lead `createEvidenceAnalysis(...).read()` / Phase 1 coverage contract. No provider requests, model calls, writes, enrollment, UI, or new approval defaults are introduced. The selection is recorded in the returned report, not persisted to a second store. The server capability is `createEvidenceComparison({pool, accountId, encryptionKey, reviewerId}, selection)`; only authenticated admin adapters may call it.
+
+Send a strict JSON object, for example with synthetic IDs:
+
+```json
+{
+  "leadIds": [101, 102, 103],
+  "question": "Which reviewed conditions and actions are documented by outcome?",
+  "selectionRules": "Explicit convenience selection enriched for Won; not a population sample",
+  "selectionKind": "outcome_enriched",
+  "observationWindow": {
+    "start": "2026-12-01T00:00:00Z",
+    "end": "2027-01-01T00:00:00Z"
+  },
+  "gapPolicy": "disclose"
+}
+```
+
+`leadIds` contains 1–100 positive 32-bit IDs; duplicates are normalized in first-selection order and disclosed by requested versus selected counts. `question` (1–2,000 trimmed characters), `selectionRules` (1–4,000), `selectionKind` (`cohort` or `outcome_enriched`), timezone-qualified start/end with start before end, and `gapPolicy` (`disclose` or `exclude`) are mandatory. The analyst must explain selection bias and why the gap policy suits the question. Calling something a cohort does not validate its sampling design. Neither selection kind produces conversion estimates, causal claims, or salesperson rankings.
+
+**Window semantics are deliberately limited and explicit:** start is inclusive, end exclusive. This is a window on the **current retained view**, not a historical as-of reconstruction. Only the current outcome snapshot is used, and only when its last successful observation time lies inside the window. Outside/absent snapshots produce unknown outcome and unknown Complete; historical outcome rows are never substituted or counted. Evidence facts are windowed by currently supported human-reviewed `timing.eventAt`, never source/capture/review timestamps. Known outside-window events are omitted from analytical cells and disclosed in each lead's `evidenceWindow.outside`. Undated or unsupported event times remain in separate `window: "unknown"` cells. An undated current classification remains interpretable there, but is **not** within-window evidence. `timing.phase` independently separates pre-close, closing, post-close and unknown; signatures remain closing even when their precise time/window is unknown. Constraint timing generally remains unknown because linked interpretations do not themselves assert an event time. Baseline Won/Complete is not a close time.
+
+The `lead-evidence-comparison-v1` response contains:
+
+- `selection`, `generatedAt`, and `counts: {requested, selected, included, excluded}`. Every unique selected ID is accounted for. Unknown/ineligible IDs have explicit `ineligible_or_unknown_lead` exclusions without enrolling them; account/key/database/approval failures abort the entire report rather than removing a lead silently.
+- Five fixed `groups`: `won`, `lost`, `cancelled`, `unresolved` (Open/Pending), and `unknown`. Each includes unique lead count/IDs, independent `complete: {yes, no, unknown}` counts, per-category counts of leads with retained/missing/ambiguous sources or stale/unknown checks, and counts of leads with each disclosed gap. Historical retained originals do not establish current availability; retained and gap counts can overlap.
+- `dimensions` in each group: the seven starting-condition dimensions separately from salesperson actions, obstacles, customer responses, current constraint resolution, current exchange classification, current reply status, and each of the six milestone kinds. Each cell is `{state, phase, window, leads}`. Starting conditions/actions/obstacles use `documented` versus `unknown`, not invented semantic scores. Other cells use only current supported classifications/statuses. Missing facts are unknown, not rejection, no action, no payment or unresolved constraints. Only actual supported `rejects` / `explicitly_unresolved` evidence earns those states. Superseded revisions never contribute.
+- `leads`: current metadata coverage, classified outcome/Complete, outcome-window status, current-fact window diagnostic counts, and gap reasons for every eligible inspected lead, including gap-excluded leads. The diagnostic `evidenceWindow` counts **latest facts**, not leads or events; they are never a comparison denominator. Current coverage is explicitly **not** reconstructed/window-filtered historical coverage. Original statements, passages and review history are not returned; inspect the authorized per-lead analysis report for provenance.
+- `exclusions` with IDs/reasons and explicit interpretive `limitations`.
+
+Every analytical cell counts a lead at most once even with duplicate facts, Source Versions, retries or history. A lead may appear in several cells because of different locations/offers, phases or contradictory human interpretations; do not sum them as mutually exclusive outcomes or extrapolate one accepted location to all locations. This report does not reconcile semantic contradictions or rank readiness/actions.
+
+`disclose` retains eligible leads with gaps and makes those gaps visible beside each group. `exclude` is a conservative whole-lead **capture-coverage and outcome** policy: it excludes any lead with a reported retry/investigation/source/freshness/discovery/transcript-quality gap or unknown/stale/outside-window outcome. Missing analytical dimensions, unsupported interpretations and unknown event timing remain disclosed rather than being treated as proof of failed capture. Thus a lead with checked source coverage but no reviewed facts can remain included with unknown analytical cells. Known outside-window facts are omitted under both policies. Choose `disclose` when excluding coverage gaps does not fit the stated question; exclusion may legitimately leave an empty sample. This is not a complete-communications certification. Ordinary coverage limitations (including unrecognized speakers and scoped discovery) remain applicable even when no specific gap flag exists.
+
+Unauthorized sessions return 403 before reading data. Cross-origin requests return 403, non-JSON 415, malformed/invalid selection 400, streamed bodies over 20,000 bytes 413, and closed approval/storage/account failures 503. Approval cannot be supplied through the body. Reads are bounded by selected IDs but sequential, non-transactional and potentially expensive because they reuse full per-lead evidence validation; production capacity is still unassessed. No historical as-of report, persistent report audit store, complete communication claim, semantic extraction or conversion estimate is promised.
+
+The existing disposable capture suite exercises the public HTTP boundary with asymmetric groups (two Won, one Lost, one Cancelled, one unresolved, one unknown), independent Complete, duplicate IDs/facts/source observations/review history, unknown/ineligible selections, strict exclusions, pre/post/undated evidence, a baseline without close time, explicit rejection versus absent response, source-revision invalidation, and inclusive/exclusive windows. Synthetic approvals do not authorize production activation.
+
 ### Outstanding production release decisions
 
 All five gate items above are **outstanding**, not approved by the synthetic test run. Before any production activation, record the target environment, code revision, assessment window, responsible reviewer, evidence links, decision and date for each item:
