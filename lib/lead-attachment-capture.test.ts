@@ -11,7 +11,10 @@ const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 let directory: string
 let pool: Pool
 let started = false
-const session = vi.hoisted(() => ({ role: 'admin' as string | null }))
+const session = vi.hoisted(() => ({
+  role: 'admin' as string | null,
+  userId: 'synthetic-admin',
+}))
 vi.mock('@/lib/auth', () => ({
   getSession: async () => (session.role ? session : null),
 }))
@@ -137,6 +140,91 @@ afterAll(async () => {
       stdio: 'pipe',
     })
 })
+
+it.skipIf(!enabled)(
+  'records reviewed facts and immutable revisions through the admin analysis route',
+  async () => {
+    const routePath = '../app/api/nutshell/lead-tracking/[id]/analysis/route'
+    const { GET, POST } = await import(routePath)
+    const context = { params: Promise.resolve({ id: '101' }) }
+    const request = (body: unknown) =>
+      new Request('http://example.test/api/analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const unknown = {
+      category: 'starting_condition',
+      dimension: 'budget',
+      statement: 'Budget unknown',
+      knowledge: 'unknown',
+      claimantRole: 'analyst_inference',
+      reviewStatus: 'reviewed',
+      location: null,
+      offer: null,
+      definitionVersion: 'synthetic-review-v1',
+      references: [],
+    }
+    delete process.env.LEAD_EVIDENCE_ANALYSIS_APPROVAL
+    expect((await POST(request(unknown), context)).status).toBe(503)
+    const approval = {
+      accountId: 'synthetic-account',
+      approvedBy: 'synthetic-operator',
+      approvedAt: '2026-01-01T00:00:00Z',
+      capacity: 'https://example.test/approvals/capacity',
+      retentionPolicy: 'https://example.test/approvals/retention-duration',
+      permittedReaders: 'https://example.test/approvals/admin-readers',
+      deletionHandling: 'https://example.test/approvals/deletion',
+      keyRecoveryRotation: 'https://example.test/approvals/keys',
+    }
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
+    session.role = 'user'
+    expect((await POST(request(unknown), context)).status).toBe(403)
+    session.role = 'admin'
+    const created = await POST(request(unknown), context)
+    expect(created.status).toBe(201)
+    const first = await created.json()
+    expect(first.fact).toMatchObject({
+      ...unknown,
+      reviewerId: 'synthetic-admin',
+      provenance: { kind: 'human', model: null },
+    })
+    const revised = await POST(
+      request({
+        ...unknown,
+        statement: 'Still unknown: conflicting offers',
+        factId: first.fact.factId,
+        expectedRevisionId: first.fact.revisionId,
+      }),
+      context,
+    )
+    expect(revised.status).toBe(201)
+    expect(
+      (
+        await POST(
+          request({
+            ...unknown,
+            factId: first.fact.factId,
+            expectedRevisionId: first.fact.revisionId,
+          }),
+          context,
+        )
+      ).status,
+    ).toBe(409)
+    const read = await GET(new Request('http://example.test'), context)
+    expect(read.headers.get('cache-control')).toBe('no-store')
+    const result = await read.json()
+    expect(result.facts).toHaveLength(1)
+    expect(result.history).toHaveLength(2)
+    expect(result.history[1].supersedesRevisionId).toBe(first.fact.revisionId)
+    expect(result.coverage.limitations.length).toBeGreaterThan(0)
+    const stored = await pool.query(
+      'SELECT encrypted_content FROM lead_analysis_revisions',
+    )
+    expect(JSON.stringify(stored.rows)).not.toContain('Budget unknown')
+    vi.unstubAllEnvs()
+  },
+)
 
 it.skipIf(!enabled)(
   'gates analysis on the coverage version and unapproved release without bypassing lead authorization',
