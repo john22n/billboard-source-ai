@@ -2,6 +2,29 @@ import type { NutshellLeadCache, leadTrackingState } from '@/db/schema'
 import type { createAttachmentCapture } from './lead-attachment-capture'
 import { z } from 'zod'
 
+const coverageContractVersion = 'lead-evidence-coverage-v1'
+
+/** Availability is not inferred from capture flags, retained bytes or passing tests. */
+export function evidenceAnalysisGate(
+  coverage: ReturnType<typeof buildEvidenceCoverage>,
+  requiredContractVersion: string,
+) {
+  return {
+    available: false,
+    contractAccepted: requiredContractVersion === coverage.contractVersion,
+    individualInspectionAvailable: true,
+    outstandingGates: [
+      'production_coverage_capacity_assessment',
+      'retention_duration_approval',
+      'permitted_readers_approval',
+      'deletion_handling_approval',
+      'encryption_key_recovery_rotation_approval',
+    ],
+    comparisonRequirement: 'disclose_or_exclude_gaps_for_stated_question',
+    coverage,
+  }
+}
+
 type Evidence = Awaited<
   ReturnType<ReturnType<typeof createAttachmentCapture>['read']>
 >
@@ -191,6 +214,7 @@ function categoryReport(
   dueAt: string | null,
   now: Date,
   cadenceMs: number | null = null,
+  lastWorkerAttemptedAt: string | null = null,
 ) {
   const latest = (key: 'lastAttemptedAt' | 'lastSuccessfulAt') =>
     rows
@@ -199,6 +223,16 @@ function categoryReport(
       .sort()
       .at(-1) ?? null
   const lastSuccessfulAt = latest('lastSuccessfulAt')
+  const checkedSources = rows.map((row) => ({
+    ...row,
+    freshness: freshness(
+      row.lastSuccessfulAt,
+      row.lastSuccessfulAt && cadenceMs
+        ? new Date(Date.parse(row.lastSuccessfulAt) + cadenceMs).toISOString()
+        : null,
+      now,
+    ),
+  }))
   return {
     counts: {
       uniqueSources: rows.length,
@@ -213,17 +247,20 @@ function categoryReport(
       unknown: rows.filter((row) => row.state === 'unknown').length,
       rejected: rows.filter((row) => row.state === 'rejected').length,
     },
-    sources: rows,
+    sources: checkedSources,
     checks: {
-      lastAttemptedAt: latest('lastAttemptedAt'),
+      lastAttemptedAt:
+        [latest('lastAttemptedAt'), lastWorkerAttemptedAt]
+          .filter((at): at is string => at !== null)
+          .sort()
+          .at(-1) ?? null,
+      lastWorkerAttemptedAt,
       lastSuccessfulAt,
-      freshness: freshness(
-        lastSuccessfulAt,
-        lastSuccessfulAt && cadenceMs
-          ? new Date(Date.parse(lastSuccessfulAt) + cadenceMs).toISOString()
-          : null,
-        now,
-      ),
+      freshness: checkedSources.some((source) => source.freshness === 'stale')
+        ? 'stale'
+        : checkedSources.some((source) => source.freshness === 'unknown')
+          ? 'unknown'
+          : (checkedSources[0]?.freshness ?? 'unknown'),
       nextEligibleAt: dueAt,
     },
     needsRetry: rows.some((row) =>
@@ -334,6 +371,7 @@ function emailReport(
 ) {
   const email = {
     nextAttemptAt: null,
+    lastAttemptedAt: null,
     lastSyncedAt: null,
     scan: null,
     attempts: 0,
@@ -349,6 +387,7 @@ function emailReport(
     email.nextAttemptAt,
     now,
     emailCadenceMs,
+    email.lastAttemptedAt,
   )
   const ambiguousParents = new Set(
     emails.sources
@@ -386,15 +425,17 @@ function emailReport(
       checks: {
         ...emails.checks,
         lastSuccessfulAt: lastEmailSuccessfulAt,
-        freshness: freshness(
-          lastEmailSuccessfulAt,
-          lastEmailSuccessfulAt
-            ? new Date(
-                Date.parse(lastEmailSuccessfulAt) + emailCadenceMs,
-              ).toISOString()
-            : null,
-          now,
-        ),
+        freshness: emails.sources.length
+          ? emails.checks.freshness
+          : freshness(
+              lastEmailSuccessfulAt,
+              lastEmailSuccessfulAt
+                ? new Date(
+                    Date.parse(lastEmailSuccessfulAt) + emailCadenceMs,
+                  ).toISOString()
+                : null,
+              now,
+            ),
       },
       consecutiveWorkerAttempts: email.attempts,
       discovery: emailDiscovery(lead.emailCapture),
@@ -416,8 +457,10 @@ export function buildEvidenceCoverage(
     lead.transcriptCapture?.nextAttemptAt ?? null,
     now,
     lead.transcriptCapture ? 86400000 : null,
+    lead.transcriptCapture?.lastAttemptedAt ?? null,
   )
   return {
+    contractVersion: coverageContractVersion,
     leadId: lead.nutshellLeadId,
     generatedAt: now.toISOString(),
     eligibility: {
@@ -439,8 +482,9 @@ export function buildEvidenceCoverage(
     outcomes: outcomeReport(outcome, now),
     limitations: [
       'Checks describe inspected provider-visible scope, not a complete mailbox or communication history.',
-      'Attempt timestamps cover persisted source manifests; pre-discovery worker failures have no recorded attempt time.',
+      'Attempt timestamps cover persisted source manifests and new worker claims, including pre-discovery failures. Legacy absent worker timestamps remain unknown; work failing before a durable claim has no recorded attempt.',
       'Last successful source check can cover a subset; it is not a successful whole-category sweep.',
+      'Source freshness remains individual; category freshness prioritizes any stale source, then unknown checks. Fresh known sources do not establish fresh discovery or complete coverage.',
       'Sweep completion time is available only for the latest finished email sweep, which may contain gaps; earlier sweep times are not retained.',
       'Worker attempt counters reset after success; source attempts count manifest entries, not network requests.',
       'Retained counts include historical originals; gap counts describe latest checks and can overlap retained counts.',

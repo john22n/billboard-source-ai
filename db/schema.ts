@@ -175,6 +175,7 @@ export const nutshellLeads = pgTable(
       state: 'pending' | 'running' | 'captured'
       attempts: number
       nextAttemptAt: string
+      lastAttemptedAt?: string
       runId?: string
       // Preserve revision-check priority across failed or expired claims.
       recheck?: boolean
@@ -183,6 +184,7 @@ export const nutshellLeads = pgTable(
       state: 'idle' | 'running' | 'partial'
       attempts: number
       nextAttemptAt: string
+      lastAttemptedAt?: string
       lastSyncedAt?: string
       knownEmailCount?: number
       paginationComplete?: boolean

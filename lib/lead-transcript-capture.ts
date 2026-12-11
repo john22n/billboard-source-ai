@@ -70,6 +70,7 @@ export async function processTranscriptCapture(leadId?: number) {
       lead.transcriptCapture.state === 'captured' ||
       lead.transcriptCapture.recheck === true,
     attempts: lead.transcriptCapture.attempts + 1,
+    lastAttemptedAt: now.toISOString(),
     nextAttemptAt: new Date(now.getTime() + 120_000).toISOString(),
   }
   const [claimed] = await db
@@ -109,6 +110,7 @@ export async function processTranscriptCapture(leadId?: number) {
           state: run?.state === 'completed' ? 'captured' : 'pending',
           recheck: claim.recheck,
           attempts: run?.state === 'completed' ? 0 : claim.attempts,
+          lastAttemptedAt: claim.lastAttemptedAt,
           nextAttemptAt: new Date(
             Date.now() +
               (run?.state === 'completed'

@@ -212,6 +212,7 @@ function buildLeaseClaim(
     ...previous,
     state: 'running',
     attempts: (previous?.attempts ?? 0) + 1,
+    lastAttemptedAt: now.toISOString(),
     nextAttemptAt: new Date(now.getTime() + LEASE_MS).toISOString(),
   }
   if (previous?.lastSyncedAt) claim.lastSyncedAt = previous.lastSyncedAt
@@ -358,6 +359,7 @@ function buildOutcomeState(options: {
   return {
     state: next.state,
     attempts: options.failed ? options.claim.attempts : 0,
+    lastAttemptedAt: options.claim.lastAttemptedAt,
     nextAttemptAt: next.nextAttemptAt,
     paginationComplete: options.paginationComplete,
     scan: options.scan,
