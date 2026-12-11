@@ -490,6 +490,279 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'links scoped constraints to reviewed responses and downgrades revised evidence without changing history',
+  async () => {
+    vi.stubEnv(
+      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
+      JSON.stringify({
+        accountId: 'synthetic-account',
+        approvedBy: 'synthetic-operator',
+        approvedAt: '2026-01-01T00:00:00Z',
+        capacity: 'https://example.test/capacity',
+        retentionPolicy: 'https://example.test/retention',
+        permittedReaders: 'https://example.test/readers',
+        deletionHandling: 'https://example.test/deletion',
+        keyRecoveryRotation: 'https://example.test/keys',
+      }),
+    )
+    const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
+    const analysis = createEvidenceAnalysis({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7),
+      leadId: 101,
+      reviewerId: 'synthetic-admin',
+    })
+    let text =
+      'Customer: A and B cost too much. Seller: discount A and B. Customer: I accept A but reject B.'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [{ id: '201-emails', body: text, links: { files: [] } }],
+          files: [],
+        }),
+      ),
+    )
+    const capture = await importer()
+    await capture.capture(scope)
+    const version = (await capture.read(101)).emails[0]
+    const reference = (passage: string) => ({
+      kind: 'email',
+      versionId: version.id,
+      field: 'body',
+      start: text.indexOf(passage),
+      end: text.indexOf(passage) + passage.length,
+      passage,
+    })
+    const base = {
+      statement: 'Synthetic reviewed interpretation',
+      knowledge: 'supported',
+      claimantRole: 'customer',
+      reviewStatus: 'reviewed',
+      location: 'A',
+      offer: 'discount',
+      definitionVersion: 'synthetic-constraints-v1',
+      references: [],
+    }
+    const obstacle = (
+      await analysis.write({
+        ...base,
+        category: 'customer_obstacle',
+        dimension: 'obstacle',
+        references: [reference('Customer: A and B cost too much.')],
+      })
+    ).fact
+    const action = (
+      await analysis.write({
+        ...base,
+        category: 'salesperson_action',
+        dimension: 'action',
+        claimantRole: 'salesperson',
+        references: [reference('Seller: discount A and B.')],
+      })
+    ).fact
+    const response = (
+      await analysis.write({
+        ...base,
+        category: 'customer_response',
+        dimension: 'response',
+        response: 'accepts',
+        references: [reference('Customer: I accept A but reject B.')],
+      })
+    ).fact
+    const link = (fact: { factId: string; revisionId: string }) => ({
+      factId: fact.factId,
+      revisionId: fact.revisionId,
+    })
+    const constraint = {
+      ...base,
+      category: 'constraint',
+      dimension: 'resolution',
+      claimantRole: 'analyst_inference',
+      constraint: {
+        state: 'customer_confirmed',
+        obstacle: link(obstacle),
+        action: link(action),
+        response: link(response),
+      },
+    }
+    const { POST, GET } =
+      await import('../app/api/nutshell/lead-tracking/[id]/analysis/route')
+    const context = { params: Promise.resolve({ id: '101' }) }
+    const posted = await POST(
+      new Request('http://example.test/analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(constraint),
+      }),
+      context,
+    )
+    expect(posted.status).toBe(201)
+    const accepted = (await posted.json()).fact
+    const report = await (
+      await GET(new Request('http://example.test'), context)
+    ).json()
+    expect(
+      report.facts.find(
+        (f: { factId: string }) => f.factId === accepted.factId,
+      ),
+    ).toMatchObject({
+      currentlySupported: true,
+      currentResolution: 'customer_confirmed',
+    })
+    expect(report.coverage.limitations.length).toBeGreaterThan(0)
+    expect(report.limitations.join(' ')).toMatch(/Missing dialogue, replies/)
+    for (const invalid of [
+      { ...constraint, location: 'B' },
+      { ...constraint, offer: 'another offer' },
+      { ...constraint, reviewStatus: 'unreviewed' },
+      {
+        ...constraint,
+        constraint: { ...constraint.constraint, response: link(action) },
+      },
+      {
+        ...constraint,
+        constraint: { ...constraint.constraint, response: null },
+      },
+      {
+        ...base,
+        category: 'customer_response',
+        dimension: 'response',
+        response: 'accepts',
+        claimantRole: 'provider_system',
+        references: [reference('Customer: I accept A but reject B.')],
+      },
+    ])
+      await expect(analysis.write(invalid)).rejects.toThrow()
+    const otherLead = createEvidenceAnalysis({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7),
+      leadId: 102,
+      reviewerId: 'synthetic-admin',
+    })
+    await expect(otherLead.write(constraint)).rejects.toThrow()
+    const bObstacle = (
+      await analysis.write({
+        ...base,
+        location: 'B',
+        category: 'customer_obstacle',
+        dimension: 'obstacle',
+        references: [reference('Customer: A and B cost too much.')],
+      })
+    ).fact
+    const bResponse = (
+      await analysis.write({
+        ...base,
+        location: 'B',
+        category: 'customer_response',
+        dimension: 'response',
+        response: 'rejects',
+        references: [reference('Customer: I accept A but reject B.')],
+      })
+    ).fact
+    const rejected = (
+      await analysis.write({
+        ...constraint,
+        location: 'B',
+        constraint: {
+          state: 'explicitly_unresolved',
+          obstacle: link(bObstacle),
+          action: null,
+          response: link(bResponse),
+        },
+      })
+    ).fact
+    const documented = (
+      await analysis.write({
+        ...constraint,
+        constraint: {
+          ...constraint.constraint,
+          state: 'action_documented',
+          response: null,
+        },
+      })
+    ).fact
+    const unknown = (
+      await analysis.write({
+        ...constraint,
+        knowledge: 'unknown',
+        constraint: {
+          state: 'unknown',
+          obstacle: null,
+          action: null,
+          response: null,
+        },
+      })
+    ).fact
+    const states = (await analysis.read()).facts
+    expect(states.find((f) => f.factId === rejected.factId)).toMatchObject({
+      currentResolution: 'explicitly_unresolved',
+    })
+    expect(states.find((f) => f.factId === documented.factId)).toMatchObject({
+      currentResolution: 'action_documented',
+    })
+    expect(states.find((f) => f.factId === unknown.factId)).toMatchObject({
+      currentlySupported: false,
+      currentResolution: 'unknown',
+    })
+    // Revising the human interpretation invalidates links to the earlier review.
+    await analysis.write({
+      ...base,
+      category: 'customer_response',
+      dimension: 'response',
+      response: 'rejects',
+      references: [reference('Customer: I accept A but reject B.')],
+      factId: response.factId,
+      expectedRevisionId: response.revisionId,
+    })
+    expect(
+      (await analysis.read()).facts.find((f) => f.factId === accepted.factId),
+    ).toMatchObject({
+      currentlySupported: false,
+      currentResolution: 'unknown',
+    })
+    await expect(analysis.write(constraint)).rejects.toThrow()
+    // Source edits similarly invalidate current support, not the historical record.
+    text =
+      'Customer: the discount has been withdrawn; both locations remain too expensive.'
+    await capture.capture(scope)
+    const revised = await analysis.read()
+    expect(
+      revised.facts.find((f) => f.factId === rejected.factId),
+    ).toMatchObject({ currentlySupported: false, currentResolution: 'unknown' })
+    expect(
+      revised.history.find((f) => f.revisionId === accepted.revisionId),
+    ).toMatchObject({
+      constraint: { state: 'customer_confirmed' },
+      reviewerId: 'synthetic-admin',
+    })
+    expect((await capture.emailOriginal(101, version.id)).body).toContain(
+      'I accept A but reject B',
+    )
+    await expect(
+      analysis.write({
+        ...constraint,
+        constraint: {
+          ...constraint.constraint,
+          state: 'action_documented',
+          response: null,
+        },
+      }),
+    ).rejects.toThrow()
+    const ciphertext = await pool.query(
+      'SELECT encrypted_content FROM lead_analysis_revisions',
+    )
+    expect(JSON.stringify(ciphertext.rows)).not.toContain(
+      'Synthetic reviewed interpretation',
+    )
+    vi.unstubAllEnvs()
+  },
+)
+
+it.skipIf(!enabled)(
   'gates analysis on the coverage version and unapproved release without bypassing lead authorization',
   async () => {
     const capture = await importer([101, 999])
