@@ -10,6 +10,7 @@ const origin = 'https://app.nutshell.com'
 const MAX_TIMELINE_PAGES = 20
 const PAGE_SIZE = 100
 const MAX_EMAILS_PER_RUN = 20
+const MAX_RECHECKS_PER_RUN = 5
 const LEASE_MS = 120_000
 const ACTIVE_REFRESH_MS = 15 * 60 * 1000
 const CLOSED_REFRESH_MS = 24 * 60 * 60 * 1000
@@ -153,11 +154,12 @@ async function listTimelineEmails(
 async function selectPendingEmails(
   crmLeadId: number,
   discovered: DiscoveredEmail[],
+  sweepStartedAt: string,
 ) {
   const pool = await getPgPool()
   // A stored body alone is not completion: retry missing content/files too.
-  const existing = await pool.query<{ emailId: string }>(
-    `SELECT DISTINCT entry->>'emailId' AS "emailId"
+  const existing = await pool.query<{ emailId: string; checkedAt: Date }>(
+    `SELECT entry->>'emailId' AS "emailId", max(runs.started_at) AS "checkedAt"
      FROM lead_capture_runs runs
      JOIN lead_records leads ON leads.id = runs.lead_id,
      LATERAL jsonb_array_elements(runs.manifest) entry
@@ -167,16 +169,39 @@ async function selectPendingEmails(
        AND NOT EXISTS (
          SELECT 1 FROM jsonb_array_elements(entry->'files') file
          WHERE file->>'state' <> 'captured'
-       )`,
+       )
+     GROUP BY entry->>'emailId'`,
     [crmLeadId],
   )
-  const capturedIds = new Set(existing.rows.map((row) => row.emailId))
-  const uncapturedConfirmed = discovered.filter(
-    (entry) =>
-      entry.decision === 'confirmed' && !capturedIds.has(entry.emailId),
+  const completed = new Map(
+    existing.rows.map((row) => [row.emailId, row.checkedAt.getTime()]),
   )
-  const uncertain = discovered.filter((entry) => entry.decision === 'uncertain')
-  return [...uncapturedConfirmed, ...uncertain]
+  // Only success in THIS sweep suppresses an interrupted retry. Historical
+  // completion must not hide later edits, attachment changes or access loss.
+  const pending = discovered.filter(
+    (entry) =>
+      entry.decision === 'uncertain' ||
+      (completed.get(entry.emailId) ?? 0) < Date.parse(sweepStartedAt),
+  )
+  const fresh = pending.filter(
+    (entry) => entry.decision !== 'confirmed' || !completed.has(entry.emailId),
+  )
+  const rechecks = pending.filter(
+    (entry) => entry.decision === 'confirmed' && completed.has(entry.emailId),
+  )
+  const selectedRechecks = rechecks.slice(0, MAX_RECHECKS_PER_RUN)
+  const selectedFresh = fresh.slice(
+    0,
+    MAX_EMAILS_PER_RUN - selectedRechecks.length,
+  )
+  // New/incomplete evidence runs first, before slow re-downloads spend the deadline.
+  return {
+    batch: [...selectedFresh, ...selectedRechecks],
+    remaining: [
+      ...fresh.slice(selectedFresh.length),
+      ...rechecks.slice(selectedRechecks.length),
+    ],
+  }
 }
 
 function buildLeaseClaim(
@@ -187,6 +212,7 @@ function buildLeaseClaim(
     ...previous,
     state: 'running',
     attempts: (previous?.attempts ?? 0) + 1,
+    lastAttemptedAt: now.toISOString(),
     nextAttemptAt: new Date(now.getTime() + LEASE_MS).toISOString(),
   }
   if (previous?.lastSyncedAt) claim.lastSyncedAt = previous.lastSyncedAt
@@ -333,6 +359,7 @@ function buildOutcomeState(options: {
   return {
     state: next.state,
     attempts: options.failed ? options.claim.attempts : 0,
+    lastAttemptedAt: options.claim.lastAttemptedAt,
     nextAttemptAt: next.nextAttemptAt,
     paginationComplete: options.paginationComplete,
     scan: options.scan,
@@ -420,6 +447,7 @@ async function executeEmailSync(options: {
     paginationComplete: false,
     hasGaps: false,
   }
+  scan.startedAt ??= new Date().toISOString()
   let knownEmailCount = options.previousCount
   if (!scan.pending.length) {
     const timeline = await listTimelineEmails(
@@ -445,13 +473,16 @@ async function executeEmailSync(options: {
     scan.pending = timeline.emails
   }
   // Interrupted attempts may have stored some originals before the lease ended.
-  scan.pending = await selectPendingEmails(options.crmLeadId, scan.pending)
-  const batch = scan.pending.slice(0, MAX_EMAILS_PER_RUN)
+  const { batch, remaining } = await selectPendingEmails(
+    options.crmLeadId,
+    scan.pending,
+    scan.startedAt,
+  )
   const captured = batch.length
     ? await captureEmailBatch(options, batch)
     : { capturedEmails: 0, runId: undefined, hasGaps: false }
   options.signal.throwIfAborted()
-  scan.pending = scan.pending.slice(batch.length)
+  scan.pending = remaining
   scan.hasGaps ||= captured.hasGaps
   const finished = scan.paginationComplete && scan.pending.length === 0
   return {

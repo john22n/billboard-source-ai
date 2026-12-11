@@ -84,7 +84,7 @@ beforeAll(async () => {
     for (const sql of m.sql) await source.query(sql)
   }
   // The historical Neon source does not contain post-cutover tables.
-  await source.query(`DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
+  await source.query(`DROP TABLE call_assessments,lead_analysis_revisions,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
     DROP TABLE lead_tracking_history,lead_tracking_inbox,lead_tracking_state;
     DROP TABLE lead_notifications,nutshell_webhook_inbox,nutshell_lead_summary_snapshot,lead_discovery_state;
     ALTER TABLE art_wizard_settings DROP COLUMN image_settings;

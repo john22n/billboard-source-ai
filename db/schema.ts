@@ -175,18 +175,24 @@ export const nutshellLeads = pgTable(
       state: 'pending' | 'running' | 'captured'
       attempts: number
       nextAttemptAt: string
+      lastAttemptedAt?: string
       runId?: string
+      // Preserve revision-check priority across failed or expired claims.
+      recheck?: boolean
     }>(),
     emailCapture: jsonb('email_capture').$type<{
       state: 'idle' | 'running' | 'partial'
       attempts: number
       nextAttemptAt: string
+      lastAttemptedAt?: string
       lastSyncedAt?: string
       knownEmailCount?: number
       paginationComplete?: boolean
       runId?: string
       lastError?: string
       scan?: {
+        // Successes since this sweep began suppress interrupted duplicate reads.
+        startedAt?: string
         nextPage: number
         pending: {
           emailId: string
@@ -625,4 +631,5 @@ export {
   leadDocumentAttachments,
   leadNoteVersions,
   leadEmailVersions,
+  leadAnalysisRevisions,
 } from './attachment-schema'
