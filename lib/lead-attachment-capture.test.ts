@@ -708,15 +708,9 @@ it.skipIf(!enabled)(
       currentlySupported: false,
       currentResolution: 'unknown',
     })
-    // Revising the human interpretation invalidates links to the earlier review.
-    await analysis.write({
-      ...base,
-      category: 'customer_response',
-      dimension: 'response',
-      response: 'rejects',
-      references: [reference('Customer: I accept A but reject B.')],
-      factId: response.factId,
-      expectedRevisionId: response.revisionId,
+    await capture.capture({
+      ...scope,
+      emails: [{ ...scope.emails[0], decision: 'uncertain' }],
     })
     expect(
       (await analysis.read()).facts.find((f) => f.factId === accepted.factId),
@@ -725,6 +719,66 @@ it.skipIf(!enabled)(
       currentResolution: 'unknown',
     })
     await expect(analysis.write(constraint)).rejects.toThrow()
+    await capture.capture(scope)
+    expect(
+      (await analysis.read()).facts.find((f) => f.factId === accepted.factId),
+    ).toMatchObject({
+      currentlySupported: true,
+      currentResolution: 'customer_confirmed',
+    })
+    // Revising the human interpretation invalidates links to the earlier review.
+    const correctedResponse = (
+      await analysis.write({
+        ...base,
+        category: 'customer_response',
+        dimension: 'response',
+        response: 'rejects',
+        references: [reference('Customer: I accept A but reject B.')],
+        factId: response.factId,
+        expectedRevisionId: response.revisionId,
+      })
+    ).fact
+    expect(
+      (await analysis.read()).facts.find((f) => f.factId === accepted.factId),
+    ).toMatchObject({
+      currentlySupported: false,
+      currentResolution: 'unknown',
+    })
+    await expect(analysis.write(constraint)).rejects.toThrow()
+    const correctedConstraint = (
+      await analysis.write({
+        ...constraint,
+        factId: accepted.factId,
+        expectedRevisionId: accepted.revisionId,
+        constraint: {
+          ...constraint.constraint,
+          state: 'explicitly_unresolved',
+          response: link(correctedResponse),
+        },
+      })
+    ).fact
+    expect(correctedConstraint).toMatchObject({
+      revision: 2,
+      supersedesRevisionId: accepted.revisionId,
+    })
+    expect(
+      (await analysis.read()).facts.find((f) => f.factId === accepted.factId),
+    ).toMatchObject({
+      currentlySupported: true,
+      currentResolution: 'explicitly_unresolved',
+    })
+    await expect(
+      analysis.write({
+        ...constraint,
+        factId: accepted.factId,
+        expectedRevisionId: accepted.revisionId,
+        constraint: {
+          ...constraint.constraint,
+          state: 'explicitly_unresolved',
+          response: link(correctedResponse),
+        },
+      }),
+    ).rejects.toMatchObject({ status: 409 })
     // Source edits similarly invalidate current support, not the historical record.
     text =
       'Customer: the discount has been withdrawn; both locations remain too expensive.'

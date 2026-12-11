@@ -214,9 +214,53 @@ POST returns `{fact, coverage}`. Server-added fact fields are `leadId`, `factId`
 
 GET returns `{contractVersion:"lead-evidence-analysis-v1", coverage, facts, history, limitations}`. `facts` contains the latest revision of each fact plus `currentlySupported`; this requires supported knowledge and references that still pass validation. A newly ambiguous association makes it false with `supportLimitation`, without rewriting historical reviews. `history` contains every immutable interpretation, ordered by revision then creation time/ID, and is audit history, **not a list of currently confirmed facts**. Contradictory statements/revisions are preserved, not automatically resolved. Matching passages does not prove a statement follows from them; the human reviewer must inspect semantics, scope and attribution. Explicit unknown statements are the safe representation of insufficient evidence.
 
-The reusable server boundary is `createEvidenceAnalysis({pool, accountId, encryptionKey, leadId, reviewerId}).read()/write(input)`. #195/#196 should extend the discriminated fact contract and validation here for constraints/milestones/classification rather than storing new originals or bypassing reference checks; #197 must consume current facts with coverage and the stated comparison limitations. Those behaviors are not implemented by this slice.
+The reusable server boundary is `createEvidenceAnalysis({pool, accountId, encryptionKey, leadId, reviewerId}).read()/write(input)`. #195 extends that boundary for constraints below; #196 must extend it for milestones/classification rather than storing new originals or bypassing reference checks. #197 must consume current facts with coverage and the stated comparison limitations. Milestones, exchange classification and comparisons are not implemented by this slice.
 
 Migration `0027_lead_analysis_revisions` adds an additive derived revision table and its Drizzle snapshot/journal. Only opaque IDs, revision counters and creation timestamps are plaintext. Statements, passages, scope labels, attribution, review identity, provenance and approval references are AES-256-GCM encrypted with the existing capture key, with account/lead/revision-bound authenticated data. Originals are not copied or rewritten. Local deletion of a Lead Evidence Record cascades to derived revisions; this is a storage constraint, not approval for deletion automation. Key recovery/rotation and retention execution still require the operational decisions below. Reads observe coverage and revisions, not a transactionally frozen provider/capture snapshot; consumers must honor returned limitations and re-read before decisions. Production volume/capacity must be assessed before enabling this per-lead full-history report.
+
+### Linked constraint interpretations (#195)
+
+The same GET/POST route, approval gate, encrypted revision table and `lead-evidence-analysis-v1` envelope now accept three additional category/dimension pairs. No migration, original store, provider call or activation is introduced:
+
+- `customer_obstacle` / `obstacle`: a customer-attributed need or obstacle, using the existing exact retained-text references.
+- `customer_response` / `response`: customer attribution plus a required `response` classification of `accepts`, `rejects`, `obstacle_remains`, or `unknown`. `accepts` requires supported knowledge and explicit human review. The session-bound reviewer, review timestamp and definition version are accountable provenance for this semantic judgment; exact passage matching does **not** prove acceptance, speaker identity or scope.
+- `constraint` / `resolution`: an analyst-attributed interpretation with `references: []` and a required strict `constraint` object. It links existing facts instead of duplicating their passages:
+
+```json
+{
+  "state": "customer_confirmed",
+  "obstacle": { "factId": "<obstacle UUID>", "revisionId": "<review UUID>" },
+  "action": {
+    "factId": "<salesperson action UUID>",
+    "revisionId": "<review UUID>"
+  },
+  "response": {
+    "factId": "<customer response UUID>",
+    "revisionId": "<review UUID>"
+  }
+}
+```
+
+All three link keys are required but nullable. `response` classification is only permitted on customer-response facts; `constraint` is only permitted on constraint facts. Existing starting-condition and salesperson-action payloads remain valid.
+
+Every supplied link must resolve to the latest reviewed, supported, retained-text fact on this lead, of the corresponding category and claimant role (customer for obstacle/response, salesperson for action). Its `location` **and** `offer` must exactly equal the constraint's labels, including nulls. Null is unspecified scope, not a wildcard. Labels are human-assigned lead-local identities, not inventory verification. A response about two locations needs separately scoped interpretations; acceptance of A cannot satisfy a B constraint. Wrong lead, role, scope, superseded revision or invalid source support returns 400.
+
+Resolution requirements are conservative:
+
+| State                   | Required linked evidence                                                                       |
+| ----------------------- | ---------------------------------------------------------------------------------------------- |
+| `customer_confirmed`    | Obstacle, salesperson action, and reviewed customer response classified `accepts`.             |
+| `action_documented`     | Obstacle and salesperson action, with no linked response; acceptance remains unavailable.      |
+| `explicitly_unresolved` | Obstacle and customer response classified `rejects` or `obstacle_remains`; action is optional. |
+| `unknown`               | Insufficient evidence; all links may be null. Any supplied link must still validate.           |
+
+Unknown state requires `knowledge: "unknown"`; every other state requires supported knowledge and a reviewed constraint interpretation. A missing obstacle or missing response cannot establish confirmation. Won/Complete observations, seller proposals and later signature notices are not customer-response links and cannot satisfy confirmation. Uncertain dialogue stays unknown rather than being reconstructed. The linked structure does not assert a verified email reply relationship or infer timing; exchange and milestone work remains #196.
+
+Constraint validation additionally requires each linked Source Version to be the last successfully observed version of that source in the existing capture manifests, with present retained association and no stale freshness flag. This uses observations rather than first-retention order, so a source reverting to an earlier immutable version can be reviewed again. Revised, ambiguous, deleted, inaccessible, missing or stale sources cannot establish a current resolution. A retained note without scheduled freshness may still support a review; that is not a freshness guarantee. Ordinary #194 facts may continue citing historical originals, but constraints apply the stricter current-support check.
+
+GET adds `currentResolution` to constraint facts. If any link or source no longer validates, it returns `currentResolution: "unknown"`, `currentlySupported: false` and `supportLimitation`; the stored `constraint.state` and all historical reviews remain unchanged. Consumers must use **currentResolution**, not the historical state, for current conclusions. Revise a constraint with the same `factId` and `expectedRevisionId` to record a changed interpretation or new links. Revising a linked fact invalidates old links until the constraint is reviewed again, even if its passage is unchanged. The report retains coverage, transcript-quality observations and the explicit missing-dialogue/unavailable-reply limitation. Null links report unavailable components, not proof that no conversation happened.
+
+Contradictory human interpretations are retained, not reconciled by a semantic classifier. Reviewers must consider contrary evidence and revise the same fact/constraint identity for a changed interpretation; unrelated fact identities are not automatically merged by matching labels. The API enforces evidence identity, scope and attribution contracts, not the truth of a human's semantic classification. Reads are observational, not a frozen capture snapshot; re-read before decisions. Synthetic tests establish these boundaries, not live coverage or policy approval.
 
 ### Outstanding production release decisions
 
