@@ -548,7 +548,7 @@ export function createEvidenceAnalysis(options: {
       limitations: [
         'Passage matching proves text identity, not semantic truth or claimant identity. Human review supplies attribution.',
         'Missing dialogue, replies and document contents remain unknown. Source times are provider-reported, not verified event times.',
-        'Use current classifications and timing.phase, not historical reviews. Closing signatures, post-close execution and unknown timing are not early predictors.',
+        'Use current classifications, timing.phase and timing.analyticalRole, not historical reviews. Signatures are closing evidence regardless of chronological phase, never early predictors. Post-close execution and unknown timing are not early predictors.',
         'Independent textual corroboration is human-reviewed, not payment reconciliation or executed-contract inspection. Baseline Won/Complete observation is not a close timestamp.',
       ],
     }
@@ -831,12 +831,12 @@ function timingReport(
 ) {
   const eventAt = fact.eventTime?.at ?? null
   return {
-    phase: timingPhase(
-      supported,
-      fact.milestone?.kind,
-      eventAt,
-      recordedCloseAt,
-    ),
+    phase: timingPhase(supported, eventAt, recordedCloseAt),
+    analyticalRole: !supported
+      ? 'unknown'
+      : fact.milestone?.kind === 'signature'
+        ? 'closing_evidence'
+        : null,
     eventAt,
     recordedCloseAt,
     closeObservedAt,
@@ -849,12 +849,10 @@ function timingReport(
 
 function timingPhase(
   supported: boolean,
-  milestone: string | undefined,
   eventAt: string | null,
   closeAt: string | null,
 ) {
   if (!supported) return 'unknown'
-  if (milestone === 'signature') return 'closing'
   if (!eventAt || !closeAt) return 'unknown'
   const difference = Date.parse(eventAt) - Date.parse(closeAt)
   if (difference < 0) return 'pre_close'
