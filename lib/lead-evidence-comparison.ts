@@ -323,6 +323,7 @@ export async function createEvidenceComparison(
   return {
     contractVersion: 'lead-evidence-comparison-v1',
     generatedAt: new Date().toISOString(),
+    dimensionRoles: { 'milestone.signature': 'closing_evidence' },
     selection,
     counts: {
       requested: parsed.leadIds.length,
@@ -349,7 +350,7 @@ export async function createEvidenceComparison(
       'Only currently supported, explicitly human-reviewed event times place evidence within the window. Outside-window facts are excluded; absent/unsupported times stay in separate window:unknown buckets. Current known states with undated evidence are not within-window evidence. Source, capture and review times are not event times.',
       'Coverage is current at read time, not window-filtered historical coverage. Exclusion policy removes leads with capture-coverage or outcome gaps; missing analytical dimensions and unknown event timing remain disclosed, not evidence of failed capture. Neither policy requires or asserts complete communications.',
       'Dimensions count unique leads in each state/phase, not facts, versions or history. Buckets can overlap for locations, offers or conflicting human interpretations; sums need not equal the group denominator. Unknown is not proof of absence.',
-      'Starting conditions are separate from salesperson actions. Signatures are closing evidence; post-close execution and unknown timing are not early predictors. Won and Complete independently establish neither payment nor installation.',
+      'Starting conditions are separate from salesperson actions. Signatures are closing evidence regardless of chronological phase, never early predictors. Post-close execution and unknown timing are not early predictors. Won and Complete independently establish neither payment nor installation.',
       'Reads are observational, sequential and not a frozen database snapshot. Current-support checks and coverage limitations from per-lead analysis still apply. Exact passages verify text identity, not human semantic truth.',
     ],
   }
