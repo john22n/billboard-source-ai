@@ -6,7 +6,7 @@ import {
 } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { and, asc, eq, ne, isNotNull } from 'drizzle-orm'
+import { and, asc, eq, ne, isNotNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { nutshellLeads, leadTrackingState } from '@/db/schema'
 import {
@@ -892,14 +892,15 @@ export function createAttachmentCapture(options: {
       const state = !gaps ? 'completed' : pagesRetrieved ? 'partial' : 'failed'
       await database
         .update(leadCaptureRuns)
-        .set({ state, endedAt: new Date() })
+        // Match the database clock and precision used by started_at.
+        .set({ state, endedAt: sql`clock_timestamp()` })
         .where(eq(leadCaptureRuns.id, run.id))
       return { id: run.id, state }
     } catch {
       if (runId)
         await database
           .update(leadCaptureRuns)
-          .set({ state: 'failed', endedAt: new Date() })
+          .set({ state: 'failed', endedAt: sql`clock_timestamp()` })
           .where(eq(leadCaptureRuns.id, runId))
           .catch(() => {})
       throw new Error('Capture failed; inspect the local capture-run log')
