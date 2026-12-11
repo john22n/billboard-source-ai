@@ -388,15 +388,23 @@ test('captures full platform email exchanges from webhook post-response work, is
     ]),
   )
 
-  // Make lead immediately due again and verify already-captured emails are skipped.
+  // A due sweep rechecks retained sources while unchanged originals deduplicate.
   await pool.query(
     `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 501`,
     [new Date(Date.now() - 1000).toISOString()],
   )
   fetchedEmailUrls.length = 0
   const second = await processEmailCapture(501)
-  expect(second).toMatchObject({ state: 'partial', capturedEmails: 0 })
-  expect(fetchedEmailUrls).toEqual([])
+  expect(second).toMatchObject({ state: 'partial', capturedEmails: 2 })
+  expect(fetchedEmailUrls).toHaveLength(2)
+  const rechecked = await reader.read(501)
+  expect(rechecked.emails).toEqual(trace.emails)
+  expect(rechecked.attachments).toEqual(trace.attachments)
+  expect((await reader.coverage(501)).emails.counts).toMatchObject({
+    uniqueSources: 4,
+    versions: 2,
+    attempts: 8,
+  })
 })
 
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
