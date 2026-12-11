@@ -1090,7 +1090,7 @@ it.skipIf(!enabled)(
       reviewerId: 'synthetic-admin',
     })
     let text =
-      'Customer: A and B cost too much. Seller: discount A and B. Customer: I accept A but reject B.'
+      "Customer: A and B cost too much. Seller: discount A and B. Customer: I accept A but reject B. Customer: I'll consider it. Customer: I reject A. Customer: A remains too expensive."
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
@@ -1283,6 +1283,101 @@ it.skipIf(!enabled)(
     expect(states.find((f) => f.factId === unknown.factId)).toMatchObject({
       currentlySupported: false,
       currentResolution: 'unknown',
+    })
+    const noncommittal = {
+      ...base,
+      category: 'customer_response',
+      dimension: 'response',
+      response: 'unknown',
+      references: [reference("Customer: I'll consider it.")],
+    }
+    let linkedResponse = (await analysis.write(noncommittal)).fact
+    const originalResponseLink = link(linkedResponse)
+    const withResponse = {
+      ...constraint,
+      constraint: {
+        ...constraint.constraint,
+        state: 'action_documented',
+        response: originalResponseLink,
+      },
+    }
+    const initialDocumented = (await analysis.write(withResponse)).fact
+    let revisedDocumented = initialDocumented
+    expect(
+      (await analysis.read()).facts.find(
+        (f) => f.factId === initialDocumented.factId,
+      ),
+    ).toMatchObject({
+      currentlySupported: true,
+      currentResolution: 'action_documented',
+      constraint: { response: originalResponseLink },
+    })
+    for (const role of ['obstacle', 'action'])
+      await expect(
+        analysis.write({
+          ...withResponse,
+          constraint: { ...withResponse.constraint, [role]: null },
+        }),
+      ).rejects.toThrow()
+    for (const [responseState, passage, resolution] of [
+      ['accepts', 'Customer: I accept A but reject B.', 'customer_confirmed'],
+      ['rejects', 'Customer: I reject A.', 'explicitly_unresolved'],
+      [
+        'obstacle_remains',
+        'Customer: A remains too expensive.',
+        'explicitly_unresolved',
+      ],
+    ]) {
+      linkedResponse = (
+        await analysis.write({
+          ...noncommittal,
+          response: responseState,
+          references: [reference(passage)],
+          factId: linkedResponse.factId,
+          expectedRevisionId: linkedResponse.revisionId,
+        })
+      ).fact
+      expect(
+        (await analysis.read()).facts.find(
+          (f) => f.factId === initialDocumented.factId,
+        ),
+      ).toMatchObject({
+        currentlySupported: false,
+        currentResolution: 'unknown',
+      })
+      const revisedLinks = {
+        ...withResponse.constraint,
+        response: link(linkedResponse),
+      }
+      await expect(
+        analysis.write({ ...withResponse, constraint: revisedLinks }),
+      ).rejects.toThrow('Resolution not supported')
+      revisedDocumented = (
+        await analysis.write({
+          ...withResponse,
+          factId: revisedDocumented.factId,
+          expectedRevisionId: revisedDocumented.revisionId,
+          constraint: { ...revisedLinks, state: resolution },
+        })
+      ).fact
+      expect(
+        (await analysis.read()).facts.find(
+          (f) => f.factId === initialDocumented.factId,
+        ),
+      ).toMatchObject({
+        currentlySupported: true,
+        currentResolution: resolution,
+      })
+    }
+    expect(
+      (await analysis.read()).history.find(
+        (f) => f.revisionId === initialDocumented.revisionId,
+      ),
+    ).toMatchObject({
+      constraint: {
+        state: 'action_documented',
+        response: originalResponseLink,
+      },
     })
     await capture.capture({
       ...scope,
