@@ -29,6 +29,144 @@ vi.mock('@/lib/config', () => ({
 }))
 const pdf = Buffer.from('%PDF-1.7\nsynthetic contract A\n%%EOF')
 const origin = 'https://app.nutshell.com'
+const comparisonPath = '../app/api/nutshell/lead-tracking/comparison/route'
+it.runIf(enabled)(
+  'compares unique selected leads with independent outcomes, coverage and explicit exclusions through the admin boundary',
+  async () => {
+    const { POST } = await import(comparisonPath)
+    const selection = {
+      leadIds: [101, 101, 102, 103, 104, 105, 106, 999, 888],
+      question: 'Which reviewed conditions are documented by outcome?',
+      selectionRules:
+        'Synthetic outcome-enriched convenience sample; not a population cohort',
+      selectionKind: 'outcome_enriched',
+      observationWindow: {
+        start: '2026-01-01T00:00:00Z',
+        end: '2027-01-01T00:00:00Z',
+      },
+      gapPolicy: 'disclose',
+    }
+    const request = (body: unknown = selection) =>
+      new Request('http://example.test/comparison', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', '')
+    session.role = 'admin'
+    expect((await POST(request())).status).toBe(503)
+    vi.stubEnv(
+      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
+      JSON.stringify({
+        accountId: 'synthetic-account',
+        approvedBy: 'synthetic-operator',
+        approvedAt: '2026-01-01T00:00:00Z',
+        capacity: 'https://example.test/capacity',
+        retentionPolicy: 'https://example.test/retention',
+        permittedReaders: 'https://example.test/readers',
+        deletionHandling: 'https://example.test/deletion',
+        keyRecoveryRotation: 'https://example.test/keys',
+      }),
+    )
+    for (const role of [null, 'user']) {
+      session.role = role
+      expect((await POST(request())).status).toBe(403)
+    }
+    session.role = 'admin'
+    for (const [id, status, complete] of [
+      [101, 'won', true],
+      [102, 'won', false],
+      [103, 'lost', true],
+      [104, 'cancelled', false],
+      [105, 'pending', false],
+    ]) {
+      await pool.query(
+        "INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES ($1, 'baseline', $2, '2026-12-01T12:00:00Z')",
+        [id, JSON.stringify({ status, isComplete: complete, closedAt: null })],
+      )
+    }
+    const response = await POST(request())
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const report = await response.json()
+    expect(report.selection).toMatchObject({
+      ...selection,
+      leadIds: [101, 102, 103, 104, 105, 106, 999, 888],
+    })
+    expect(report.counts).toEqual({
+      requested: 9,
+      selected: 8,
+      included: 6,
+      excluded: 2,
+    })
+    expect(report.exclusions).toEqual([
+      { leadId: 999, reasons: ['ineligible_or_unknown_lead'] },
+      { leadId: 888, reasons: ['ineligible_or_unknown_lead'] },
+    ])
+    expect(
+      report.groups.map((group: { outcome: string; leads: number }) => [
+        group.outcome,
+        group.leads,
+      ]),
+    ).toEqual([
+      ['won', 2],
+      ['lost', 1],
+      ['cancelled', 1],
+      ['unresolved', 1],
+      ['unknown', 1],
+    ])
+    expect(report.groups[0].complete).toEqual({ yes: 1, no: 1, unknown: 0 })
+    expect(report.groups[1].complete.yes).toBe(1)
+    expect(report.groups[4].complete.unknown).toBe(1)
+    expect(report.groups[0].coverage.leadsWithGaps).toBe(2)
+    expect(report.groups[0].dimensions['starting_condition.budget']).toEqual([
+      { state: 'unknown', phase: 'unknown', leads: 2 },
+    ])
+    expect(report.groups[0].dimensions['customer_response.response']).toEqual([
+      { state: 'unknown', phase: 'unknown', leads: 2 },
+    ])
+    expect(JSON.stringify(report)).not.toMatch(/conversionRate|conversion_rate/)
+    const excluded = await (
+      await POST(request({ ...selection, gapPolicy: 'exclude' }))
+    ).json()
+    expect(excluded.counts).toEqual({
+      requested: 9,
+      selected: 8,
+      included: 0,
+      excluded: 8,
+    })
+    const outside = await (
+      await POST(
+        request({
+          ...selection,
+          observationWindow: {
+            start: '2025-01-01T00:00:00Z',
+            end: '2026-01-01T00:00:00Z',
+          },
+        }),
+      )
+    ).json()
+    expect(outside.groups[4].leads).toBe(6)
+    expect(outside.groups[4].complete.unknown).toBe(6)
+    expect((await POST(request({ ...selection, question: '' }))).status).toBe(
+      400,
+    )
+    expect(
+      (
+        await POST(
+          request({
+            ...selection,
+            observationWindow: {
+              start: '2027-01-01T00:00:00Z',
+              end: '2026-01-01T00:00:00Z',
+            },
+          }),
+        )
+      ).status,
+    ).toBe(400)
+    vi.unstubAllEnvs()
+  },
+)
 const scope = {
   leadId: 101,
   emails: [
