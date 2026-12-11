@@ -126,7 +126,7 @@ test.skipIf(!enabled)(
           'SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations',
         )
       ).rows,
-    ).toEqual([{ count: 27 }])
+    ).toEqual([{ count: migrations.length }])
     expect(
       (
         await client.query(
@@ -227,7 +227,7 @@ test.skipIf(!enabled)(
       await admin.query('SELECT pg_advisory_unlock(181818,25432)')
     }
     await expect(migrateProductionSchema(client)).resolves.toMatchObject({
-      applied: 12,
+      applied: migrations.length - 15,
     })
   },
 )
@@ -263,7 +263,7 @@ test.skipIf(!enabled)(
     ).toEqual([{ value: '1234.57' }])
     await client.query('DROP TABLE lead_documents')
     await expect(migrateProductionSchema(client)).resolves.toMatchObject({
-      applied: 12,
+      applied: migrations.length - 15,
     })
   },
 )
