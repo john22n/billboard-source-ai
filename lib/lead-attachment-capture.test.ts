@@ -842,7 +842,7 @@ it.skipIf(!enabled)(
     })
     const texts = [
       'Can you send the invoice?',
-      'Replying to your invoice request. Payment received 2026-12-02T10:00:00Z. Earlier payment received 2026-11-29T10:00:00Z. Choose credit card. Automated signature notice. Quoted: Can you send the invoice? Newsletter.',
+      'Replying to your invoice request. Payment received 2026-12-02T10:00:00Z. Earlier payment received 2026-11-29T10:00:00Z. Choose credit card. Automated signature notice. Quoted: Can you send the invoice? Newsletter. Creative approved. Production finished. Installation completed. Campaign launched.',
     ]
     vi.stubGlobal(
       'fetch',
@@ -968,6 +968,7 @@ it.skipIf(!enabled)(
       ...base,
       category: 'milestone',
       dimension: 'milestone',
+      references: [reference(1, 'Payment received 2026-12-02T10:00:00Z.')],
       milestone: { kind: 'payment', status: 'reported', basis: 'event_report' },
       eventTime: { at: '2026-12-02T10:00:00Z', referenceIndex: 0 },
     }
@@ -975,6 +976,7 @@ it.skipIf(!enabled)(
     await expect(
       analysis.write({
         ...milestone,
+        references: [reference(1, 'Choose credit card.')],
         milestone: {
           kind: 'payment',
           status: 'reported',
@@ -985,6 +987,7 @@ it.skipIf(!enabled)(
     await expect(
       analysis.write({
         ...milestone,
+        references: [reference(1, 'Automated signature notice.')],
         milestone: {
           kind: 'signature',
           status: 'independently_verified',
@@ -1001,20 +1004,23 @@ it.skipIf(!enabled)(
         eventTime: { ...milestone.eventTime, referenceIndex: 9 },
       }),
     ).rejects.toThrow()
-    for (const kind of [
-      'creative_approval',
-      'production',
-      'installation',
-      'launch',
+    for (const [kind, passage] of [
+      ['creative_approval', 'Creative approved.'],
+      ['production', 'Production finished.'],
+      ['installation', 'Installation completed.'],
+      ['launch', 'Campaign launched.'],
     ])
       await analysis.write({
         ...milestone,
+        eventTime: null,
+        references: [reference(1, passage)],
         milestone: { kind, status: 'reported', basis: 'event_report' },
       })
     const signature = (
       await analysis.write({
         ...milestone,
         eventTime: null,
+        references: [reference(1, 'Automated signature notice.')],
         milestone: {
           kind: 'signature',
           status: 'reported',
@@ -1027,6 +1033,7 @@ it.skipIf(!enabled)(
         ...milestone,
         knowledge: 'unknown',
         eventTime: null,
+        references: [reference(1, 'Choose credit card.')],
         milestone: {
           kind: 'payment',
           status: 'unknown',
@@ -1039,6 +1046,9 @@ it.skipIf(!enabled)(
     const earlier = (
       await analysis.write({
         ...milestone,
+        references: [
+          reference(1, 'Earlier payment received 2026-11-29T10:00:00Z.'),
+        ],
         eventTime: { at: '2026-11-29T10:00:00Z', referenceIndex: 0 },
       })
     ).fact
@@ -1095,6 +1105,129 @@ it.skipIf(!enabled)(
     expect(await find(undated.factId)).toMatchObject({
       timing: { phase: 'unknown', eventAt: null },
     })
+    expect(payment.references[0].sourceTime).toBe('2026-12-03T10:00:00.000Z')
+    expect(payment.references[0].firstObservedAt).not.toBe(
+      payment.eventTime?.at,
+    )
+    expect(payment.reviewedAt).not.toBe(payment.eventTime?.at)
+    await analysis.write({
+      ...exchange,
+      knowledge: 'unknown',
+      references: [],
+      exchange: { classification: 'unknown', basis: 'provider_flags' },
+    })
+    const other = createEvidenceAnalysis({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7),
+      leadId: 102,
+      reviewerId: 'synthetic-admin',
+    })
+    await expect(other.write(reply)).rejects.toThrow()
+    await expect(
+      analysis.write({ ...reply, references: [reference(0)] }),
+    ).rejects.toThrow()
+    const independent = {
+      ...milestone,
+      milestone: {
+        kind: 'payment',
+        status: 'independently_verified',
+        basis: 'independent_text_record',
+        independentReferenceIndex: 1,
+      },
+    }
+    await expect(analysis.write(independent)).rejects.toThrow()
+    await expect(
+      analysis.write({
+        ...independent,
+        references: [reference(1), reference(1)],
+      }),
+    ).rejects.toThrow()
+    const noteText =
+      'Finance ledger inspection: settlement received 2026-12-02T10:00:00Z. Earlier payment reported, date unknown.'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('/api/v1/json')
+          ? Response.json({
+              result: {
+                id: 101,
+                notes: [
+                  {
+                    id: 401,
+                    entityType: 'Notes',
+                    note: noteText,
+                    createdTime: '2026-12-08T10:00:00+0000',
+                    lead: { id: 101 },
+                  },
+                ],
+              },
+            })
+          : Response.json({
+              meta: { instanceId: 'synthetic-account' },
+              leads: [{ id: '101-leads' }],
+            }),
+      ),
+    )
+    await capture.capture({
+      leadId: 101,
+      notes: [
+        {
+          noteId: 401,
+          decision: 'confirmed',
+          reviewer: 'synthetic-reviewer',
+          reason: 'Reviewed ledger note association',
+          reviewedAt: '2026-12-09T10:00:00Z',
+        },
+      ],
+    })
+    const note = (await capture.read(101)).notes[0]
+    const noteReference = {
+      kind: 'note',
+      versionId: note.id,
+      field: 'note',
+      start: 0,
+      end: noteText.length,
+      passage: noteText,
+    }
+    const independentlyVerified = (
+      await analysis.write({
+        ...independent,
+        references: [milestone.references[0], noteReference],
+      })
+    ).fact
+    expect(await find(independentlyVerified.factId)).toMatchObject({
+      currentMilestoneStatus: 'independently_verified',
+      timing: { phase: 'post_close' },
+    })
+    const lateNote = (
+      await analysis.write({
+        ...milestone,
+        eventTime: null,
+        references: [noteReference],
+      })
+    ).fact
+    expect(lateNote.references[0].sourceTime).toBe('2026-12-08T10:00:00.000Z')
+    expect(await find(lateNote.factId)).toMatchObject({
+      timing: { phase: 'unknown', eventAt: null },
+    })
+    await pool.query(
+      'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=101',
+      [
+        JSON.stringify({
+          ...snapshot,
+          status: 'open',
+          closedAt: '2026-12-01T10:00:00Z',
+        }),
+      ],
+    )
+    expect(await find(payment.factId)).toMatchObject({
+      timing: { phase: 'unknown', recordedCloseAt: null },
+    })
+    await pool.query(
+      'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=101',
+      [JSON.stringify({ ...snapshot, closedAt: '2026-12-01T10:00:00Z' })],
+    )
     await analysis.write({
       ...exchange,
       references: [reference(0)],
@@ -1120,6 +1253,7 @@ it.skipIf(!enabled)(
     expect(
       (await analysis.read()).history.find((f) => f.factId === payment.factId),
     ).toMatchObject({ milestone: { status: 'reported' } })
+    vi.unstubAllEnvs()
   },
   30000,
 )

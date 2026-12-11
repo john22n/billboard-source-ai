@@ -45,6 +45,63 @@ const constraintSchema = z
     response: linkSchema.nullable(),
   })
   .strict()
+const exchangeSchema = z
+  .object({
+    classification: z.enum([
+      'personal',
+      'automated',
+      'newsletter',
+      'quoted_history',
+      'unknown',
+    ]),
+    basis: z.enum(['human_content', 'provider_flags', 'unavailable']),
+  })
+  .strict()
+const replySchema = z
+  .object({
+    status: z.enum(['verified', 'heuristic', 'unavailable']),
+    basis: z.enum(['explicit_reply_text', 'chronology', 'unavailable']),
+    from: linkSchema.nullable(),
+    to: linkSchema.nullable(),
+  })
+  .strict()
+const milestoneSchema = z
+  .object({
+    kind: z.enum([
+      'signature',
+      'payment',
+      'creative_approval',
+      'production',
+      'installation',
+      'launch',
+    ]),
+    status: z.enum(['reported', 'independently_verified', 'unknown']),
+    basis: z.enum([
+      'event_report',
+      'independent_text_record',
+      'signature_notice',
+      'payment_method_choice',
+      'metadata',
+      'document_content',
+      'unavailable',
+    ]),
+    independentReferenceIndex: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (milestone) =>
+      milestone.status !== 'reported' ||
+      milestone.basis === 'event_report' ||
+      (milestone.kind === 'signature' &&
+        milestone.basis === 'signature_notice'),
+  )
+  .refine(
+    (milestone) =>
+      milestone.status !== 'independently_verified' ||
+      (milestone.kind !== 'signature' &&
+        milestone.basis === 'independent_text_record' &&
+        !!milestone.independentReferenceIndex),
+  )
 const factSchema = z
   .object({
     category: z.enum([
@@ -53,6 +110,9 @@ const factSchema = z
       'customer_obstacle',
       'customer_response',
       'constraint',
+      'exchange',
+      'reply_relationship',
+      'milestone',
     ]),
     dimension: z.enum([
       'purpose',
@@ -66,7 +126,21 @@ const factSchema = z
       'obstacle',
       'response',
       'resolution',
+      'exchange',
+      'reply_relationship',
+      'milestone',
     ]),
+    exchange: exchangeSchema.optional(),
+    reply: replySchema.optional(),
+    milestone: milestoneSchema.optional(),
+    eventTime: z
+      .object({
+        at: z.string().datetime({ offset: true }),
+        referenceIndex: z.number().int().nonnegative(),
+      })
+      .strict()
+      .nullable()
+      .optional(),
     response: z
       .enum(['accepts', 'rejects', 'obstacle_remains', 'unknown'])
       .optional(),
@@ -91,6 +165,72 @@ const factSchema = z
     expectedRevisionId: z.string().uuid().optional(),
   })
   .strict()
+  .refine((fact) =>
+    ['exchange', 'reply_relationship', 'milestone'].every(
+      (category) =>
+        (fact.category === category) === (fact.dimension === category),
+    ),
+  )
+  .refine((fact) => (fact.category === 'exchange') === !!fact.exchange)
+  .refine((fact) => (fact.category === 'reply_relationship') === !!fact.reply)
+  .refine((fact) => (fact.category === 'milestone') === !!fact.milestone)
+  .refine(
+    (fact) =>
+      !fact.eventTime ||
+      (fact.knowledge === 'supported' &&
+        fact.reviewStatus === 'reviewed' &&
+        fact.evidenceBasis === 'retained_text' &&
+        !!fact.references[fact.eventTime.referenceIndex] &&
+        !['subject'].includes(
+          fact.references[fact.eventTime.referenceIndex].field,
+        )),
+  )
+  .refine(
+    (fact) =>
+      !fact.exchange ||
+      ((fact.exchange.classification === 'unknown') ===
+        (fact.knowledge === 'unknown') &&
+        (fact.knowledge === 'unknown' ||
+          fact.exchange.basis === 'human_content')),
+  )
+  .refine(
+    (fact) =>
+      !fact.reply ||
+      ((fact.reply.status === 'unavailable') ===
+        (fact.knowledge === 'unknown') &&
+        (fact.reply.status === 'unavailable'
+          ? fact.reply.basis === 'unavailable' &&
+            !fact.reply.from &&
+            !fact.reply.to
+          : !!fact.reply.from &&
+            !!fact.reply.to &&
+            fact.reply.basis ===
+              (fact.reply.status === 'verified'
+                ? 'explicit_reply_text'
+                : 'chronology'))),
+  )
+  .refine(
+    (fact) =>
+      !fact.milestone ||
+      (fact.milestone.status === 'unknown') === (fact.knowledge === 'unknown'),
+  )
+  .refine(
+    (fact) =>
+      fact.milestone?.status !== 'independently_verified' ||
+      fact.claimantRole === 'analyst_inference',
+  )
+  .refine(
+    (fact) =>
+      !fact.milestone?.independentReferenceIndex ||
+      fact.milestone.status === 'independently_verified',
+  )
+  .refine(
+    (fact) =>
+      !(fact.exchange || fact.reply || fact.milestone) ||
+      fact.knowledge === 'unknown' ||
+      (fact.evidenceBasis === 'retained_text' &&
+        fact.references.every((ref) => ref.field !== 'subject')),
+  )
   .refine(
     (fact) =>
       (fact.category === 'customer_obstacle') ===
@@ -342,14 +482,40 @@ export function createEvidenceAnalysis(options: {
     const latest = new Map(
       history.map((revision) => [revision.factId, revision]),
     )
+    // The authoritative provider snapshot is separate from legacy cache dates and
+    // observation times. A baseline Won/Complete never supplies a close time.
+    const outcome = await pool.query<{
+      snapshot: { status: string; closedAt: string | null }
+      synced_at: Date
+    }>('SELECT snapshot, synced_at FROM lead_tracking_state WHERE lead_id=$1', [
+      leadId,
+    ])
+    const snapshot = outcome.rows[0]?.snapshot
+    const close =
+      snapshot && ['won', 'lost', 'cancelled'].includes(snapshot.status)
+        ? z.string().datetime({ offset: true }).safeParse(snapshot.closedAt)
+        : null
+    const recordedCloseAt = close?.success ? close.data : null
+    const closeObservedAt = outcome.rows[0]?.synced_at.toISOString() ?? null
     // Recheck current associations; historical reviews do not override new gaps.
     const facts = await Promise.all(
       [...latest.values()].map(async (fact) => {
         try {
-          await validateReferences(fact.references, coverage)
+          await validateReferences(
+            fact.references,
+            coverage,
+            !!(fact.exchange || fact.reply || fact.milestone || fact.eventTime),
+          )
           await validateConstraint(fact, latest, coverage)
+          await validateOperational(fact, latest, coverage)
           return {
             ...fact,
+            ...currentOperational(
+              fact,
+              fact.knowledge === 'supported',
+              recordedCloseAt,
+              closeObservedAt,
+            ),
             currentlySupported: fact.knowledge === 'supported',
             ...(fact.constraint
               ? { currentResolution: fact.constraint.state }
@@ -359,6 +525,12 @@ export function createEvidenceAnalysis(options: {
           if (!(error instanceof AnalysisError)) throw error
           return {
             ...fact,
+            ...currentOperational(
+              fact,
+              false,
+              recordedCloseAt,
+              closeObservedAt,
+            ),
             currentlySupported: false,
             ...(fact.constraint
               ? { currentResolution: 'unknown' as const }
@@ -376,13 +548,19 @@ export function createEvidenceAnalysis(options: {
       limitations: [
         'Passage matching proves text identity, not semantic truth or claimant identity. Human review supplies attribution.',
         'Missing dialogue, replies and document contents remain unknown. Source times are provider-reported, not verified event times.',
+        'Use current classifications and timing.phase, not historical reviews. Closing signatures, post-close execution and unknown timing are not early predictors.',
+        'Independent textual corroboration is human-reviewed, not payment reconciliation or executed-contract inspection. Baseline Won/Complete observation is not a close timestamp.',
       ],
     }
   }
   async function write(input: unknown) {
     const fact = factSchema.parse(input)
     const { coverage } = await gate()
-    const references = await validateReferences(fact.references, coverage)
+    const references = await validateReferences(
+      fact.references,
+      coverage,
+      !!(fact.exchange || fact.reply || fact.milestone || fact.eventTime),
+    )
     const approval = analysisApproval(accountId)
     if (!approval) throw new AnalysisError(503, 'Analysis approval unavailable')
     const client = await pool.connect()
@@ -405,6 +583,7 @@ export function createEvidenceAnalysis(options: {
         }),
       )
       await validateConstraint(fact, latest, coverage)
+      await validateOperational(fact, latest, coverage)
       const previous = await previousRevision(client, owner.id, fact)
       const stored = revisionMetadata(fact, previous)
       const { revisionId } = stored
@@ -480,6 +659,74 @@ export function createEvidenceAnalysis(options: {
         'Resolution not supported by linked customer evidence',
       )
   }
+  async function validateOperational(
+    fact: z.infer<typeof factSchema>,
+    latest: Map<string, Stored>,
+    coverage: Awaited<ReturnType<typeof gate>>['coverage'],
+  ) {
+    await validateIndependentMilestone(fact, coverage)
+    if (!fact.reply || fact.reply.status === 'unavailable') return
+    const exchanges: Stored[] = []
+    for (const link of [fact.reply.from!, fact.reply.to!]) {
+      const exchange = latest.get(link.factId)
+      const expected = z.object({
+        revisionId: z.literal(link.revisionId),
+        leadId: z.literal(leadId),
+        location: z.literal(fact.location),
+        offer: z.literal(fact.offer),
+        category: z.literal('exchange'),
+        knowledge: z.literal('supported'),
+        reviewStatus: z.literal('reviewed'),
+        evidenceBasis: z.literal('retained_text'),
+        exchange:
+          fact.reply.status === 'verified'
+            ? z.object({ classification: z.literal('personal') })
+            : exchangeSchema,
+      })
+      if (!exchange || !expected.safeParse(exchange).success)
+        throw new AnalysisError(
+          400,
+          'Reply requires current reviewed exchanges in the same lead and scope',
+        )
+      await validateReferences(exchange.references, coverage, true)
+      exchanges.push(exchange)
+    }
+    const [from, to] = exchanges
+    if (
+      from.references.some((a) =>
+        to.references.some(
+          (b) => a.kind === b.kind && a.sourceId === b.sourceId,
+        ),
+      ) ||
+      !fact.references.every((ref) =>
+        from.references.some(
+          (source) =>
+            ref.kind === source.kind && ref.versionId === source.versionId,
+        ),
+      )
+    )
+      throw new AnalysisError(
+        400,
+        'Reply evidence must identify distinct sources and cite the replying exchange',
+      )
+  }
+  async function validateIndependentMilestone(
+    fact: z.infer<typeof factSchema>,
+    coverage: Awaited<ReturnType<typeof gate>>['coverage'],
+  ) {
+    if (fact.milestone?.status !== 'independently_verified') return
+    const refs = await validateReferences(fact.references, coverage, true)
+    const independent = refs[fact.milestone.independentReferenceIndex!]
+    if (
+      !independent ||
+      (independent.kind === refs[0]?.kind &&
+        independent.sourceId === refs[0]?.sourceId)
+    )
+      throw new AnalysisError(
+        400,
+        'Independent verification requires a separate reviewed textual source',
+      )
+  }
   function supportsResolution(
     state: z.infer<typeof constraintSchema>['state'],
     linked: Map<string, Stored>,
@@ -548,6 +795,71 @@ export function createEvidenceAnalysis(options: {
     }
   }
   return { read, write }
+}
+
+function currentOperational(
+  fact: z.infer<typeof factSchema>,
+  supported: boolean,
+  recordedCloseAt: string | null,
+  closeObservedAt: string | null,
+) {
+  return {
+    ...(fact.exchange
+      ? {
+          currentExchangeClassification: supported
+            ? fact.exchange.classification
+            : 'unknown',
+        }
+      : {}),
+    ...(fact.reply
+      ? { currentReplyStatus: supported ? fact.reply.status : 'unavailable' }
+      : {}),
+    ...(fact.milestone
+      ? {
+          currentMilestoneStatus: supported ? fact.milestone.status : 'unknown',
+        }
+      : {}),
+    timing: timingReport(fact, supported, recordedCloseAt, closeObservedAt),
+  }
+}
+
+function timingReport(
+  fact: z.infer<typeof factSchema>,
+  supported: boolean,
+  recordedCloseAt: string | null,
+  closeObservedAt: string | null,
+) {
+  const eventAt = fact.eventTime?.at ?? null
+  return {
+    phase: timingPhase(
+      supported,
+      fact.milestone?.kind,
+      eventAt,
+      recordedCloseAt,
+    ),
+    eventAt,
+    recordedCloseAt,
+    closeObservedAt,
+    eventTimeBasis: eventAt ? 'human_reviewed_explicit_passage' : 'unknown',
+    closeTimeBasis: recordedCloseAt
+      ? 'authoritative_provider_snapshot'
+      : 'unknown',
+  }
+}
+
+function timingPhase(
+  supported: boolean,
+  milestone: string | undefined,
+  eventAt: string | null,
+  closeAt: string | null,
+) {
+  if (!supported) return 'unknown'
+  if (milestone === 'signature') return 'closing'
+  if (!eventAt || !closeAt) return 'unknown'
+  const difference = Date.parse(eventAt) - Date.parse(closeAt)
+  if (difference < 0) return 'pre_close'
+  if (difference > 0) return 'post_close'
+  return 'closing'
 }
 
 function assertAssociationState(source: { state: string } | undefined) {
