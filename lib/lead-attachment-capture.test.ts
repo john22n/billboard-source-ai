@@ -121,6 +121,36 @@ afterAll(async () => {
 })
 
 it.skipIf(!enabled)(
+  'reports never checked separately from a checked-empty provider-visible sweep without enrolling history',
+  async () => {
+    const capture = await importer([101, 999])
+    // Reflect allows the red contract to be committed before the method exists.
+    const coverage = Reflect.get(capture, 'coverage')
+    const unseen = await coverage(101)
+    expect(unseen.eligibility).toMatchObject({
+      eligible: true,
+      provenance: 'nutshell_leads.platform_created_at',
+    })
+    expect(unseen.emails.discovery.state).toBe('never_checked')
+    expect(unseen.emails.counts).toMatchObject({ uniqueSources: 0, versions: 0 })
+    expect(unseen.outcomes).toMatchObject({ freshness: 'unknown', status: null, isComplete: null })
+    await pool.query(`UPDATE nutshell_leads SET email_capture = $1 WHERE nutshell_lead_id = 101`, [JSON.stringify({
+      state: 'idle', attempts: 0, nextAttemptAt: '2026-12-01T10:15:00Z',
+      lastSyncedAt: '2026-12-01T10:00:00Z', knownEmailCount: 0, paginationComplete: true,
+    })])
+    const empty = await coverage(101)
+    expect(empty.emails.discovery).toMatchObject({
+      state: 'checked_empty', scope: 'provider_visible_lead_timeline',
+      completeMailbox: false, sweepCompletedAt: '2026-12-01T10:00:00Z',
+    })
+    expect(empty.emails.checks.freshness).toBe('stale')
+    await expect(coverage(999)).rejects.toThrow('Lead was not created by this platform')
+    expect((await pool.query('SELECT count(*) FROM lead_records')).rows[0].count).toBe('0')
+    await pool.query('UPDATE nutshell_leads SET email_capture = NULL WHERE nutshell_lead_id = 101')
+  },
+)
+
+it.skipIf(!enabled)(
   'rejects an allowed ID without a platform creation record before reading any evidence',
   async () => {
     const capture = await importer([999])
