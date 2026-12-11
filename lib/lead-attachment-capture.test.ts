@@ -11,6 +11,19 @@ const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 let directory: string
 let pool: Pool
 let started = false
+const session = vi.hoisted(() => ({ role: 'admin' as string | null }))
+vi.mock('@/lib/auth', () => ({
+  getSession: async () => (session.role ? session : null),
+}))
+vi.mock('@/db', () => ({ getPgPool: async () => pool }))
+vi.mock('@/lib/config', () => ({
+  serverConfig: {
+    transcriptCapture: {
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7).toString('base64'),
+    },
+  },
+}))
 const pdf = Buffer.from('%PDF-1.7\nsynthetic contract A\n%%EOF')
 const origin = 'https://app.nutshell.com'
 const scope = {
@@ -108,7 +121,12 @@ beforeAll(async () => {
 }, 30000)
 
 beforeEach(async () => {
-  if (enabled) await pool.query('TRUNCATE lead_records CASCADE')
+  if (enabled) {
+    await pool.query('TRUNCATE lead_records, lead_tracking_state CASCADE')
+    await pool.query(
+      'UPDATE nutshell_leads SET email_capture = NULL, transcript_capture = NULL, note_delivery = NULL',
+    )
+  }
 })
 
 afterAll(async () => {
@@ -132,21 +150,299 @@ it.skipIf(!enabled)(
       provenance: 'nutshell_leads.platform_created_at',
     })
     expect(unseen.emails.discovery.state).toBe('never_checked')
-    expect(unseen.emails.counts).toMatchObject({ uniqueSources: 0, versions: 0 })
-    expect(unseen.outcomes).toMatchObject({ freshness: 'unknown', status: null, isComplete: null })
-    await pool.query(`UPDATE nutshell_leads SET email_capture = $1 WHERE nutshell_lead_id = 101`, [JSON.stringify({
-      state: 'idle', attempts: 0, nextAttemptAt: '2026-12-01T10:15:00Z',
-      lastSyncedAt: '2026-12-01T10:00:00Z', knownEmailCount: 0, paginationComplete: true,
-    })])
+    expect(unseen.emails.counts).toMatchObject({
+      uniqueSources: 0,
+      versions: 0,
+    })
+    expect(unseen.outcomes).toMatchObject({
+      freshness: 'unknown',
+      status: null,
+      isComplete: null,
+    })
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture = $1 WHERE nutshell_lead_id = 101`,
+      [
+        JSON.stringify({
+          state: 'idle',
+          attempts: 0,
+          nextAttemptAt: '2026-12-01T10:15:00Z',
+          lastSyncedAt: '2026-12-01T10:00:00Z',
+          knownEmailCount: 0,
+          paginationComplete: true,
+        }),
+      ],
+    )
     const empty = await coverage(101)
     expect(empty.emails.discovery).toMatchObject({
-      state: 'checked_empty', scope: 'provider_visible_lead_timeline',
-      completeMailbox: false, sweepCompletedAt: '2026-12-01T10:00:00Z',
+      state: 'checked_empty',
+      scope: 'provider_visible_lead_timeline',
+      completeMailbox: false,
+      sweepCompletedAt: '2026-12-01T10:00:00Z',
     })
     expect(empty.emails.checks.freshness).toBe('stale')
-    await expect(coverage(999)).rejects.toThrow('Lead was not created by this platform')
-    expect((await pool.query('SELECT count(*) FROM lead_records')).rows[0].count).toBe('0')
-    await pool.query('UPDATE nutshell_leads SET email_capture = NULL WHERE nutshell_lead_id = 101')
+    await expect(coverage(999)).rejects.toThrow(
+      'Lead was not created by this platform',
+    )
+    expect(
+      (await pool.query('SELECT count(*) FROM lead_records')).rows[0].count,
+    ).toBe('0')
+    await pool.query(
+      'UPDATE nutshell_leads SET email_capture = NULL WHERE nutshell_lead_id = 101',
+    )
+  },
+)
+
+it.skipIf(!enabled)(
+  'coverage separates source identities, versions, retry attempts and body availability without exposing originals',
+  async () => {
+    let body = ''
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('204-emails'))
+          return new Response(null, { status: 403 })
+        const detail = email(
+          '301-files',
+          url.includes('202-emails') ? '202-emails' : '201-emails',
+        )
+        detail.files[0].mimetype = 'text/plain'
+        return Response.json({
+          ...detail,
+          emails: [
+            {
+              ...detail.emails[0],
+              body: url.includes('202-emails') ? null : body,
+              subject: 'PRIVATE SUBJECT',
+            },
+          ],
+        })
+      }),
+    )
+    const capture = await importer()
+    const selection = {
+      leadId: 101,
+      emails: ['201-emails', '202-emails', '203-emails', '204-emails'].map(
+        (emailId) => ({
+          ...scope.emails[0],
+          emailId,
+          decision: emailId === '203-emails' ? 'uncertain' : 'confirmed',
+        }),
+      ),
+    }
+    await capture.capture(selection)
+    await capture.capture(selection)
+    const before = await capture.coverage(101)
+    expect(before.emails.counts).toMatchObject({
+      uniqueSources: 4,
+      versions: 2,
+      retained: 1,
+      missing: 1,
+      ambiguous: 1,
+      inaccessible: 1,
+    })
+    expect(before.emails.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceId: '201-emails',
+          body: 'empty',
+          attempts: 2,
+        }),
+        expect.objectContaining({
+          sourceId: '202-emails',
+          body: 'missing',
+          attempts: 2,
+        }),
+      ]),
+    )
+    expect(before.attachments.counts).toMatchObject({
+      uniqueSources: 2,
+      versions: 2,
+      unsupported: 2,
+    })
+    body = 'PRIVATE BODY'
+    await capture.capture(scope)
+    const report = await capture.coverage(101)
+    expect(report.emails.counts).toMatchObject({
+      uniqueSources: 4,
+      versions: 3,
+    })
+    expect(report.emails.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceId: '201-emails',
+          body: 'nonempty',
+          versions: 2,
+          attempts: 3,
+        }),
+      ]),
+    )
+    expect(report.emails.needsInvestigation).toBe(true)
+    expect(report.emails.needsRetry).toBe(true)
+    expect(JSON.stringify(report)).not.toMatch(
+      /PRIVATE|encrypted|contract.pdf|reviewer|reason/,
+    )
+    body = ''
+    await capture.capture(scope)
+    expect((await capture.coverage(101)).emails.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceId: '201-emails',
+          body: 'empty',
+          versions: 2,
+          attempts: 4,
+        }),
+      ]),
+    )
+    const wrongAccount = createAttachmentCapture({
+      pool,
+      accountId: 'other-account',
+      credentials: 'synthetic',
+      encryptionKey: Buffer.alloc(32, 7),
+      allowedLeadIds: [101],
+    })
+    await expect(wrongAccount.coverage(101)).rejects.toThrow(
+      'Lead account mismatch',
+    )
+    await expect(capture.coverage(102)).rejects.toThrow('Lead access denied')
+  },
+)
+
+it.skipIf(!enabled)(
+  'serves coverage only to admins, never caches, and exposes expected notes, checkpoints and independent stale outcomes',
+  async () => {
+    const routePath = '../app/api/nutshell/lead-tracking/[id]/coverage/route'
+    const { GET } = await import(routePath)
+    const request = (id = '101') =>
+      GET(new Request('https://example.test/coverage'), {
+        params: Promise.resolve({ id }),
+      })
+    for (const role of [null, 'sales']) {
+      session.role = role
+      const denied = await request()
+      expect(denied.status).toBe(403)
+      expect(denied.headers.get('cache-control')).toBe('no-store')
+    }
+    session.role = 'admin'
+    expect((await request('0')).status).toBe(400)
+    expect((await request('999')).status).toBe(404)
+    await pool.query(
+      `UPDATE nutshell_leads SET note_delivery = $1, email_capture = $2 WHERE nutshell_lead_id = 101`,
+      [
+        JSON.stringify({
+          state: 'verified',
+          noteId: 501,
+          checkedAt: '2026-12-01T10:00:00Z',
+          contentHash: 'private-hash',
+        }),
+        JSON.stringify({
+          state: 'partial',
+          attempts: 2,
+          nextAttemptAt: '2026-12-01T10:15:00Z',
+          knownEmailCount: 0,
+          paginationComplete: false,
+          scan: {
+            nextPage: 3,
+            pending: [
+              {
+                emailId: '201-emails',
+                decision: 'uncertain',
+                reason: 'PRIVATE REASON',
+              },
+            ],
+            paginationComplete: false,
+            hasGaps: true,
+          },
+        }),
+      ],
+    )
+    const snapshot = {
+      rev: 'one',
+      description: 'PRIVATE DESCRIPTION',
+      stageId: 18,
+      stageName: 'Proposal',
+      pipelineId: 7,
+      pipelineName: 'Sales',
+      status: 'won',
+      isComplete: false,
+      completePipelineId: 7,
+      completeStageId: 19,
+      assigneeId: null,
+      assigneeEmail: null,
+      value: null,
+      currency: null,
+      sourceIds: [],
+      createdAt: null,
+      closedAt: null,
+    }
+    await pool.query(
+      `INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES (101, 'one', $1, '2026-12-01T10:00:00Z')`,
+      [JSON.stringify(snapshot)],
+    )
+    const response = await request()
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const report = await response.json()
+    expect(report.expectedSources.transcriptNote).toMatchObject({
+      noteId: 501,
+      deliveryState: 'verified',
+      retained: false,
+    })
+    expect(report.emails.discovery).toMatchObject({
+      state: 'attempted_without_success',
+      sweepCompletedAt: null,
+      checkpoint: { nextPage: 3, pendingCount: 1, hasGaps: true },
+    })
+    expect(report.emails.counts).toMatchObject({
+      uniqueSources: 1,
+      ambiguous: 1,
+      attempts: 0,
+    })
+    expect(report.outcomes).toMatchObject({
+      freshness: 'stale',
+      status: 'won',
+      isComplete: false,
+    })
+    expect(JSON.stringify(report)).not.toMatch(/PRIVATE|private-hash|reason/)
+    await pool.query(
+      `UPDATE lead_tracking_state SET snapshot = $1, synced_at = now() WHERE lead_id = 101`,
+      [
+        JSON.stringify({
+          ...snapshot,
+          status: 'open',
+          stageId: 19,
+          isComplete: true,
+        }),
+      ],
+    )
+    expect((await (await request()).json()).outcomes).toMatchObject({
+      freshness: 'fresh',
+      status: 'open',
+      isComplete: true,
+    })
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture = $1 WHERE nutshell_lead_id = 101`,
+      [
+        JSON.stringify({
+          state: 'partial',
+          attempts: 2,
+          nextAttemptAt: '2099-01-01T00:00:00Z',
+          lastSyncedAt: '2026-12-01T10:00:00Z',
+          knownEmailCount: 1,
+          paginationComplete: true,
+        }),
+      ],
+    )
+    const completedWithGaps = await (await request()).json()
+    expect(completedWithGaps.emails.checks.freshness).toBe('stale')
+    expect(completedWithGaps.emails.discovery.sweepCompletedAt).toBe(
+      '2026-12-01T10:00:00Z',
+    )
+    await pool.query(
+      `INSERT INTO lead_records (nutshell_lead_id, account_id) VALUES (101, 'other-account')`,
+    )
+    const mismatch = await request()
+    expect(mismatch.status).toBe(503)
+    expect(mismatch.headers.get('cache-control')).toBe('no-store')
   },
 )
 
