@@ -42,7 +42,7 @@ const rpcLead = z.object({
         .transform(String),
       currency: z.string().length(3),
     })
-    .nullable(),
+    .nullish(),
   sources: z.array(z.object({ id })),
   createdTime: z.string().nullable().optional(),
   closedTime: z.string().nullable().optional(),
