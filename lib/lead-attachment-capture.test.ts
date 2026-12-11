@@ -817,6 +817,314 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'reviews exchanges and milestones without promoting flags, chronology or payment choice into proof',
+  async () => {
+    vi.stubEnv(
+      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
+      JSON.stringify({
+        accountId: 'synthetic-account',
+        approvedBy: 'synthetic-operator',
+        approvedAt: '2026-01-01T00:00:00Z',
+        capacity: 'https://example.test/capacity',
+        retentionPolicy: 'https://example.test/retention',
+        permittedReaders: 'https://example.test/readers',
+        deletionHandling: 'https://example.test/deletion',
+        keyRecoveryRotation: 'https://example.test/keys',
+      }),
+    )
+    const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
+    const analysis = createEvidenceAnalysis({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7),
+      leadId: 101,
+      reviewerId: 'synthetic-admin',
+    })
+    const texts = [
+      'Can you send the invoice?',
+      'Replying to your invoice request. Payment received 2026-12-02T10:00:00Z. Earlier payment received 2026-11-29T10:00:00Z. Choose credit card. Automated signature notice. Quoted: Can you send the invoice? Newsletter.',
+    ]
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [
+            {
+              id: url.includes('202-emails') ? '202-emails' : '201-emails',
+              body: texts[url.includes('202-emails') ? 1 : 0],
+              sentTime: Date.parse('2026-12-03T10:00:00Z') / 1000,
+              isAutomatedReply: true,
+              links: { files: [] },
+            },
+          ],
+          files: [],
+        }),
+      ),
+    )
+    const capture = await importer()
+    await capture.capture({
+      ...scope,
+      emails: [...scope.emails, { ...scope.emails[0], emailId: '202-emails' }],
+    })
+    const versions = (await capture.read(101)).emails
+    const reference = (index: number, passage = texts[index]) => ({
+      kind: 'email',
+      versionId: versions.find((v) => v.emailId === `${201 + index}-emails`)!
+        .id,
+      field: 'body',
+      start: texts[index].indexOf(passage),
+      end: texts[index].indexOf(passage) + passage.length,
+      passage,
+    })
+    const base = {
+      statement: 'Human interpretation',
+      knowledge: 'supported',
+      claimantRole: 'analyst_inference',
+      reviewStatus: 'reviewed',
+      location: 'A',
+      offer: null,
+      definitionVersion: 'synthetic-milestones-v1',
+      references: [reference(1)],
+    }
+    const exchange = {
+      ...base,
+      category: 'exchange',
+      dimension: 'exchange',
+      exchange: { classification: 'personal', basis: 'human_content' },
+    }
+    const first = (
+      await analysis.write({ ...exchange, references: [reference(0)] })
+    ).fact
+    const second = (await analysis.write(exchange)).fact
+    for (const classification of [
+      'automated',
+      'newsletter',
+      'quoted_history',
+    ]) {
+      expect(
+        (
+          await analysis.write({
+            ...exchange,
+            exchange: { classification, basis: 'human_content' },
+          })
+        ).fact,
+      ).toMatchObject({ exchange: { classification } })
+    }
+    for (const invalid of [
+      {
+        ...exchange,
+        exchange: { classification: 'personal', basis: 'provider_flags' },
+      },
+      { ...exchange, reviewStatus: 'unreviewed' },
+    ])
+      await expect(analysis.write(invalid)).rejects.toThrow()
+    const link = (fact: { factId: string; revisionId: string }) => ({
+      factId: fact.factId,
+      revisionId: fact.revisionId,
+    })
+    const reply = {
+      ...base,
+      category: 'reply_relationship',
+      dimension: 'reply_relationship',
+      reply: {
+        status: 'verified',
+        basis: 'explicit_reply_text',
+        from: link(second),
+        to: link(first),
+      },
+    }
+    const verified = (await analysis.write(reply)).fact
+    await expect(
+      analysis.write({
+        ...reply,
+        reply: { ...reply.reply, basis: 'chronology' },
+      }),
+    ).rejects.toThrow()
+    await expect(analysis.write({ ...reply, location: 'B' })).rejects.toThrow()
+    await expect(
+      analysis.write({ ...reply, reply: { ...reply.reply, to: link(second) } }),
+    ).rejects.toThrow()
+    expect(
+      (
+        await analysis.write({
+          ...reply,
+          reply: { ...reply.reply, status: 'heuristic', basis: 'chronology' },
+        })
+      ).fact,
+    ).toMatchObject({ reply: { status: 'heuristic' } })
+    await analysis.write({
+      ...reply,
+      knowledge: 'unknown',
+      references: [],
+      reply: {
+        status: 'unavailable',
+        basis: 'unavailable',
+        from: null,
+        to: null,
+      },
+    })
+    const milestone = {
+      ...base,
+      category: 'milestone',
+      dimension: 'milestone',
+      milestone: { kind: 'payment', status: 'reported', basis: 'event_report' },
+      eventTime: { at: '2026-12-02T10:00:00Z', referenceIndex: 0 },
+    }
+    const payment = (await analysis.write(milestone)).fact
+    await expect(
+      analysis.write({
+        ...milestone,
+        milestone: {
+          kind: 'payment',
+          status: 'reported',
+          basis: 'payment_method_choice',
+        },
+      }),
+    ).rejects.toThrow()
+    await expect(
+      analysis.write({
+        ...milestone,
+        milestone: {
+          kind: 'signature',
+          status: 'independently_verified',
+          basis: 'signature_notice',
+        },
+      }),
+    ).rejects.toThrow()
+    await expect(
+      analysis.write({ ...milestone, evidenceBasis: 'document_content' }),
+    ).rejects.toThrow()
+    await expect(
+      analysis.write({
+        ...milestone,
+        eventTime: { ...milestone.eventTime, referenceIndex: 9 },
+      }),
+    ).rejects.toThrow()
+    for (const kind of [
+      'creative_approval',
+      'production',
+      'installation',
+      'launch',
+    ])
+      await analysis.write({
+        ...milestone,
+        milestone: { kind, status: 'reported', basis: 'event_report' },
+      })
+    const signature = (
+      await analysis.write({
+        ...milestone,
+        eventTime: null,
+        milestone: {
+          kind: 'signature',
+          status: 'reported',
+          basis: 'signature_notice',
+        },
+      })
+    ).fact
+    const unknown = (
+      await analysis.write({
+        ...milestone,
+        knowledge: 'unknown',
+        eventTime: null,
+        milestone: {
+          kind: 'payment',
+          status: 'unknown',
+          basis: 'payment_method_choice',
+        },
+      })
+    ).fact
+    const undated = (await analysis.write({ ...milestone, eventTime: null }))
+      .fact
+    const earlier = (
+      await analysis.write({
+        ...milestone,
+        eventTime: { at: '2026-11-29T10:00:00Z', referenceIndex: 0 },
+      })
+    ).fact
+    const snapshot = {
+      rev: 'one',
+      description: null,
+      stageId: 19,
+      stageName: 'Complete',
+      pipelineId: 7,
+      pipelineName: 'Sales',
+      status: 'won',
+      isComplete: true,
+      completePipelineId: 7,
+      completeStageId: 19,
+      assigneeId: null,
+      assigneeEmail: null,
+      value: null,
+      currency: null,
+      sourceIds: [],
+      createdAt: null,
+      closedAt: null,
+    }
+    await pool.query(
+      "INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES (101, 'one', $1, now())",
+      [JSON.stringify(snapshot)],
+    )
+    const find = async (id: string) =>
+      (await analysis.read()).facts.find((f) => f.factId === id)
+    expect(await find(payment.factId)).toMatchObject({
+      timing: { phase: 'unknown', recordedCloseAt: null },
+    })
+    await pool.query(
+      'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=101',
+      [JSON.stringify({ ...snapshot, closedAt: '2026-12-01T10:00:00Z' })],
+    )
+    expect(await find(payment.factId)).toMatchObject({
+      timing: {
+        phase: 'post_close',
+        eventAt: '2026-12-02T10:00:00Z',
+        recordedCloseAt: '2026-12-01T10:00:00Z',
+      },
+    })
+    expect(await find(earlier.factId)).toMatchObject({
+      timing: { phase: 'pre_close' },
+    })
+    expect(await find(signature.factId)).toMatchObject({
+      timing: { phase: 'closing' },
+      currentMilestoneStatus: 'reported',
+    })
+    expect(await find(unknown.factId)).toMatchObject({
+      timing: { phase: 'unknown' },
+      currentMilestoneStatus: 'unknown',
+    })
+    expect(await find(undated.factId)).toMatchObject({
+      timing: { phase: 'unknown', eventAt: null },
+    })
+    await analysis.write({
+      ...exchange,
+      references: [reference(0)],
+      factId: first.factId,
+      expectedRevisionId: first.revisionId,
+      exchange: { classification: 'quoted_history', basis: 'human_content' },
+    })
+    expect(await find(verified.factId)).toMatchObject({
+      currentlySupported: false,
+      currentReplyStatus: 'unavailable',
+    })
+    await capture.capture({
+      ...scope,
+      emails: [
+        { ...scope.emails[0], emailId: '202-emails', decision: 'uncertain' },
+      ],
+    })
+    expect(await find(payment.factId)).toMatchObject({
+      currentlySupported: false,
+      currentMilestoneStatus: 'unknown',
+      timing: { phase: 'unknown' },
+    })
+    expect(
+      (await analysis.read()).history.find((f) => f.factId === payment.factId),
+    ).toMatchObject({ milestone: { status: 'reported' } })
+  },
+  30000,
+)
+
+it.skipIf(!enabled)(
   'gates analysis on the coverage version and unapproved release without bypassing lead authorization',
   async () => {
     const capture = await importer([101, 999])
