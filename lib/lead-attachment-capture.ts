@@ -157,6 +157,33 @@ const detailSchema = z.object({
   files: z.unknown(),
 })
 type File = z.infer<typeof fileSchema>
+function transcriptQuality(text: string | null) {
+  // Inspect only the explicitly delimited transcript, never qualification fields.
+  // Labels are textual observations, not verified roles or distinct people.
+  const transcript = text?.split(/^--- CALL TRANSCRIPT ---\s*$/m)[1]
+  const labels = new Set(
+    [
+      ...(transcript ?? '').matchAll(
+        /^\s*(caller|client|customer|rep|sales rep|agent|speaker \d+)\s*:/gim,
+      ),
+    ].map((match) => match[1].toLowerCase()),
+  )
+  return {
+    method: 'recognized-line-labels-v1',
+    distinctLabels: transcript === undefined ? null : labels.size,
+    limitation:
+      transcript === undefined
+        ? 'not_assessed'
+        : labels.size === 0
+          ? 'no_recognized_labels'
+          : labels.size === 1
+            ? 'single_label_observed'
+            : 'multiple_labels_observed',
+    completeness: 'unknown',
+    speakerIdentities: 'unknown',
+  }
+}
+
 type ManifestEntry = {
   emailId?: string
   emailVersionId?: string
@@ -166,6 +193,7 @@ type ManifestEntry = {
   sourceDeletedAt?: string | null
   noteId?: number
   noteVersionId?: string
+  quality?: ReturnType<typeof transcriptQuality> & { noteVersionId: string }
   versionHash?: string
   state: string
   failure?: string
@@ -559,6 +587,8 @@ export function createAttachmentCapture(options: {
       `${origin}/rest/leads/${crmLeadId}-leads`,
       credentials,
       2 * 1024 * 1024,
+      undefined,
+      options.signal,
     )
     const account = z
       .object({
@@ -581,6 +611,7 @@ export function createAttachmentCapture(options: {
         method: 'getLead',
         params: { leadId: crmLeadId },
       }),
+      options.signal,
     )
     const { result } = z
       .object({
@@ -646,6 +677,14 @@ export function createAttachmentCapture(options: {
       state: sourceChanged ? 'source_changed' : 'captured',
       noteVersionId: version.id,
       versionHash,
+      ...(contentKind === 'contains_transcript'
+        ? {
+            quality: {
+              ...transcriptQuality(note.note),
+              noteVersionId: version.id,
+            },
+          }
+        : {}),
     }
   }
   async function capture(input: unknown) {
@@ -782,6 +821,7 @@ export function createAttachmentCapture(options: {
         const entry: ManifestEntry = {
           noteId: source.noteId,
           state: source.decision === 'confirmed' ? 'listing' : source.decision,
+          attemptedAt: new Date().toISOString(),
         }
         manifest.push(entry)
         await save()
@@ -818,8 +858,10 @@ export function createAttachmentCapture(options: {
             return
           }
           note = found
-        } catch {
+        } catch (error) {
           entry.state = 'listing_failed'
+          entry.failure =
+            error instanceof CaptureFailure ? error.code : 'unknown'
           await save()
           return
         }
@@ -834,6 +876,7 @@ export function createAttachmentCapture(options: {
             source.expectedTextHash,
           ),
         )
+        entry.checkedAt = new Date().toISOString()
         await save()
       }
       for (const source of scope.notes) await captureNote(source)

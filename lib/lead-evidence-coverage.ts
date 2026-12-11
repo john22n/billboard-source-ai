@@ -14,6 +14,7 @@ type Source = {
   retained: boolean
   state: string
   body?: Body
+  quality?: z.infer<typeof entrySchema>['quality']
   lastAttemptedAt: string | null
   lastSuccessfulAt: string | null
 }
@@ -26,6 +27,21 @@ const entrySchema = z.object({
   attemptedAt: z.string().optional(),
   checkedAt: z.string().optional(),
   sourceDeletedAt: z.string().nullable().optional(),
+  quality: z
+    .object({
+      noteVersionId: z.string(),
+      method: z.literal('recognized-line-labels-v1'),
+      distinctLabels: z.number().int().nonnegative().nullable(),
+      limitation: z.enum([
+        'not_assessed',
+        'no_recognized_labels',
+        'single_label_observed',
+        'multiple_labels_observed',
+      ]),
+      completeness: z.literal('unknown'),
+      speakerIdentities: z.literal('unknown'),
+    })
+    .optional(),
   files: z
     .array(
       z.object({
@@ -43,7 +59,15 @@ function state(value: string) {
   if (['captured', 'completed'].includes(value)) return 'retained'
   if (['uncertain', 'association_conflict'].includes(value)) return 'ambiguous'
   if (['missing', 'unavailable'].includes(value)) return 'missing'
-  if (['inaccessible', 'unsupported', 'rejected', 'deleted'].includes(value))
+  if (
+    [
+      'inaccessible',
+      'unsupported',
+      'rejected',
+      'deleted',
+      'source_changed',
+    ].includes(value)
+  )
     return value
   return 'unknown'
 }
@@ -58,11 +82,22 @@ function versionMetadata(version: Evidence[Category][number]) {
   return { id: version.emailId, state: version.contentState }
 }
 
+function noteObservations(entry: z.infer<typeof entrySchema>) {
+  return entry.noteId
+    ? [
+        {
+          id: String(entry.noteId),
+          state: entry.failure ?? entry.state,
+          attemptedAt: entry.attemptedAt,
+          checkedAt: entry.checkedAt,
+          quality: entry.quality,
+        },
+      ]
+    : []
+}
+
 function observations(entry: z.infer<typeof entrySchema>, category: Category) {
-  if (category === 'notes')
-    return entry.noteId
-      ? [{ id: String(entry.noteId), state: entry.state }]
-      : []
+  if (category === 'notes') return noteObservations(entry)
   if (category === 'emails')
     return entry.emailId
       ? [
@@ -93,6 +128,7 @@ function sourceChecks(evidence: Evidence, category: Category) {
       .parse(run.manifest)
       .flatMap((entry) =>
         observations(entry, category).map((observation) => ({
+          quality: undefined,
           ...observation,
           startedAt:
             ('attemptedAt' in observation ? observation.attemptedAt : null) ??
@@ -141,6 +177,7 @@ function sources(
     source.state = state(observation.state)
     source.lastAttemptedAt = observation.startedAt
     if (observation.endedAt) source.lastSuccessfulAt = observation.endedAt
+    if (observation.quality) source.quality = observation.quality
   }
   for (const reference of pending) {
     const source = get(reference.emailId)
@@ -193,7 +230,13 @@ function categoryReport(
       ['missing', 'inaccessible', 'unknown'].includes(row.state),
     ),
     needsInvestigation: rows.some((row) =>
-      ['ambiguous', 'unsupported', 'unknown', 'deleted'].includes(row.state),
+      [
+        'ambiguous',
+        'unsupported',
+        'unknown',
+        'deleted',
+        'source_changed',
+      ].includes(row.state),
     ),
   }
 }
@@ -368,7 +411,12 @@ export function buildEvidenceCoverage(
   bodies: Map<string, Body>,
 ) {
   const transcriptNote = expectedTranscriptNote(lead, evidence)
-  const notes = categoryReport(sources(evidence, 'notes', bodies), null, now)
+  const notes = categoryReport(
+    sources(evidence, 'notes', bodies),
+    lead.transcriptCapture?.nextAttemptAt ?? null,
+    now,
+    lead.transcriptCapture ? 86400000 : null,
+  )
   return {
     leadId: lead.nutshellLeadId,
     generatedAt: now.toISOString(),
@@ -381,7 +429,9 @@ export function buildEvidenceCoverage(
     notes: {
       ...notes,
       needsRetry:
-        notes.needsRetry || (!!lead.noteDelivery && !transcriptNote.retained),
+        notes.needsRetry ||
+        lead.transcriptCapture?.state === 'pending' ||
+        (!!lead.noteDelivery && !transcriptNote.retained),
       discoveryScope: 'explicitly_selected_notes',
       sweepCompletedAt: null,
     },
@@ -394,7 +444,8 @@ export function buildEvidenceCoverage(
       'Sweep completion time is available only for the latest finished email sweep, which may contain gaps; earlier sweep times are not retained.',
       'Worker attempt counters reset after success; source attempts count manifest entries, not network requests.',
       'Retained counts include historical originals; gap counts describe latest checks and can overlap retained counts.',
-      'Freshness uses existing eligibility delays, not a capture-latency guarantee. Initial notes have no revision refresh schedule.',
+      'Transcript quality describes the last assessed retained version, not current source access. Recognized line labels do not establish speaker identities, missing dialogue, or completeness; a single label only shows one labelled side in the inspected text.',
+      'Freshness uses existing eligibility delays, not a capture-latency guarantee. Recorded transcript intents are eligible for daily revision checks after success; initial captures take priority.',
       'Outcome attempt times are not retained; observations can miss intervening changes. Won and Complete do not establish payment or installation.',
     ],
   }

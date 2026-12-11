@@ -176,6 +176,8 @@ export const nutshellLeads = pgTable(
       attempts: number
       nextAttemptAt: string
       runId?: string
+      // Preserve revision-check priority across failed or expired claims.
+      recheck?: boolean
     }>(),
     emailCapture: jsonb('email_capture').$type<{
       state: 'idle' | 'running' | 'partial'

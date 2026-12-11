@@ -138,6 +138,7 @@ function transcriptFixture() {
   const source = {
     text: '',
     unavailable: false,
+    accessStatus: 503,
     changed: false,
     rejectNote: false,
     written: false,
@@ -146,7 +147,8 @@ function transcriptFixture() {
     'fetch',
     vi.fn(async (url, init) => {
       if (String(url).endsWith('/rest/leads/42-leads')) {
-        if (source.unavailable) return new Response(null, { status: 503 })
+        if (source.unavailable)
+          return new Response(null, { status: source.accessStatus })
         return Response.json({
           meta: { instanceId: 'synthetic-account' },
           leads: [{ id: '42-leads' }],
@@ -255,7 +257,150 @@ test('rechecks delivered notes without replacing originals or delivery provenanc
       ],
     },
   })
+  vi.setSystemTime(Date.now() + 60001)
+  source.changed = true
+  await retryCapture(cronRequest())
+  expect(await capture.coverage(42)).toMatchObject({
+    notes: {
+      sources: [
+        { quality: { limitation: 'not_assessed', distinctLabels: null } },
+      ],
+    },
+  })
+  vi.setSystemTime(Date.now() + 120001)
+  source.changed = false
+  source.text = originalText
+  await retryCapture(cronRequest())
+  expect((await capture.read(42)).notes).toHaveLength(3)
+  expect(await capture.coverage(42)).toMatchObject({
+    notes: {
+      sources: [
+        {
+          state: 'retained',
+          quality: {
+            noteVersionId: original.id,
+            limitation: 'single_label_observed',
+          },
+        },
+      ],
+    },
+  })
 })
+
+test('reserves the shared transcript slot for initial capture before older rechecks', async () => {
+  transcriptFixture()
+  await submitTranscript()
+  for (const task of background.tasks.splice(0)) await task()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(Date.now() + 86400001)
+  await pool.query(
+    `INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at, note_delivery, transcript_capture)
+    SELECT 43, platform_created_at, note_delivery || '{"noteId":88}'::jsonb,
+      jsonb_build_object('state','pending','attempts',0,'nextAttemptAt',$1::text)
+    FROM nutshell_leads WHERE nutshell_lead_id = 42`,
+    [new Date().toISOString()],
+  )
+  const provider = fetch
+  const requests: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url, init) => {
+      requests.push(String(url))
+      if (String(url).endsWith('/43-leads'))
+        return new Response(null, { status: 503 })
+      return provider(url, init)
+    }),
+  )
+  await retryCapture(cronRequest())
+  expect(requests).toEqual(['https://app.nutshell.com/rest/leads/43-leads'])
+  expect((await savedEvidence().read(42)).runs).toHaveLength(1)
+  await retryCapture(cronRequest())
+  expect((await savedEvidence().read(42)).runs).toHaveLength(2)
+})
+
+test('a stale revision worker cannot replace a newer lease', async () => {
+  transcriptFixture()
+  await submitTranscript()
+  for (const task of background.tasks.splice(0)) await task()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(Date.now() + 86400001)
+  const provider = fetch
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url, init) => {
+      if (String(url).endsWith('/42-leads'))
+        await pool.query(
+          `UPDATE nutshell_leads SET transcript_capture = transcript_capture ||
+        jsonb_build_object('attempts', 100, 'nextAttemptAt', $1::text)`,
+          [new Date(Date.now() + 120000).toISOString()],
+        )
+      return provider(url, init)
+    }),
+  )
+  await retryCapture(cronRequest())
+  expect(await savedEvidence().coverage(42)).toMatchObject({
+    expectedSources: {
+      transcriptNote: { captureState: 'running', consecutiveAttempts: 100 },
+    },
+  })
+  expect(await (await retryCapture(cronRequest())).json()).toEqual({
+    state: 'idle',
+  })
+  expect((await savedEvidence().read(42)).notes).toHaveLength(1)
+})
+
+test.each(['unavailable', 'denied', 'missing', 'interrupted'] as const)(
+  'recovers a %s revision check without losing retained evidence',
+  async (failure) => {
+    const source = transcriptFixture()
+    await submitTranscript()
+    for (const task of background.tasks.splice(0)) await task()
+    const capture = savedEvidence()
+    const before = await capture.coverage(42)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 86400001)
+    if (failure === 'interrupted') {
+      await pool.query(
+        `UPDATE nutshell_leads SET transcript_capture =
+        transcript_capture || jsonb_build_object('state', 'running', 'recheck', true, 'nextAttemptAt', $1::text)`,
+        [new Date(Date.now() + 120000).toISOString()],
+      )
+    } else {
+      source.unavailable = failure === 'unavailable' || failure === 'denied'
+      source.accessStatus = failure === 'denied' ? 403 : 503
+      source.written = failure !== 'missing'
+      await retryCapture(cronRequest())
+      const gap = await capture.coverage(42)
+      expect(gap.notes.checks.lastSuccessfulAt).toBe(
+        before.notes.checks.lastSuccessfulAt,
+      )
+      expect(gap.notes.checks.freshness).toBe('stale')
+      expect(gap.notes.needsRetry).toBe(true)
+      expect(gap.notes.counts.retained).toBe(1)
+      expect(gap.notes.counts.deleted).toBe(0)
+      if (failure === 'denied') expect(gap.notes.counts.inaccessible).toBe(1)
+    }
+    expect(await (await retryCapture(cronRequest())).json()).toEqual({
+      state: 'idle',
+    })
+    source.unavailable = false
+    source.written = true
+    vi.setSystemTime(Date.now() + 180000)
+    await Promise.all([
+      retryCapture(cronRequest()),
+      retryCapture(cronRequest()),
+    ])
+    const after = await capture.read(42)
+    expect(after.notes).toHaveLength(1)
+    expect(after.runs).toHaveLength(failure === 'interrupted' ? 2 : 3)
+    expect(await capture.coverage(42)).toMatchObject({
+      expectedSources: {
+        transcriptNote: { captureState: 'captured', consecutiveAttempts: 0 },
+      },
+      notes: { needsRetry: false, checks: { freshness: 'fresh' } },
+    })
+  },
+)
 
 test.each([
   ['Caller: I need a board.', 'single_label_observed', 1],
