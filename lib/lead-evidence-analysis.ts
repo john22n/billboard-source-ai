@@ -738,7 +738,10 @@ export function createEvidenceAnalysis(options: {
       case 'customer_confirmed':
         return linked.has('action') && response === 'accepts'
       case 'action_documented':
-        return linked.has('action') && !linked.has('response')
+        return (
+          linked.has('action') &&
+          new Set<Stored['response']>([undefined, 'unknown']).has(response)
+        )
       case 'explicitly_unresolved':
         return new Set<Stored['response']>(['rejects', 'obstacle_remains']).has(
           response,

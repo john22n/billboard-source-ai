@@ -247,12 +247,14 @@ Every supplied link must resolve to the latest reviewed, supported, retained-tex
 
 Resolution requirements are conservative:
 
-| State                   | Required linked evidence                                                                       |
-| ----------------------- | ---------------------------------------------------------------------------------------------- |
-| `customer_confirmed`    | Obstacle, salesperson action, and reviewed customer response classified `accepts`.             |
-| `action_documented`     | Obstacle and salesperson action, with no linked response; acceptance remains unavailable.      |
-| `explicitly_unresolved` | Obstacle and customer response classified `rejects` or `obstacle_remains`; action is optional. |
-| `unknown`               | Insufficient evidence; all links may be null. Any supplied link must still validate.           |
+| State                   | Required linked evidence                                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `customer_confirmed`    | Obstacle, salesperson action, and reviewed customer response classified `accepts`.                                                                      |
+| `action_documented`     | Obstacle and salesperson action, with no response link or a supported reviewed noncommittal response classified `unknown`; acceptance is not evidenced. |
+| `explicitly_unresolved` | Obstacle and customer response classified `rejects` or `obstacle_remains`; action is optional.                                                          |
+| `unknown`               | Insufficient evidence; all links may be null. Any supplied link must still validate.                                                                    |
+
+An `unknown` response classification can describe supported customer words such as “I'll consider it”; it is distinct from unsupported knowledge. Any linked response still requires current supported, human-reviewed evidence in the same lead/location/offer scope. `accepts`, `rejects`, and `obstacle_remains` cannot support `action_documented`; they retain the distinct confirmation and unresolved semantics above.
 
 Unknown state requires `knowledge: "unknown"`; every other state requires supported knowledge and a reviewed constraint interpretation. A missing obstacle or missing response cannot establish confirmation. Won/Complete observations, seller proposals and later signature notices are not customer-response links and cannot satisfy confirmation. Uncertain dialogue stays unknown rather than being reconstructed. The linked structure does not assert a verified email reply relationship or infer timing; exchange and milestone work remains #196.
 
