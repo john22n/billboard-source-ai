@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   AuthTypes,
   Connector,
@@ -17,6 +19,9 @@ type CloudSqlConfig = NonNullable<ServerConfig['database']['cloudSql']>
 export async function createCloudSqlPool(config: CloudSqlConfig) {
   const federation = config.federation
   const audience = `https:${federation.audience}`
+  // Shared renewal keeps its initiating deadline and request context. Later
+  // callers have independent checkout deadlines and cannot extend this budget.
+  const refreshDeadline = new AsyncLocalStorage<number>()
   const auth = new IdentityPoolClient({
     type: 'external_account',
     audience: federation.audience,
@@ -29,12 +34,39 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
     ],
     subject_token_supplier: {
       async getSubjectToken() {
-        const token = await getVercelOidcToken({ audience })
-        const { payload } = await verifyVercelOidcToken(token, {
-          audience,
-          projectId: federation.projectId,
-          ownerId: federation.ownerId,
-          environment: federation.environment,
+        const deadline = refreshDeadline.getStore() ?? Date.now() + 10_000
+        const token = await beforeAcquisitionDeadline(
+          getVercelOidcToken({ audience }),
+          deadline,
+        )
+        const verify = async () => {
+          // Also checks wall time after suspension, before starting more I/O.
+          await beforeAcquisitionDeadline(Promise.resolve(), deadline)
+          return beforeAcquisitionDeadline(
+            verifyVercelOidcToken(token, {
+              audience,
+              projectId: federation.projectId,
+              ownerId: federation.ownerId,
+              environment: federation.environment,
+            }),
+            deadline,
+          )
+        }
+        const { payload } = await verify().catch(async (error: unknown) => {
+          if (
+            !error ||
+            typeof error !== 'object' ||
+            !('code' in error) ||
+            error.code !== 'ERR_JWKS_TIMEOUT'
+          )
+            throw error
+          await beforeAcquisitionDeadline(
+            delay(200 + Math.floor(Math.random() * 100)),
+            deadline,
+          )
+          // Retry before the connector retains a failed renewal for 30s.
+          // Token exchange, identity failures and SQL are never replayed here.
+          return verify()
         })
         if (
           payload.owner_id !== federation.ownerId ||
@@ -56,11 +88,16 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
     ipType: IpAddressTypes.PUBLIC,
     authType: AuthTypes.IAM,
   }
-  let options: Awaited<ReturnType<Connector['getOptions']>>
+  let options: Awaited<ReturnType<Connector['getReadyOptions']>>
   try {
-    options = await beforeAcquisitionDeadline(
-      connector.getOptions(connection),
-      Date.now() + 10_000,
+    const deadline = Date.now() + 10_000
+    // Enable on-demand renewal before returning, even if no checkout follows.
+    // Background timers must not inherit this initialization deadline.
+    options = await refreshDeadline.run(deadline, () =>
+      beforeAcquisitionDeadline(
+        connector.getReadyOptions(connection),
+        deadline,
+      ),
     )
   } catch (error) {
     // The pinned patch handles rejected and still-pending initial refreshes.
@@ -81,7 +118,9 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
       ssl: false,
     },
     async () => {
-      options = await connector.getReadyOptions(connection)
+      options = await refreshDeadline.run(Date.now() + 10_000, () =>
+        connector.getReadyOptions(connection),
+      )
     },
   )
   pool.on('error', () => console.error('Cloud SQL idle connection failed'))
