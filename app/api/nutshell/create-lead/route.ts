@@ -418,16 +418,31 @@ const normalizeWords = (text: string) =>
     .trim()
 
 const prompt = callTranscriptionOptions.prompt
-const promptEchoes = new Set(
-  [prompt, ...prompt.split('. ')].map(normalizeWords),
+// Match known boilerplate, not advertising vocabulary that callers may use.
+const transcriptBoilerplate = new Set(
+  [
+    prompt,
+    ...prompt.split('. '),
+    'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats.',
+    'Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC).',
+    'Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',
+    'Billboard Source offers various advertising options, including bulletin, poster, digital billboard, static bulletin, and LED.',
+  ].map(normalizeWords),
 )
 
-function omitPromptEchoes(transcript: string) {
+function omitTranscriptBoilerplate(transcript: string) {
   return transcript
     .split('\n')
-    .filter((line) => {
-      const speech = line.replace(/^\s*(?:Sales Rep|Caller):\s*/i, '')
-      return !promptEchoes.has(normalizeWords(speech))
+    .flatMap((line) => {
+      const label = line.match(/^\s*(?:Sales Rep|Caller):\s*/i)?.[0] ?? ''
+      const speech = line.slice(label.length)
+      if (transcriptBoilerplate.has(normalizeWords(speech))) return []
+      const sentences = speech.split(/(?<=[.!?])\s+/u)
+      const kept = sentences.filter(
+        (sentence) => !transcriptBoilerplate.has(normalizeWords(sentence)),
+      )
+      if (kept.length === sentences.length) return [line]
+      return kept.length ? [label + kept.join(' ')] : []
     })
     .join('\n')
     .trim()
@@ -597,7 +612,7 @@ export async function POST(req: NextRequest) {
     const data: NutshellLeadRequest = await req.json()
     const invalid = validationError(data)
     if (invalid) return invalid
-    data.transcript = omitPromptEchoes(data.transcript ?? '')
+    data.transcript = omitTranscriptBoilerplate(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
