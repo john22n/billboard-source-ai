@@ -536,7 +536,12 @@ it.runIf(enabled)(
             meta: { instanceId: 'synthetic-account' },
             leads: [{ id: '102-leads' }],
           })
-        return Response.json(email('302-files', '202-emails'))
+        return Response.json({
+          meta: { instanceId: 'synthetic-account' },
+          emails: [
+            { id: '202-emails', body: 'No files', links: { files: [] } },
+          ],
+        })
       }),
     )
     const cleanCapture = await importer([102])
@@ -1191,6 +1196,26 @@ it.skipIf(!enabled)(
     })
     expect(report.coverage.limitations.length).toBeGreaterThan(0)
     expect(report.limitations.join(' ')).toMatch(/Missing dialogue, replies/)
+    const otherCapture = await importer([102])
+    await otherCapture.capture({ ...scope, leadId: 102 })
+    expect((await otherCapture.read(102)).emails).toHaveLength(0)
+    const disputed = await analysis.read()
+    expect(disputed.coverage.emails.counts.ambiguous).toBe(1)
+    expect(
+      disputed.facts.find((f) => f.factId === accepted.factId),
+    ).toMatchObject({
+      currentlySupported: false,
+      currentResolution: 'unknown',
+    })
+    await expect(analysis.write(constraint)).rejects.toThrow()
+    // A routine refresh cannot settle another lead's disputed association.
+    await capture.capture(scope)
+    expect((await capture.coverage(101)).emails.counts.ambiguous).toBe(1)
+    await otherCapture.capture({
+      leadId: 102,
+      emails: [{ ...scope.emails[0], decision: 'rejected' }],
+    })
+    expect((await capture.coverage(101)).emails.counts.ambiguous).toBe(0)
     for (const invalid of [
       { ...constraint, location: 'B' },
       { ...constraint, offer: 'another offer' },
@@ -2633,6 +2658,11 @@ it.skipIf(!enabled)(
     expect(result.runs[2].manifest).toMatchObject([
       { state: 'association_conflict' },
     ])
+    const original = await (await importer()).coverage(101)
+    expect(original.attachments.counts).toMatchObject({
+      retained: 1,
+      ambiguous: 1,
+    })
   },
 )
 
@@ -2663,6 +2693,10 @@ it.skipIf(!enabled).each([
     expect(result.emails).toHaveLength(1)
     expect((await capture.emailOriginal(101, result.emails[0].id)).body).toBe(
       'Full customer reply.',
+    )
+    const { attachments } = await capture.coverage(101)
+    expect(attachments.checks.freshness).toBe(
+      state === 'completed' ? 'fresh' : 'unknown',
     )
   },
 )
@@ -2917,6 +2951,20 @@ it.skipIf(!enabled)(
       { noteId: 402, state: 'captured' },
       { noteId: 403, state: 'unavailable' },
     ])
+    await pool.query(
+      `UPDATE nutshell_leads SET note_delivery=$1, transcript_capture=$2 WHERE nutshell_lead_id=101`,
+      [
+        { state: 'verified', noteId: 403 },
+        {
+          state: 'pending',
+          attempts: 1,
+          nextAttemptAt: new Date().toISOString(),
+        },
+      ],
+    )
+    expect((await capture.coverage(101)).notes.sources).toContainEqual(
+      expect.objectContaining({ sourceId: '402', freshness: 'not_scheduled' }),
+    )
   },
 )
 
