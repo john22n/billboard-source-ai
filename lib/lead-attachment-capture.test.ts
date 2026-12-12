@@ -261,7 +261,10 @@ it.skipIf(!enabled)(
         )
       }),
     )
-    expect((await capture.capture(request)).state).toBe('partial')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 1,
+    })
     const failed = await capture.read(103)
     expect(failed.documents).toHaveLength(0)
     expect(failed.attachments[0].state).toBe('truncated')
@@ -270,7 +273,10 @@ it.skipIf(!enabled)(
       { emailId: '205-emails', state: 'listing_failed' },
     ])
     attempt++
-    expect((await capture.capture(request)).state).toBe('completed')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'completed',
+      capturedEmails: 2,
+    })
     const recovered = await capture.read(103)
     expect(recovered.attachments).toHaveLength(3)
     expect(recovered.documents).toHaveLength(1)
@@ -664,7 +670,10 @@ it.skipIf(!enabled)(
             }),
       ),
     )
-    expect((await capture.capture(request)).state).toBe('partial')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 0,
+    })
     const result = await capture.read(101)
     expect(result.notes).toHaveLength(1)
     expect(result.notes[0].contentKind).toBe('unknown')
@@ -870,7 +879,10 @@ it.skipIf(!enabled)(
       excerpt: 'Only a snippet',
       links: { files: [] },
     }
-    expect((await capture.capture(scope)).state).toBe('partial')
+    expect(await capture.capture(scope)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 0,
+    })
     result = await capture.read(101)
     expect(result.emails[1].contentState).toBe('missing')
     expect(
