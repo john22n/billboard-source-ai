@@ -173,7 +173,8 @@ function sourceChecks(evidence: Evidence, category: Category) {
 function sources(
   evidence: Evidence,
   category: Category,
-  bodies: Map<string, Body>,
+  bodies: Map<string, Body> = new Map(),
+  disputed: Set<string> = new Set(),
   pending: NonNullable<
     NonNullable<NutshellLeadCache['emailCapture']>['scan']
   >['pending'] = [],
@@ -212,14 +213,16 @@ function sources(
     const source = get(reference.emailId)
     if (reference.decision === 'uncertain') source.state = 'ambiguous'
   }
-  return [...result.values()]
+  return [...result.values()].map((source) =>
+    disputed.has(source.sourceId) ? { ...source, state: 'ambiguous' } : source,
+  )
 }
 
 function categoryReport(
   rows: Source[],
   dueAt: string | null,
   now: Date,
-  cadenceMs: number | null = null,
+  cadence: (row: Source) => number | null,
   lastWorkerAttemptedAt: string | null = null,
 ) {
   const latest = (key: 'lastAttemptedAt' | 'lastSuccessfulAt') =>
@@ -229,16 +232,19 @@ function categoryReport(
       .sort()
       .at(-1) ?? null
   const lastSuccessfulAt = latest('lastSuccessfulAt')
-  const checkedSources = rows.map((row) => ({
-    ...row,
-    freshness: freshness(
-      row.lastSuccessfulAt,
-      row.lastSuccessfulAt && cadenceMs
-        ? new Date(Date.parse(row.lastSuccessfulAt) + cadenceMs).toISOString()
-        : null,
-      now,
-    ),
-  }))
+  const checkedSources = rows.map((row) => {
+    const cadenceMs = cadence(row)
+    return {
+      ...row,
+      freshness: freshness(
+        row.lastSuccessfulAt,
+        row.lastSuccessfulAt && cadenceMs
+          ? new Date(Date.parse(row.lastSuccessfulAt) + cadenceMs).toISOString()
+          : null,
+        now,
+      ),
+    }
+  })
   return {
     counts: {
       uniqueSources: rows.length,
@@ -266,7 +272,9 @@ function categoryReport(
         ? 'stale'
         : checkedSources.some((source) => source.freshness === 'unknown')
           ? 'unknown'
-          : (checkedSources[0]?.freshness ?? 'unknown'),
+          : checkedSources.some((source) => source.freshness === 'fresh')
+            ? 'fresh'
+            : (checkedSources[0]?.freshness ?? 'unknown'),
       nextEligibleAt: dueAt,
     },
     needsRetry: rows.some((row) =>
@@ -369,11 +377,60 @@ function outcomeReport(outcome: Outcome | undefined, now: Date) {
   }
 }
 
+function allListingsEmpty(evidence: Evidence, emails: Source[]) {
+  const empty = new Set<string>()
+  for (const run of evidence.runs) {
+    for (const entry of z.array(entrySchema).parse(run.manifest)) {
+      if (!entry.emailId) continue
+      if (entry.state === 'completed' && entry.files?.length === 0)
+        empty.add(entry.emailId)
+      else empty.delete(entry.emailId)
+    }
+  }
+  return emails.length > 0 && emails.every((email) => empty.has(email.sourceId))
+}
+
+function attachmentReport(
+  evidence: Evidence,
+  emails: ReturnType<typeof categoryReport>,
+  now: Date,
+  emailCadenceMs: number,
+) {
+  const ambiguousParents = new Set(
+    emails.sources
+      .filter((source) => source.state === 'ambiguous')
+      .map((source) => source.sourceId),
+  )
+  const attachments = categoryReport(
+    sources(evidence, 'attachments').map((source) => ({
+      ...source,
+      // Historical bytes cannot establish current ownership.
+      state: ambiguousParents.has(source.sourceId.split('/')[0])
+        ? 'ambiguous'
+        : source.state,
+    })),
+    emails.checks.nextEligibleAt,
+    now,
+    () => emailCadenceMs,
+  )
+  if (
+    !attachments.sources.length &&
+    allListingsEmpty(evidence, emails.sources)
+  ) {
+    // Explicit [] is a successful listing, not an attempted file download.
+    attachments.checks.lastAttemptedAt = emails.checks.lastSuccessfulAt
+    attachments.checks.lastSuccessfulAt = emails.checks.lastSuccessfulAt
+    attachments.checks.freshness = emails.checks.freshness
+  }
+  return attachments
+}
+
 function emailReport(
   lead: NutshellLeadCache,
   evidence: Evidence,
   bodies: Map<string, Body>,
   now: Date,
+  disputed: Set<string>,
 ) {
   const email = {
     nextAttemptAt: null,
@@ -389,30 +446,13 @@ function emailReport(
       ? 86400000
       : 900000
   const emails = categoryReport(
-    sources(evidence, 'emails', bodies, email.scan?.pending),
+    sources(evidence, 'emails', bodies, disputed, email.scan?.pending),
     email.nextAttemptAt,
     now,
-    emailCadenceMs,
+    () => emailCadenceMs,
     email.lastAttemptedAt,
   )
-  const ambiguousParents = new Set(
-    emails.sources
-      .filter((source) => source.state === 'ambiguous')
-      .map((source) => source.sourceId),
-  )
-  const attachments = categoryReport(
-    sources(evidence, 'attachments', bodies).map((source) => ({
-      ...source,
-      // Historical bytes remain retained, but cannot establish current ownership.
-      // Do not manufacture an attachment fetch or check timestamp for this gap.
-      state: ambiguousParents.has(source.sourceId.split('/')[0])
-        ? 'ambiguous'
-        : source.state,
-    })),
-    email.nextAttemptAt,
-    now,
-    emailCadenceMs,
-  )
+  const attachments = attachmentReport(evidence, emails, now, emailCadenceMs)
   const lastEmailSuccessfulAt =
     [email.lastSyncedAt, emails.checks.lastSuccessfulAt]
       .filter((at): at is string => at !== null)
@@ -456,13 +496,17 @@ export function buildEvidenceCoverage(
   outcome: Outcome | undefined,
   now: Date,
   bodies: Map<string, Body>,
+  disputed: Set<string>,
 ) {
   const transcriptNote = expectedTranscriptNote(lead, evidence)
   const notes = categoryReport(
-    sources(evidence, 'notes', bodies),
+    sources(evidence, 'notes', bodies, disputed),
     lead.transcriptCapture?.nextAttemptAt ?? null,
     now,
-    lead.transcriptCapture ? 86400000 : null,
+    (note) =>
+      lead.transcriptCapture && note.sourceId === String(transcriptNote.noteId)
+        ? 86400000
+        : null,
     lead.transcriptCapture?.lastAttemptedAt ?? null,
   )
   return {
@@ -484,7 +528,7 @@ export function buildEvidenceCoverage(
       discoveryScope: 'explicitly_selected_notes',
       sweepCompletedAt: null,
     },
-    ...emailReport(lead, evidence, bodies, now),
+    ...emailReport(lead, evidence, bodies, now, disputed),
     outcomes: outcomeReport(outcome, now),
     limitations: [
       'Checks describe inspected provider-visible scope, not a complete mailbox or communication history.',

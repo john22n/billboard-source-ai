@@ -358,10 +358,17 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
+export class IneligibleLeadError extends Error {
+  constructor() {
+    super('Lead was not created by this platform')
+  }
+}
+
 /** Server/operator capability, not an HTTP authorization mechanism. Scope and
  * credentials must come from reviewed input or the platform's durable intent. */
 export function createAttachmentCapture(options: {
   pool: Pool
+  readClient?: PoolClient
   accountId: string
   credentials: string
   encryptionKey: Buffer
@@ -377,7 +384,8 @@ export function createAttachmentCapture(options: {
   const allowed = new Set(
     options.allowedLeadIds.map((id) => leadIdSchema.parse(id)),
   )
-  const db = drizzle(pool)
+  const connection = options.readClient ?? pool
+  const db = drizzle(connection)
   async function authorize(id: number) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
@@ -390,7 +398,7 @@ export function createAttachmentCapture(options: {
           isNotNull(nutshellLeads.platformCreatedAt),
         ),
       )
-    if (!created) throw new Error('Lead was not created by this platform')
+    if (!created) throw new IneligibleLeadError()
   }
   async function lead(id: number) {
     await authorize(id)
@@ -1134,8 +1142,36 @@ export function createAttachmentCapture(options: {
       outcome,
       new Date(),
       await emailBodyAvailability(id, evidence),
+      await disputedSources(evidence),
     )
   }
+
+  async function disputedSources(evidence: Awaited<ReturnType<typeof read>>) {
+    const ids = new Set([
+      ...evidence.emails.map((email) => email.emailId),
+      ...evidence.attachments.map((file) => file.emailId),
+      ...evidence.notes.map((note) => String(note.noteId)),
+    ])
+    if (!evidence.lead || !ids.size) return new Set<string>()
+    // A refused capture has no version on the other lead. Only an explicit
+    // rejection there clears its claim; refreshing the original cannot do so.
+    const conflicts = await connection.query<{ source_id: string }>(
+      `WITH decisions AS (
+         SELECT DISTINCT ON (r.lead_id, source_id)
+           r.lead_id, coalesce(entry->>'emailId', entry->>'noteId') AS source_id,
+           entry->>'state' AS decision
+         FROM lead_capture_runs r JOIN lead_records l ON l.id=r.lead_id
+         CROSS JOIN LATERAL jsonb_array_elements(r.manifest) entry
+         WHERE r.lead_id<>$1 AND l.account_id=$2 AND l.provider='nutshell'
+           AND coalesce(entry->>'emailId', entry->>'noteId')=ANY($3::text[])
+           AND entry->>'state' IN ('association_conflict','uncertain','rejected')
+         ORDER BY r.lead_id, source_id, r.started_at DESC, r.id DESC
+       ) SELECT source_id FROM decisions WHERE decision<>'rejected'`,
+      [evidence.lead.id, accountId, [...ids]],
+    )
+    return new Set(conflicts.rows.map((row) => row.source_id))
+  }
+
   async function emailBodyAvailability(
     id: number,
     evidence: Awaited<ReturnType<typeof read>>,

@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import { analysisApproval } from './lead-analysis-approval'
-import { AnalysisError, createEvidenceAnalysis } from './lead-evidence-analysis'
+import { IneligibleLeadError } from './lead-attachment-capture'
+import { evidenceTimestamp } from './evidence-timestamp'
+import { AnalysisError } from './lead-analysis-error'
+import { createEvidenceAnalysis } from './lead-evidence-analysis'
+import { comparisonDimensions as dimensions } from './lead-evidence-facts'
 
 const selectionSchema = z
   .object({
@@ -13,8 +17,8 @@ const selectionSchema = z
     selectionKind: z.enum(['cohort', 'outcome_enriched']),
     observationWindow: z
       .object({
-        start: z.string().datetime({ offset: true }),
-        end: z.string().datetime({ offset: true }),
+        start: evidenceTimestamp,
+        end: evidenceTimestamp,
       })
       .strict()
       .refine((w) => Date.parse(w.start) < Date.parse(w.end)),
@@ -26,31 +30,6 @@ type Analysis = Awaited<
 >
 type Fact = Analysis['facts'][number]
 type Window = z.infer<typeof selectionSchema>['observationWindow']
-const dimensions = [
-  ...[
-    'purpose',
-    'market',
-    'requested_locations',
-    'budget',
-    'intended_start',
-    'decision_participants',
-    'readiness',
-  ].map((d) => `starting_condition.${d}`),
-  'salesperson_action.action',
-  'customer_obstacle.obstacle',
-  'customer_response.response',
-  'constraint.resolution',
-  'exchange.exchange',
-  'reply_relationship.reply_relationship',
-  ...[
-    'signature',
-    'payment',
-    'creative_approval',
-    'production',
-    'installation',
-    'launch',
-  ].map((d) => `milestone.${d}`),
-]
 
 function inWindow(at: string | null, window: Window) {
   const time = Date.parse(String(at))
@@ -171,27 +150,37 @@ function factCell(fact: Fact, window: Window) {
     observed,
     gaps,
     dimension: factDimension(fact),
-    cell: `${state}|${phase}|${observed}`,
+    cell: { state, phase, window: observed },
   } as const
+}
+
+type Cell = ReturnType<typeof factCell>['cell']
+
+function compareCells(a: Cell, b: Cell) {
+  return (
+    a.state.localeCompare(b.state) ||
+    a.phase.localeCompare(b.phase) ||
+    a.window.localeCompare(b.window)
+  )
 }
 
 function evidenceCells(facts: Fact[], window: Window) {
   const gaps: string[] = []
-  const cells = new Map<string, Set<string>>(
-    dimensions.map((d) => [d, new Set()]),
-  )
+  const cells = new Map<string, Cell[]>(dimensions.map((d) => [d, []]))
   const evidenceWindow = { within: 0, outside: 0, unknown: 0 }
   // Only latest facts from the gated read; never history or stored classifications.
   for (const fact of facts) {
     const entry = factCell(fact, window)
     evidenceWindow[entry.observed]++
     gaps.push(...entry.gaps)
-    if (entry.observed !== 'outside')
-      cells.get(entry.dimension)?.add(entry.cell)
+    if (entry.observed === 'outside') continue
+    const values = cells.get(entry.dimension)!
+    if (!values.some((value) => compareCells(value, entry.cell) === 0))
+      values.push(entry.cell)
   }
   cells.forEach((values) => {
-    if (!values.size) {
-      values.add('unknown|unknown|unknown')
+    if (!values.length) {
+      values.push({ state: 'unknown', phase: 'unknown', window: 'unknown' })
       gaps.push('evidence:missing_dimension')
     }
   })
@@ -220,19 +209,14 @@ function groupReport(outcome: string, leads: Lead[]) {
   const rows = leads.filter((lead) => lead.outcome === outcome)
   const dimensionCounts = Object.fromEntries(
     dimensions.map((dimension) => {
-      const counts = new Map<string, number>()
+      const counts: (Cell & { leads: number })[] = []
       for (const row of rows)
-        for (const cell of row.cells.get(dimension)!)
-          counts.set(cell, (counts.get(cell) ?? 0) + 1)
-      return [
-        dimension,
-        [...counts]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([cell, leads]) => {
-            const [state, phase, window] = cell.split('|')
-            return { state, phase, window, leads }
-          }),
-      ]
+        for (const cell of row.cells.get(dimension)!) {
+          const count = counts.find((item) => compareCells(item, cell) === 0)
+          if (count) count.leads++
+          else counts.push({ ...cell, leads: 1 })
+        }
+      return [dimension, counts.sort(compareCells)]
     }),
   )
   const reasons = [...new Set(rows.flatMap((row) => row.gaps))].sort()
@@ -288,11 +272,7 @@ async function readSelectedLead(options: ComparisonOptions, leadId: number) {
   try {
     return await createEvidenceAnalysis({ ...options, leadId }).read()
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === 'Lead was not created by this platform'
-    )
-      return null
+    if (error instanceof IneligibleLeadError) return null
     // Approval, account, decryption and DB failures abort; never silently drop a lead.
     throw error
   }

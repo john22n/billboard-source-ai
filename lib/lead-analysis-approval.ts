@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { evidenceTimestamp } from './evidence-timestamp'
 
 // Operator-owned deployment configuration, never accepted from an HTTP body.
 // References identify reviewed records; this validator cannot attest their contents.
@@ -14,7 +15,7 @@ const approvalSchema = z
   .object({
     accountId: z.string().trim().min(1).max(200),
     approvedBy: z.string().trim().min(1).max(200),
-    approvedAt: z.string().datetime({ offset: true }),
+    approvedAt: evidenceTimestamp,
     capacity: evidenceReference,
     retentionPolicy: evidenceReference,
     permittedReaders: evidenceReference,
