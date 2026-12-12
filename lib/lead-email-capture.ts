@@ -494,16 +494,9 @@ async function captureEmailBatch(
     })),
   })
   options.signal.throwIfAborted()
-  const pool = await getPgPool()
-  const captured = await pool.query<{ count: number }>(
-    `SELECT count(*)::int AS count FROM lead_capture_runs,
-     LATERAL jsonb_array_elements(manifest) entry
-     WHERE id = $1 AND entry->>'contentState' = 'captured'`,
-    [run.id],
-  )
   return {
     hasGaps: run.state !== 'completed',
-    capturedEmails: captured.rows[0].count,
+    capturedEmails: run.capturedEmails,
     runId: run.id,
   }
 }

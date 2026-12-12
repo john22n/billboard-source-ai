@@ -825,7 +825,10 @@ export function createAttachmentCapture(options: {
         .update(leadCaptureRuns)
         .set({ state, endedAt: new Date() })
         .where(eq(leadCaptureRuns.id, run.id))
-      return { id: run.id, state }
+      const capturedEmails = manifest.filter(
+        (entry) => entry.emailId && entry.contentState === 'captured',
+      ).length
+      return { id: run.id, state, capturedEmails }
     } catch {
       if (runId)
         await database
