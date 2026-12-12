@@ -154,34 +154,42 @@ async function listTimelineEmails(
 async function selectPendingEmails(
   crmLeadId: number,
   discovered: DiscoveredEmail[],
-  sweepStartedAt: string,
+  sweepId: string,
 ) {
   const pool = await getPgPool()
-  // A stored body alone is not completion: retry missing content/files too.
-  const existing = await pool.query<{ emailId: string; checkedAt: Date }>(
-    `SELECT entry->>'emailId' AS "emailId", max(runs.started_at) AS "checkedAt"
-     FROM lead_capture_runs runs
-     JOIN lead_records leads ON leads.id = runs.lead_id,
-     LATERAL jsonb_array_elements(runs.manifest) entry
-     WHERE leads.nutshell_lead_id = $1
-       AND entry->>'state' = 'completed'
+  // Choose the latest attempt before testing completion: an older success
+  // cannot turn a subsequent failure into a routine recheck.
+  const existing = await pool.query<{
+    emailId: string
+    sweepId: string | null
+  }>(
+    `WITH latest AS (
+       SELECT DISTINCT ON (entry->>'emailId') entry
+       FROM lead_capture_runs runs
+       JOIN lead_records leads ON leads.id = runs.lead_id,
+       LATERAL jsonb_array_elements(runs.manifest) entry
+       WHERE leads.nutshell_lead_id = $1 AND entry->>'emailId' = ANY($2::text[])
+       ORDER BY entry->>'emailId', runs.started_at DESC, runs.id DESC
+     )
+     SELECT entry->>'emailId' AS "emailId", entry->>'sweepId' AS "sweepId"
+     FROM latest
+     WHERE entry->>'state' = 'completed'
        AND entry->>'contentState' = 'captured'
        AND NOT EXISTS (
          SELECT 1 FROM jsonb_array_elements(entry->'files') file
          WHERE file->>'state' <> 'captured'
-       )
-     GROUP BY entry->>'emailId'`,
-    [crmLeadId],
+       )`,
+    [crmLeadId, discovered.map((entry) => entry.emailId)],
   )
   const completed = new Map(
-    existing.rows.map((row) => [row.emailId, row.checkedAt.getTime()]),
+    existing.rows.map((row) => [row.emailId, row.sweepId]),
   )
   // Only success in THIS sweep suppresses an interrupted retry. Historical
   // completion must not hide later edits, attachment changes or access loss.
   const pending = discovered.filter(
     (entry) =>
       entry.decision === 'uncertain' ||
-      (completed.get(entry.emailId) ?? 0) < Date.parse(sweepStartedAt),
+      completed.get(entry.emailId) !== sweepId,
   )
   const fresh = pending.filter(
     (entry) => entry.decision !== 'confirmed' || !completed.has(entry.emailId),
@@ -447,8 +455,12 @@ async function executeEmailSync(options: {
     paginationComplete: false,
     hasGaps: false,
   }
-  scan.startedAt ??= new Date().toISOString()
   let knownEmailCount = options.previousCount
+  if (!scan.sweepId) {
+    scan.sweepId = crypto.randomUUID()
+    // Legacy pending batches skip discovery and its pre-capture checkpoint.
+    if (scan.pending.length) await options.checkpoint(scan, knownEmailCount)
+  }
   if (!scan.pending.length) {
     const timeline = await listTimelineEmails(
       options.crmLeadId,
@@ -476,11 +488,9 @@ async function executeEmailSync(options: {
   const { batch, remaining } = await selectPendingEmails(
     options.crmLeadId,
     scan.pending,
-    scan.startedAt,
+    scan.sweepId,
   )
-  const captured = batch.length
-    ? await captureEmailBatch(options, batch)
-    : { capturedEmails: 0, runId: undefined, hasGaps: false }
+  const captured = await captureEmailBatch(options, batch, scan.sweepId)
   options.signal.throwIfAborted()
   scan.pending = remaining
   scan.hasGaps ||= captured.hasGaps
@@ -503,9 +513,13 @@ async function captureEmailBatch(
     signal: AbortSignal
   },
   batch: DiscoveredEmail[],
+  sweepId: string,
 ) {
+  if (!batch.length)
+    return { capturedEmails: 0, runId: undefined, hasGaps: false }
   const capture = createAttachmentCapture({
     pool: await getPgPool(),
+    emailSweepId: sweepId,
     accountId: options.accountId,
     encryptionKey: options.encryptionKey,
     credentials: options.credentials,

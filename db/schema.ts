@@ -194,8 +194,8 @@ export const nutshellLeads = pgTable(
       runId?: string
       lastError?: string
       scan?: {
-        // Successes since this sweep began suppress interrupted duplicate reads.
-        startedAt?: string
+        // Legacy checkpoints have no ID and must not suppress historical reads.
+        sweepId?: string
         nextPage: number
         pending: {
           emailId: string

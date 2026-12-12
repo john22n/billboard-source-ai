@@ -189,6 +189,7 @@ function transcriptQuality(text: string | null) {
 
 type ManifestEntry = {
   emailId?: string
+  sweepId?: string
   emailVersionId?: string
   contentState?: string
   attemptedAt?: string
@@ -366,6 +367,7 @@ export function createAttachmentCapture(options: {
   encryptionKey: Buffer
   allowedLeadIds: number[]
   waitForLock?: boolean
+  emailSweepId?: string
   signal?: AbortSignal
 }) {
   const { pool, accountId, credentials } = options
@@ -731,6 +733,7 @@ export function createAttachmentCapture(options: {
       async function captureEmail(source: (typeof scope.emails)[number]) {
         const entry: ManifestEntry = {
           emailId: source.emailId,
+          sweepId: options.emailSweepId,
           state: source.decision === 'confirmed' ? 'listing' : source.decision,
           attemptedAt: new Date().toISOString(),
         }
