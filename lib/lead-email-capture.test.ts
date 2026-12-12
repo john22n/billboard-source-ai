@@ -552,104 +552,119 @@ test('rechecks edits, access loss, explicit deletion and changed associations wi
   expect((await reader.read(502)).emails[0]).toEqual(initial.emails[0])
 })
 
-test('reserves new-source capacity before bounded rechecks and resumes interrupted rechecks', async () => {
-  const { processEmailCapture } = await import(workerEntry)
-  await pool.query(
-    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (503, now())',
-  )
-  const reader = createAttachmentCapture({
-    pool,
-    accountId: 'synthetic-account',
-    encryptionKey: Buffer.from(encryptionKey, 'base64'),
-    credentials: 'synthetic',
-    allowedLeadIds: [503],
-  })
-  let count = 20
-  let interrupt = false
-  const controller = new AbortController()
-  const reads: number[] = []
-  let timelineReads = 0
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: string | URL) => {
-      const url = String(input)
-      if (url.endsWith('/503-leads'))
-        return Response.json({
-          meta: { instanceId: 'synthetic-account' },
-          leads: [{ id: '503-leads' }],
-        })
-      if (url.endsWith('/json')) {
-        timelineReads++
-        return Response.json({
-          result: Array.from({ length: count }, (_, i) => ({
-            id: 7100 + i,
-            entityType: 'Emails',
-            leads: [503],
-          })),
-        })
-      }
-      const id = Number(url.match(/\/(\d+)-emails$/)?.[1])
-      reads.push(id)
-      if (interrupt && id === 7101) {
-        controller.abort()
-        throw controller.signal.reason
-      }
-      return Response.json(
-        restEmail(id, {
-          subject: 'Synthetic',
-          body: 'Exact original',
-          from: ['rep@example.test'],
-          to: ['buyer@example.test'],
-        }),
-      )
-    }),
-  )
-  async function due() {
+test.each([0, -60_000])(
+  'prioritizes new and failed emails before bounded rechecks across interruption (app clock offset %i ms)',
+  async (offset) => {
+    const { processEmailCapture } = await import(workerEntry)
     await pool.query(
-      `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (503, now())',
     )
-    reads.length = 0
-  }
-  await processEmailCapture(503)
-  const original = await reader.read(503)
-  count = 40
-  await due()
-  interrupt = true
-  await expect(processEmailCapture(503, controller.signal)).rejects.toThrow()
-  // Fifteen new messages are retained before any old source spends the budget.
-  expect(reads).toEqual([
-    ...Array.from({ length: 15 }, (_, i) => 7120 + i),
-    7100,
-    7101,
-  ])
-  interrupt = false
-  await due()
-  await processEmailCapture(503)
-  expect(timelineReads).toBe(2)
-  expect(reads).toEqual([
-    ...Array.from({ length: 5 }, (_, i) => 7135 + i),
-    7101,
-    7102,
-    7103,
-    7104,
-    7105,
-  ])
-  for (let slice = 0; slice < 3; slice++) {
+    const reader = createAttachmentCapture({
+      pool,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.from(encryptionKey, 'base64'),
+      credentials: 'synthetic',
+      allowedLeadIds: [503],
+    })
+    let count = 20
+    let interrupt = false
+    const controller = new AbortController()
+    const reads: number[] = []
+    let timelineReads = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/503-leads'))
+          return Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            leads: [{ id: '503-leads' }],
+          })
+        if (url.endsWith('/json')) {
+          timelineReads++
+          return Response.json({
+            result: Array.from({ length: count }, (_, i) => ({
+              id: 7100 + i,
+              entityType: 'Emails',
+              leads: [503],
+            })),
+          })
+        }
+        const id = Number(url.match(/\/(\d+)-emails$/)?.[1])
+        reads.push(id)
+        if (interrupt && id === 7101) {
+          controller.abort()
+          throw controller.signal.reason
+        }
+        return Response.json(
+          restEmail(id, {
+            subject: 'Synthetic',
+            body: 'Exact original',
+            from: ['rep@example.test'],
+            to: ['buyer@example.test'],
+          }),
+        )
+      }),
+    )
+    async function due() {
+      await pool.query(
+        `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+      )
+      reads.length = 0
+    }
+    await processEmailCapture(503)
+    const original = await reader.read(503)
+    count = 40
+    await due()
+    interrupt = true
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + offset })
+    try {
+      await expect(
+        processEmailCapture(503, controller.signal),
+      ).rejects.toThrow()
+    } finally {
+      vi.useRealTimers()
+    }
+    // Fifteen new messages are retained before any old source spends the budget.
+    expect(reads).toEqual([
+      ...Array.from({ length: 15 }, (_, i) => 7120 + i),
+      7100,
+      7101,
+    ])
+    interrupt = false
     await due()
     await processEmailCapture(503)
-    expect(reads.length).toBeLessThanOrEqual(5)
-  }
-  const report = await reader.coverage(503)
-  expect(report.emails.counts).toMatchObject({
-    uniqueSources: 40,
-    versions: 40,
-  })
-  expect(report.emails.discovery).toMatchObject({
-    paginationComplete: true,
-    observedEmailCount: 40,
-  })
-  expect((await reader.read(503)).emails.slice(0, 20)).toEqual(original.emails)
-})
+    expect(timelineReads).toBe(2)
+    // 7100 succeeded this sweep. 7101 failed after an older success, so retry
+    // it with new sources without spending one of the five recheck slots.
+    expect(reads).toEqual([
+      7101,
+      ...Array.from({ length: 5 }, (_, i) => 7135 + i),
+      7102,
+      7103,
+      7104,
+      7105,
+      7106,
+    ])
+    for (let slice = 0; slice < 3; slice++) {
+      await due()
+      await processEmailCapture(503)
+      expect(reads.length).toBeLessThanOrEqual(5)
+    }
+    const report = await reader.coverage(503)
+    expect(report.emails.counts).toMatchObject({
+      uniqueSources: 40,
+      versions: 40,
+    })
+    expect(report.emails.discovery).toMatchObject({
+      paginationComplete: true,
+      observedEmailCount: 40,
+    })
+    expect((await reader.read(503)).emails.slice(0, 20)).toEqual(
+      original.emails,
+    )
+  },
+)
 
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
   const { processEmailCapture } = await import(workerEntry)
