@@ -29,6 +29,16 @@ vi.mock('@/lib/config', () => ({
 }))
 const pdf = Buffer.from('%PDF-1.7\nsynthetic contract A\n%%EOF')
 const origin = 'https://app.nutshell.com'
+const approval = {
+  accountId: 'synthetic-account',
+  approvedBy: 'synthetic-operator',
+  approvedAt: '2026-01-01T00:00:00Z',
+  capacity: 'https://example.test/capacity',
+  retentionPolicy: 'https://example.test/retention',
+  permittedReaders: 'https://example.test/readers',
+  deletionHandling: 'https://example.test/deletion',
+  keyRecoveryRotation: 'https://example.test/keys',
+}
 const comparisonPath = '../app/api/nutshell/lead-tracking/comparison/route'
 it.runIf(enabled)(
   'compares unique selected leads with independent outcomes, coverage and explicit exclusions through the admin boundary',
@@ -55,19 +65,7 @@ it.runIf(enabled)(
     vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', '')
     session.role = 'admin'
     expect((await POST(request())).status).toBe(503)
-    vi.stubEnv(
-      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
-      JSON.stringify({
-        accountId: 'synthetic-account',
-        approvedBy: 'synthetic-operator',
-        approvedAt: '2026-01-01T00:00:00Z',
-        capacity: 'https://example.test/capacity',
-        retentionPolicy: 'https://example.test/retention',
-        permittedReaders: 'https://example.test/readers',
-        deletionHandling: 'https://example.test/deletion',
-        keyRecoveryRotation: 'https://example.test/keys',
-      }),
-    )
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
     for (const role of [null, 'user']) {
       session.role = role
       expect((await POST(request())).status).toBe(403)
@@ -236,7 +234,7 @@ it.runIf(enabled)(
     )
     const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
     let body =
-      'Customer rejects A. Seller offered A. Event on 2026-12-01 at 09:00 UTC; payment at 11:00 UTC; signatures reported at 09:00, 10:00 and 11:00 UTC.'
+      'On 2026-12-01 the customer rejected A at 09:00 UTC. Seller offered a replacement at 11:00 UTC; payment at 11:00 UTC; signatures reported at 09:00, 10:00 and 11:00 UTC.'
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
@@ -309,6 +307,7 @@ it.runIf(enabled)(
         category: 'salesperson_action',
         dimension: 'action',
         claimantRole: 'salesperson',
+        eventTime: { at: '2026-12-01T11:00:00Z', referenceIndex: 0 },
       })
     ).fact
     const obstacle = (
@@ -429,14 +428,14 @@ it.runIf(enabled)(
     ])
     expect(rich.groups[0].dimensions['constraint.resolution']).toContainEqual({
       state: 'action_documented',
-      phase: 'unknown',
-      window: 'unknown',
+      phase: 'post_close',
+      window: 'within',
       leads: 1,
     })
     expect(rich.groups[0].dimensions['constraint.resolution']).toContainEqual({
       state: 'explicitly_unresolved',
-      phase: 'unknown',
-      window: 'unknown',
+      phase: 'pre_close',
+      window: 'within',
       leads: 1,
     })
     expect(rich.groups[0].dimensions['milestone.payment']).toEqual([
@@ -749,16 +748,6 @@ it.skipIf(!enabled)(
     }
     delete process.env.LEAD_EVIDENCE_ANALYSIS_APPROVAL
     expect((await POST(request(unknown), context)).status).toBe(503)
-    const approval = {
-      accountId: 'synthetic-account',
-      approvedBy: 'synthetic-operator',
-      approvedAt: '2026-01-01T00:00:00Z',
-      capacity: 'https://example.test/approvals/capacity',
-      retentionPolicy: 'https://example.test/approvals/retention-duration',
-      permittedReaders: 'https://example.test/approvals/admin-readers',
-      deletionHandling: 'https://example.test/approvals/deletion',
-      keyRecoveryRotation: 'https://example.test/approvals/keys',
-    }
     vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
     session.role = null
     expect(
@@ -1074,19 +1063,7 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'links scoped constraints to reviewed responses and downgrades revised evidence without changing history',
   async () => {
-    vi.stubEnv(
-      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
-      JSON.stringify({
-        accountId: 'synthetic-account',
-        approvedBy: 'synthetic-operator',
-        approvedAt: '2026-01-01T00:00:00Z',
-        capacity: 'https://example.test/capacity',
-        retentionPolicy: 'https://example.test/retention',
-        permittedReaders: 'https://example.test/readers',
-        deletionHandling: 'https://example.test/deletion',
-        keyRecoveryRotation: 'https://example.test/keys',
-      }),
-    )
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
     const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
     const analysis = createEvidenceAnalysis({
       pool,
@@ -1196,6 +1173,30 @@ it.skipIf(!enabled)(
     })
     expect(report.coverage.limitations.length).toBeGreaterThan(0)
     expect(report.limitations.join(' ')).toMatch(/Missing dialogue, replies/)
+    const limited = new Pool({
+      ...pool.options,
+      max: 2,
+      connectionTimeoutMillis: 1000,
+    })
+    try {
+      const writes = await Promise.allSettled(
+        ['reviewer-a', 'reviewer-b'].map((reviewerId) =>
+          createEvidenceAnalysis({
+            pool: limited,
+            accountId: approval.accountId,
+            encryptionKey: Buffer.alloc(32, 7),
+            leadId: 101,
+            reviewerId,
+          }).write(constraint),
+        ),
+      )
+      expect(writes).toMatchObject([
+        { status: 'fulfilled', value: { fact: { reviewerId: 'reviewer-a' } } },
+        { status: 'fulfilled', value: { fact: { reviewerId: 'reviewer-b' } } },
+      ])
+    } finally {
+      await limited.end()
+    }
     const otherCapture = await importer([102])
     await otherCapture.capture({ ...scope, leadId: 102 })
     expect((await otherCapture.read(102)).emails).toHaveLength(0)
@@ -1516,19 +1517,7 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'reviews exchanges and milestones without promoting flags, chronology or payment choice into proof',
   async () => {
-    vi.stubEnv(
-      'LEAD_EVIDENCE_ANALYSIS_APPROVAL',
-      JSON.stringify({
-        accountId: 'synthetic-account',
-        approvedBy: 'synthetic-operator',
-        approvedAt: '2026-01-01T00:00:00Z',
-        capacity: 'https://example.test/capacity',
-        retentionPolicy: 'https://example.test/retention',
-        permittedReaders: 'https://example.test/readers',
-        deletionHandling: 'https://example.test/deletion',
-        keyRecoveryRotation: 'https://example.test/keys',
-      }),
-    )
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
     const { createEvidenceAnalysis } = await import('./lead-evidence-analysis')
     const analysis = createEvidenceAnalysis({
       pool,
