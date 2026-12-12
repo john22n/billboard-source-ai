@@ -1046,6 +1046,7 @@ it.skipIf(!enabled)(
       false,
     )
     for (const invalidApproval of [
+      { ...approval, approvedAt: '2099-01-01T12:00:00+99:99' },
       { ...approval, capacity: '' },
       { ...approval, retentionPolicy: 'not-a-reference' },
       { ...approval, permittedReaders: undefined },
@@ -1647,6 +1648,12 @@ it.skipIf(!enabled)(
     await expect(
       analysis.write({
         ...milestone,
+        eventTime: { at: '2026-12-02T10:00:00+99:99', referenceIndex: 0 },
+      }),
+    ).rejects.toThrow()
+    await expect(
+      analysis.write({
+        ...milestone,
         references: [reference(1, 'Choose credit card.')],
         milestone: {
           kind: 'payment',
@@ -1748,6 +1755,13 @@ it.skipIf(!enabled)(
     )
     const find = async (id: string) =>
       (await analysis.read()).facts.find((f) => f.factId === id)
+    expect(await find(payment.factId)).toMatchObject({
+      timing: { phase: 'unknown', recordedCloseAt: null },
+    })
+    await pool.query(
+      'UPDATE lead_tracking_state SET snapshot=$1 WHERE lead_id=101',
+      [JSON.stringify({ ...snapshot, closedAt: '2026-12-01T10:00:00+99:99' })],
+    )
     expect(await find(payment.factId)).toMatchObject({
       timing: { phase: 'unknown', recordedCloseAt: null },
     })
