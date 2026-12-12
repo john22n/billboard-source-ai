@@ -171,11 +171,6 @@ it.skipIf(!enabled)(
     ).toMatchObject({ state: 'partial', capturedEmails: 2 })
     const uncertain = { ...complete, decision: 'uncertain' as const }
     const pending = [uncertain, failedFile, missingBody]
-    if (
-      !('selectPendingEmails' in capture) ||
-      typeof capture.selectPendingEmails !== 'function'
-    )
-      throw new Error('Missing Capture Run retry selection')
     expect(
       await capture.selectPendingEmails(101, [complete, ...pending]),
     ).toEqual([failedFile, missingBody, uncertain])
@@ -189,11 +184,6 @@ it.skipIf(!enabled)(
       'Lead was not created by this platform',
     )
     const foreign = await importer([101], 'other-account')
-    if (
-      !('selectPendingEmails' in foreign) ||
-      typeof foreign.selectPendingEmails !== 'function'
-    )
-      throw new Error('Missing Capture Run retry selection')
     expect(await foreign.selectPendingEmails(101, [complete])).toEqual([
       complete,
     ])

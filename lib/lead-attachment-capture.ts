@@ -6,7 +6,7 @@ import {
 } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { and, asc, eq, ne, isNotNull } from 'drizzle-orm'
+import { and, asc, eq, ne, isNotNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { nutshellLeads } from '@/db/schema'
 import {
@@ -339,19 +339,52 @@ export function createAttachmentCapture(options: {
     options.allowedLeadIds.map((id) => leadIdSchema.parse(id)),
   )
   const db = drizzle(pool)
-  async function authorize(id: number) {
+  function authorizedLeadFilter(id: number) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
+    return and(
+      eq(nutshellLeads.nutshellLeadId, id),
+      isNotNull(nutshellLeads.platformCreatedAt),
+    )
+  }
+  async function authorize(id: number) {
     const [created] = await db
       .select({ id: nutshellLeads.nutshellLeadId })
       .from(nutshellLeads)
-      .where(
-        and(
-          eq(nutshellLeads.nutshellLeadId, id),
-          isNotNull(nutshellLeads.platformCreatedAt),
-        ),
-      )
+      .where(authorizedLeadFilter(id))
     if (!created) throw new Error('Lead was not created by this platform')
+  }
+  async function selectPendingEmails<
+    T extends { emailId: string; decision: 'confirmed' | 'uncertain' },
+  >(id: number, discovered: T[]) {
+    // A completed entry survives an interrupted run, but a body alone isn't enough.
+    const [created] = await db
+      .select({
+        completed: sql<string[]>`ARRAY(
+          SELECT DISTINCT entry->>'emailId'
+          FROM lead_capture_runs runs
+          JOIN lead_records leads ON leads.id = runs.lead_id,
+          LATERAL jsonb_array_elements(runs.manifest) entry
+          WHERE leads.nutshell_lead_id = ${id} AND leads.account_id = ${accountId}
+            AND entry->>'state' = 'completed'
+            AND entry->>'contentState' = 'captured'
+            AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(entry->'files') file
+              WHERE file->>'state' IS DISTINCT FROM 'captured'
+            )
+        )`,
+      })
+      .from(nutshellLeads)
+      .where(authorizedLeadFilter(id))
+    if (!created) throw new Error('Lead was not created by this platform')
+    const completed = new Set(created.completed)
+    return [
+      ...discovered.filter(
+        (entry) =>
+          entry.decision === 'confirmed' && !completed.has(entry.emailId),
+      ),
+      ...discovered.filter((entry) => entry.decision === 'uncertain'),
+    ]
   }
   async function lead(id: number) {
     await authorize(id)
@@ -1040,6 +1073,7 @@ export function createAttachmentCapture(options: {
   }
   return {
     capture,
+    selectPendingEmails,
     read,
     original,
     noteOriginal,
