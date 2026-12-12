@@ -45,10 +45,13 @@ function email(fileId = '301-files', emailId = '201-emails') {
   }
 }
 
-async function importer(allowedLeadIds = [101]) {
+async function importer(
+  allowedLeadIds = [101],
+  accountId = 'synthetic-account',
+) {
   return createAttachmentCapture({
     pool,
-    accountId: 'synthetic-account',
+    accountId,
     credentials: 'synthetic-credentials',
     encryptionKey: Buffer.alloc(32, 7),
     allowedLeadIds,
@@ -130,6 +133,70 @@ it.skipIf(!enabled)(
       'Lead was not created by this platform',
     )
     expect(fetcher).not.toHaveBeenCalled()
+  },
+)
+
+it.skipIf(!enabled)(
+  'skips only complete confirmed emails for the authorized lead and prioritizes retries over uncertain links',
+  async () => {
+    const capture = await importer([101, 102, 999])
+    const complete = scope.emails[0]
+    const missingBody = { ...complete, emailId: '202-emails' }
+    const failedFile = { ...complete, emailId: '203-emails' }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/202-emails'))
+          return Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            emails: [{ id: '202-emails', links: { files: [] } }],
+            files: [],
+          })
+        if (url.endsWith('/203-emails'))
+          return Response.json(email('303-files', '203-emails'))
+        if (url.endsWith('/303-files'))
+          return new Response(null, { status: 503 })
+        if (url.endsWith('/301-files'))
+          return new Response(pdf, {
+            headers: { 'content-type': 'application/pdf' },
+          })
+        return Response.json(email())
+      }),
+    )
+    expect(
+      await capture.capture({
+        leadId: 101,
+        emails: [complete, missingBody, failedFile],
+      }),
+    ).toMatchObject({ state: 'partial', capturedEmails: 2 })
+    const uncertain = { ...complete, decision: 'uncertain' as const }
+    const pending = [uncertain, failedFile, missingBody]
+    if (
+      !('selectPendingEmails' in capture) ||
+      typeof capture.selectPendingEmails !== 'function'
+    )
+      throw new Error('Missing Capture Run retry selection')
+    expect(
+      await capture.selectPendingEmails(101, [complete, ...pending]),
+    ).toEqual([failedFile, missingBody, uncertain])
+    expect(await capture.selectPendingEmails(102, [complete])).toEqual([
+      complete,
+    ])
+    await expect(capture.selectPendingEmails(103, [complete])).rejects.toThrow(
+      'Lead access denied',
+    )
+    await expect(capture.selectPendingEmails(999, [complete])).rejects.toThrow(
+      'Lead was not created by this platform',
+    )
+    const foreign = await importer([101], 'other-account')
+    if (
+      !('selectPendingEmails' in foreign) ||
+      typeof foreign.selectPendingEmails !== 'function'
+    )
+      throw new Error('Missing Capture Run retry selection')
+    expect(await foreign.selectPendingEmails(101, [complete])).toEqual([
+      complete,
+    ])
   },
 )
 
