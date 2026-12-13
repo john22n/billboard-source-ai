@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 const repository = 'john22n/billboard-source-ai'
 const repositoryId = 1016437788
+const ownerId = 15069297
 const requiredJobs = [
   'Lint, typecheck, and test',
   'Playwright browser tests',
@@ -181,10 +182,12 @@ async function readDeploymentApproval(get, env) {
   assert.equal(production.length, 1, 'Expected one production approval')
   const [review] = production
   assert.equal(review.state, 'approved', 'Production approval required')
+  assert.match(env.GITHUB_ACTOR_ID, /^\d+$/, 'Missing approval initiator ID')
+  assert(Number.isSafeInteger(review.user.id), 'Missing approval reviewer ID')
   assert(
-    env.GITHUB_ACTOR &&
-      review.user.login.toLowerCase() !== env.GITHUB_ACTOR.toLowerCase(),
-    'Independent production approval required',
+    review.user.id === ownerId ||
+      review.user.id !== Number(env.GITHUB_ACTOR_ID),
+    'Only the repository owner can use self-approval for production',
   )
   try {
     return {
@@ -214,7 +217,7 @@ if (
 
 [Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) and dev migration succeeded. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
 
-An independent reviewer must fill in these non-sensitive references and paste the JSON as the **cloud-sql-production** approval comment. Approval applies pending migrations automatically if this commit is still current main.
+Fill in these non-sensitive references and paste the JSON as the **cloud-sql-production** approval comment. The owner can approve their own release. Approval applies pending migrations automatically if this commit is still current main.
 
 \`\`\`json
 {"releaseCommit":"${releaseCommit}","backupReference":"","restoreEvidence":"","rollbackPlan":""}

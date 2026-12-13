@@ -18,7 +18,7 @@ Production approval waits in its own workflow and concurrency group, leaving mai
 
 Before the first promotion, an administrator must:
 
-1. Create the dedicated **GitHub** environment `cloud-sql-production` (not Vercel's `Production` environment). Restrict deployments to `main`, require an independent reviewer, prevent self-review and disable administrator bypass. If these protections are unavailable, keep CI production migration disabled and use the attended CLI below.
+1. In the **GitHub** environment `cloud-sql-production`, restrict deployments to `main`, keep **Required reviewers** enabled with `john22n`, uncheck **Prevent self-review**, and keep administrator bypass disabled. Save the protection rules. If required reviews are unavailable, keep CI production migration disabled and use the attended CLI below.
 2. Configure a separate Google WIF pool `github-billboard-prod`, provider `github-actions`, GitHub Actions issuer and default audience. Map `google.subject=assertion.sub` and `attribute.repository_id=assertion.repository_id`. Require **all** of the following provider conditions:
 
    ```text
@@ -30,7 +30,8 @@ Before the first promotion, an administrator must:
    ```
 
 3. Grant `roles/iam.workloadIdentityUser` on **only** the existing production migration service account `amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com` to `principalSet://iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/attribute.repository_id/1016437788`. Verify the provider, binding and account's existing production-instance-only SQL permissions before enabling the repository switch. Do not grant project-wide SQL administration, reuse dev federation, or put migration credentials in Vercel.
-4. Ensure another reviewer can approve releases initiated by the regular merger. A sole reviewer who initiated the run cannot approve it.
+
+Only `john22n` (GitHub account ID `15069297`) can approve a release they initiated. A push or merge never counts as approval.
 
 For each release, open the candidate summary in Actions. Verify the exact `main` SHA, pending SQL, backup, restore evidence and rollback plan. In **Review deployments**, select `cloud-sql-production`, fill in the summary's JSON template and paste it as the approval comment. Use non-sensitive references only. GitHub records the reviewer. Approval starts the guarded migration automatically. The runner checks that the references are present; the reviewer must verify that they are valid.
 
