@@ -32,6 +32,7 @@ const added = [
   'lead_document_attachments',
   'lead_note_versions',
   'lead_email_versions',
+  'lead_market_inquiries',
 ]
 const migrations = readMigrationFiles({
   migrationsFolder: fileURLToPath(new URL('../drizzle', import.meta.url)),
@@ -189,6 +190,7 @@ function reconcile(from, to, table) {
       nutshell_leads: [
         'email_capture',
         'email_capture_request_id',
+        'intake',
         'note_delivery',
         'platform_created_at',
         'transcript_capture',
@@ -203,13 +205,14 @@ function reconcile(from, to, table) {
 function reconcileConstraintsAndIndexes(from, to, table) {
   for (const category of ['constraints', 'indexes']) {
     const select = (item) => item.table_name.replaceAll('"', '') === table
-    // These checks apply only to the new nullable checkpoint columns, which
+    // These checks apply only to nullable checkpoint and intake columns, which
     // stay NULL during the historical import. All source constraints and
     // indexes must still match exactly; do not relax reconciliation globally.
     const addedChecks =
       {
         'nutshell_leads.constraints': [
           'nutshell_leads_email_checkpoint_check',
+          'nutshell_leads_intake_check',
           'nutshell_leads_transcript_checkpoint_check',
         ],
       }[`${table}.${category}`] ?? []
@@ -455,7 +458,7 @@ export async function verifyProductionData(client, report) {
   assert.equal(
     (
       await client.query(
-        'SELECT count(*)::int AS n FROM nutshell_leads WHERE email_capture IS NOT NULL OR email_capture_request_id IS NOT NULL OR note_delivery IS NOT NULL OR platform_created_at IS NOT NULL OR transcript_capture IS NOT NULL',
+        'SELECT count(*)::int AS n FROM nutshell_leads WHERE email_capture IS NOT NULL OR email_capture_request_id IS NOT NULL OR intake IS NOT NULL OR note_delivery IS NOT NULL OR platform_created_at IS NOT NULL OR transcript_capture IS NOT NULL',
       )
     ).rows[0].n,
     0,

@@ -149,6 +149,7 @@ it.runIf(enabled)(
         state: 'TX',
         market: null,
         target: 'Austin, TX',
+        matchPrecision: 'city_state' as const,
         lookedUpAt: requestedAt,
         source: 'four_week' as const,
         ranges: [{ label: 'Static', text: '$500+', low: '500' }],

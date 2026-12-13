@@ -1,3 +1,5 @@
+import type { MarketPricing, MarketTarget } from './market-pricing'
+
 type MoneyRange = {
   text: string
   low?: string
@@ -26,23 +28,8 @@ export type LeadIntake = {
   rateEstimate?: MoneyRange & { scope?: string }
 }
 
-export type MarketPricing = {
-  locationId: number | null
-  city: string
-  state: string
-  market: string | null
-  target: string
-  lookedUpAt: string
-  source: 'four_week' | 'market' | 'general' | 'default' | 'unavailable'
-  ranges: (MoneyRange & { label: string })[]
-}
-
-export type MarketInquiry = {
-  id: string
+export type MarketInquiry = MarketTarget & {
   primary: boolean
-  city: string
-  state: string
-  area: string
   requestedAt: string
   status: 'unpriced' | 'pending' | 'no_match' | 'failed' | 'available'
   pricing?: MarketPricing

@@ -3,6 +3,7 @@ import { getSession } from '@/lib/auth'
 import { callTranscriptionOptions } from '@/lib/call-transcription'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
+import { submittedIntake } from '@/lib/submitted-intake'
 import {
   imageReceiptData,
   imageSchema,
@@ -88,28 +89,6 @@ interface NutshellLeadRequest {
   transcript: string
 }
 
-// Retry wrapper — retries up to `retries` times with exponential backoff
-async function nutshellRequestWithRetry(
-  method: string,
-  params: Record<string, unknown>,
-  credentials: string,
-  retries = 2,
-) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const result = await nutshellRequest(method, params, credentials)
-      if (!result.error) return result
-      // If Nutshell returned a JSON error (not a network failure), don't retry
-      if (attempt === retries) return result
-    } catch (err) {
-      if (attempt === retries) throw err
-      // Wait 1s on first retry, 2s on second
-      await new Promise((res) => setTimeout(res, 1000 * (attempt + 1)))
-      console.warn(`Retrying ${method} (attempt ${attempt + 1})...`)
-    }
-  }
-}
-
 function validationError(data: NutshellLeadRequest) {
   const missingFields = [
     !data.name?.trim() && 'Name',
@@ -191,7 +170,7 @@ async function findOrCreateAccount(
   }
   const result = await nutshellRequest('newAccount', { account }, credentials)
   if (result.result?.id) return Number(result.result.id)
-  if (result.error) console.error('Failed to create account:', result.error)
+  if (result.error) console.error('Failed to create account')
   return null
 }
 
@@ -267,7 +246,7 @@ async function findOrCreateContact(
     credentials,
   )
   if (result.result?.id) return Number(result.result.id)
-  if (result.error) console.error('Failed to create contact:', result.error)
+  if (result.error) console.error('Failed to create contact')
   return null
 }
 
@@ -470,7 +449,7 @@ async function resolveSource(credentials: string) {
     credentials,
   )
   if (result.result?.id) return Number(result.result.id)
-  if (result.error) console.error('Failed to get/create source:', result.error)
+  if (result.error) console.error('Failed to get/create source')
   return null
 }
 
@@ -513,6 +492,7 @@ function buildLeadPayload(options: {
 }
 
 async function createLeadAndPersist(options: {
+  capture: NonNullable<Awaited<ReturnType<typeof submittedIntake>>>
   lead: Record<string, unknown>
   description: string
   noteParts: string[]
@@ -534,52 +514,54 @@ async function createLeadAndPersist(options: {
     contactIds,
     accountId,
   } = options
-  console.log(
-    'Creating Nutshell lead with payload:',
-    JSON.stringify(lead, null, 2),
-  )
-  const result = await nutshellRequestWithRetry(
-    'newLead',
-    { lead },
-    credentials,
+  // A lost RPC response can still mean the CRM committed the creation.
+  const result = await nutshellRequest('newLead', { lead }, credentials).catch(
+    () => null,
   )
   if (result?.error) {
-    console.error('Nutshell newLead error:', result.error)
     return NextResponse.json(
       { error: result.error.message || 'Failed to create lead in Nutshell' },
       { status: 400 },
     )
   }
-  const leadId = result?.result?.id
+  const leadId = Number(result?.result?.id)
+  if (!Number.isInteger(leadId) || leadId < 1 || leadId > 2147483647) {
+    return NextResponse.json(
+      {
+        error:
+          'Creation could not be confirmed. Check Nutshell before resubmitting.',
+      },
+      { status: 502 },
+    )
+  }
   const noteText = noteParts.join('\n')
-  const { noteDelivery, recoverable } = leadId
-    ? await deliverInitialLeadNote({
-        lead: {
-          nutshellLeadId: Number(leadId),
-          description,
-          status: 0,
-          assigneeEmail: userEmail,
-          createdByUserId: session.userId,
-          nutshellCreatedAt: new Date(),
-          platformCreatedAt: new Date(),
-        },
-        text: noteText,
-        credentials,
-        hasTranscript: options.hasTranscript,
-      })
-    : { noteDelivery: undefined, recoverable: false }
+  const { noteDelivery, recoverable } = await deliverInitialLeadNote({
+    lead: {
+      ...options.capture,
+      nutshellLeadId: leadId,
+      description,
+      status: 0,
+      assigneeEmail: userEmail,
+      createdByUserId: session.userId,
+      nutshellCreatedAt: new Date(),
+      platformCreatedAt: new Date(),
+    },
+    text: noteText,
+    credentials,
+    hasTranscript: options.hasTranscript,
+  })
   let imageAttachmentFailed = false
   let imageAttachmentReceipt: string | undefined
-  if (leadId && options.mockupImage) {
+  if (options.mockupImage) {
     try {
       imageAttachmentReceipt = await signArtifact(
         session,
         'attachment',
         imageReceiptData(options.mockupImage),
         options.mockupImage.advertiser,
-        `${Number(leadId)}:${options.mockupImage.id}`,
+        `${leadId}:${options.mockupImage.id}`,
       )
-      await attachMockup(Number(leadId), options.mockupImage, credentials)
+      await attachMockup(leadId, options.mockupImage, credentials)
     } catch {
       // Lead creation succeeded. Retry only the image against this exact lead.
       imageAttachmentFailed = true
@@ -587,6 +569,7 @@ async function createLeadAndPersist(options: {
   }
   return NextResponse.json({
     success: true,
+    captureGap: !recoverable,
     leadId,
     contactIds,
     accountId,
@@ -595,7 +578,7 @@ async function createLeadAndPersist(options: {
     noteDelivery,
     noteRecovery:
       noteDelivery && noteDelivery.state !== 'verified' && recoverable
-        ? { leadId: Number(leadId), text: noteText }
+        ? { leadId, text: noteText }
         : undefined,
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
@@ -612,6 +595,15 @@ export async function POST(req: NextRequest) {
     const data: NutshellLeadRequest = await req.json()
     const invalid = validationError(data)
     if (invalid) return invalid
+    const capture = await submittedIntake(data, session)
+    if (!capture)
+      return NextResponse.json(
+        {
+          error:
+            'Invalid intake or expired market pricing. Review the form and refresh pricing.',
+        },
+        { status: 400 },
+      )
     data.transcript = omitTranscriptBoilerplate(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
@@ -639,13 +631,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    console.log('Nutshell form submitted:', {
-      submittedBy: userEmail,
-      formData: {
-        ...data,
-        mockupImage: data.mockupImage ? '[selected mockup]' : undefined,
-      },
-    })
     let apiKey: string
     try {
       apiKey = serverConfig.nutshell.requireApiKey()
@@ -675,6 +660,7 @@ export async function POST(req: NextRequest) {
       customFields,
     })
     return await createLeadAndPersist({
+      capture,
       lead,
       description,
       noteParts,
@@ -686,8 +672,8 @@ export async function POST(req: NextRequest) {
       accountId,
       mockupImage: data.mockupImage,
     })
-  } catch (error) {
-    console.error('Error creating Nutshell lead:', error)
+  } catch {
+    console.error('Error creating Nutshell lead')
     return NextResponse.json(
       { error: 'Failed to create lead in Nutshell' },
       { status: 500 },

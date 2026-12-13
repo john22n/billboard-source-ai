@@ -16,6 +16,7 @@ import { drizzle } from 'drizzle-orm/node-postgres'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createAttachmentCapture } from '@/lib/lead-attachment-capture'
 import { upsertNutshellLead } from '@/lib/dal'
+import { signMarketReceipt } from '@/lib/market-receipt'
 
 vi.mock('server-only', () => ({}))
 
@@ -111,7 +112,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (enabled) {
     await pool.query('TRUNCATE lead_records CASCADE')
-    await pool.query('TRUNCATE nutshell_leads')
+    await pool.query('TRUNCATE nutshell_leads CASCADE')
   }
 })
 
@@ -263,6 +264,49 @@ test('saves the original intake and unpriced target without copying private evid
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toMatch(
     /private details|client@example|3035550100|María/,
   )
+})
+
+test('saves the signed price even when the catalog changes before submission', async () => {
+  transcriptFixture()
+  const pricing = {
+    locationId: 98,
+    city: 'Denver',
+    state: 'CO',
+    market: 'Denver Metro',
+    target: 'Denver, CO',
+    matchPrecision: 'city_state' as const,
+    lookedUpAt: denver.requestedAt,
+    source: 'four_week' as const,
+    ranges: [
+      {
+        label: '4-Week Range',
+        text: '$1,000 - $3,000',
+        low: '1000',
+        high: '3000',
+        currency: 'USD',
+        period: 'four_week',
+      },
+    ],
+  }
+  const receipt = await signMarketReceipt(
+    { userId: actor.id, sessionStartedAt: 123 },
+    denver,
+    pricing,
+  )
+  await pool.query(
+    `INSERT INTO billboard_locations(id,city,state,four_week_range) VALUES(98,'Denver','CO','$9,000 - $10,000')`,
+  )
+  const response = await submitTranscript('', {
+    targetCity: 'Denver',
+    state: 'CO',
+    marketInquiries: [{ ...denver, status: 'available', receipt }],
+  })
+  expect(await response.json()).toMatchObject({ leadId: 42, captureGap: false })
+  await pool.query(`DELETE FROM billboard_locations WHERE id=98`)
+  const { rows } = await pool.query(
+    `SELECT inquiry->'pricing' AS pricing FROM lead_market_inquiries`,
+  )
+  expect(rows).toEqual([{ pricing }])
 })
 
 test.each(
@@ -469,7 +513,7 @@ test('does not capture without a transcript, platform provenance, or cron author
     state: 'idle',
   })
   expect((await savedEvidence().read(42)).notes).toEqual([])
-  await pool.query('TRUNCATE nutshell_leads')
+  await pool.query('TRUNCATE nutshell_leads CASCADE')
   await submitTranscript()
   background.tasks.length = 0
   expect(
@@ -485,7 +529,9 @@ test('does not capture without a transcript, platform provenance, or cron author
     state: 'disabled',
   })
   background.enabled = true
-  await pool.query('UPDATE nutshell_leads SET platform_created_at = NULL')
+  await pool.query(
+    'UPDATE nutshell_leads SET platform_created_at = NULL, intake = NULL',
+  )
   expect(await (await retryCapture(cronRequest())).json()).toEqual({
     state: 'idle',
   })
