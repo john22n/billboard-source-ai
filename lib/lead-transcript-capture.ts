@@ -39,11 +39,17 @@ export async function processTranscriptCapture(leadId?: number) {
           : eq(nutshellLeads.nutshellLeadId, leadId),
         isNotNull(nutshellLeads.platformCreatedAt),
         sql`${nutshellLeads.noteDelivery}->>'state' = 'verified'`,
-        sql`${nutshellLeads.transcriptCapture}->>'state' in ('pending', 'running')`,
+        sql`${nutshellLeads.transcriptCapture}->>'state' in ('pending', 'running', 'captured')`,
         sql`(${nutshellLeads.transcriptCapture}->>'nextAttemptAt')::timestamptz <= ${now.toISOString()}::timestamptz`,
       ),
     )
-    .orderBy(asc(sql`${nutshellLeads.transcriptCapture}->>'nextAttemptAt'`))
+    .orderBy(
+      // Initial captures get the single shared slot before revision checks.
+      asc(sql`case when ${nutshellLeads.transcriptCapture}->>'state' = 'captured'
+        or ${nutshellLeads.transcriptCapture}->>'recheck' = 'true' then 1 else 0 end`),
+      asc(sql`${nutshellLeads.transcriptCapture}->>'nextAttemptAt'`),
+      asc(nutshellLeads.id),
+    )
     .limit(1)
   if (!lead?.transcriptCapture || !lead.noteDelivery?.noteId)
     return { state: 'idle' }
@@ -56,10 +62,15 @@ export async function processTranscriptCapture(leadId?: number) {
     ).toString('base64'),
     allowedLeadIds: [lead.nutshellLeadId],
     waitForLock: false,
+    signal: AbortSignal.timeout(45_000),
   })
   const claim = {
     state: 'running' as const,
+    recheck:
+      lead.transcriptCapture.state === 'captured' ||
+      lead.transcriptCapture.recheck === true,
     attempts: lead.transcriptCapture.attempts + 1,
+    lastAttemptedAt: now.toISOString(),
     nextAttemptAt: new Date(now.getTime() + 120_000).toISOString(),
   }
   const [claimed] = await db
@@ -97,10 +108,15 @@ export async function processTranscriptCapture(leadId?: number) {
       .set({
         transcriptCapture: {
           state: run?.state === 'completed' ? 'captured' : 'pending',
-          attempts: claim.attempts,
+          recheck: claim.recheck,
+          attempts: run?.state === 'completed' ? 0 : claim.attempts,
+          lastAttemptedAt: claim.lastAttemptedAt,
           nextAttemptAt: new Date(
             Date.now() +
-              Math.min(3600, 60 * 2 ** Math.min(claim.attempts - 1, 6)) * 1000,
+              (run?.state === 'completed'
+                ? 86400
+                : Math.min(3600, 60 * 2 ** Math.min(claim.attempts - 1, 6))) *
+                1000,
           ).toISOString(),
           ...(run ? { runId: run.id } : {}),
         },

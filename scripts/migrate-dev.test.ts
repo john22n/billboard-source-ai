@@ -526,13 +526,33 @@ test.skipIf(!enabled)(
       })
       await insert('stage', snapshot, changed)
       await insert('status', snapshot, changed)
+      await expect(insert('value', null)).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(insert('revenue', snapshot)).rejects.toMatchObject({
+        code: '23514',
+      })
+      await insert(
+        'value',
+        changed,
+        JSON.stringify({
+          ...JSON.parse(changed),
+          value: '100.25',
+          currency: 'USD',
+        }),
+      )
       expect(
         (
           await migrationClient.query(
             'SELECT kind FROM lead_tracking_history WHERE lead_id=702 ORDER BY id',
           )
         ).rows,
-      ).toEqual([{ kind: 'baseline' }, { kind: 'stage' }, { kind: 'status' }])
+      ).toEqual([
+        { kind: 'baseline' },
+        { kind: 'stage' },
+        { kind: 'status' },
+        { kind: 'value' },
+      ])
     } finally {
       await migrationClient.query(
         'DELETE FROM lead_tracking_history WHERE lead_id=702; DELETE FROM lead_tracking_state WHERE lead_id=702',

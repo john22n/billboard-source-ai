@@ -6,9 +6,13 @@ import {
 } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { and, asc, eq, ne, isNotNull } from 'drizzle-orm'
+import { and, asc, eq, ne, isNotNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { nutshellLeads } from '@/db/schema'
+import { nutshellLeads, leadTrackingState } from '@/db/schema'
+import {
+  buildEvidenceCoverage,
+  evidenceAnalysisGate,
+} from './lead-evidence-coverage'
 import {
   leadRecords,
   leadCaptureRuns,
@@ -156,12 +160,44 @@ const detailSchema = z.object({
   files: z.unknown(),
 })
 type File = z.infer<typeof fileSchema>
+function transcriptQuality(text: string | null) {
+  // Inspect only the explicitly delimited transcript, never qualification fields.
+  // Labels are textual observations, not verified roles or distinct people.
+  const transcript = text?.split(/^--- CALL TRANSCRIPT ---\s*$/m)[1]
+  const labels = new Set(
+    [
+      ...(transcript ?? '').matchAll(
+        /^\s*(caller|client|customer|rep|sales rep|agent|speaker \d+)\s*:/gim,
+      ),
+    ].map((match) => match[1].toLowerCase()),
+  )
+  return {
+    method: 'recognized-line-labels-v1',
+    distinctLabels: transcript === undefined ? null : labels.size,
+    limitation:
+      transcript === undefined
+        ? 'not_assessed'
+        : labels.size === 0
+          ? 'no_recognized_labels'
+          : labels.size === 1
+            ? 'single_label_observed'
+            : 'multiple_labels_observed',
+    completeness: 'unknown',
+    speakerIdentities: 'unknown',
+  }
+}
+
 type ManifestEntry = {
   emailId?: string
+  sweepId?: string
   emailVersionId?: string
   contentState?: string
+  attemptedAt?: string
+  checkedAt?: string
+  sourceDeletedAt?: string | null
   noteId?: number
   noteVersionId?: string
+  quality?: ReturnType<typeof transcriptQuality> & { noteVersionId: string }
   versionHash?: string
   state: string
   failure?: string
@@ -169,6 +205,8 @@ type ManifestEntry = {
     ReturnType<typeof fileMetadata> & {
       observedAt: string
       state: string
+      attemptedAt?: string
+      checkedAt?: string
       attachmentId?: string
       versionHash?: string
     }
@@ -320,15 +358,23 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
+export class IneligibleLeadError extends Error {
+  constructor() {
+    super('Lead was not created by this platform')
+  }
+}
+
 /** Server/operator capability, not an HTTP authorization mechanism. Scope and
  * credentials must come from reviewed input or the platform's durable intent. */
 export function createAttachmentCapture(options: {
   pool: Pool
+  readClient?: PoolClient
   accountId: string
   credentials: string
   encryptionKey: Buffer
   allowedLeadIds: number[]
   waitForLock?: boolean
+  emailSweepId?: string
   signal?: AbortSignal
 }) {
   const { pool, accountId, credentials } = options
@@ -338,7 +384,8 @@ export function createAttachmentCapture(options: {
   const allowed = new Set(
     options.allowedLeadIds.map((id) => leadIdSchema.parse(id)),
   )
-  const db = drizzle(pool)
+  const connection = options.readClient ?? pool
+  const db = drizzle(connection)
   async function authorize(id: number) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
@@ -351,7 +398,7 @@ export function createAttachmentCapture(options: {
           isNotNull(nutshellLeads.platformCreatedAt),
         ),
       )
-    if (!created) throw new Error('Lead was not created by this platform')
+    if (!created) throw new IneligibleLeadError()
   }
   async function lead(id: number) {
     await authorize(id)
@@ -439,7 +486,15 @@ export function createAttachmentCapture(options: {
             eq(leadDocumentAttachments.versionHash, versionHash),
           ),
         )
-      return { state, attachmentId: attachment.id, versionHash }
+      return {
+        state,
+        attachmentId: attachment.id,
+        versionHash,
+        checkedAt:
+          state === 'captured' || file.deletedTime != null
+            ? new Date().toISOString()
+            : undefined,
+      }
     })
   }
   async function readEmail(emailId: string) {
@@ -530,7 +585,13 @@ export function createAttachmentCapture(options: {
           eq(leadEmailVersions.versionHash, versionHash),
         ),
       )
-    return { emailVersionId: version.id, versionHash, contentState }
+    return {
+      emailVersionId: version.id,
+      versionHash,
+      contentState,
+      checkedAt: new Date().toISOString(),
+      sourceDeletedAt: metadata.sourceDeletedAt?.toISOString() ?? null,
+    }
   }
   async function listNotes(crmLeadId: number) {
     // RPC does not expose the account ID. Verify the same credential's REST
@@ -539,6 +600,8 @@ export function createAttachmentCapture(options: {
       `${origin}/rest/leads/${crmLeadId}-leads`,
       credentials,
       2 * 1024 * 1024,
+      undefined,
+      options.signal,
     )
     const account = z
       .object({
@@ -561,6 +624,7 @@ export function createAttachmentCapture(options: {
         method: 'getLead',
         params: { leadId: crmLeadId },
       }),
+      options.signal,
     )
     const { result } = z
       .object({
@@ -626,6 +690,14 @@ export function createAttachmentCapture(options: {
       state: sourceChanged ? 'source_changed' : 'captured',
       noteVersionId: version.id,
       versionHash,
+      ...(contentKind === 'contains_transcript'
+        ? {
+            quality: {
+              ...transcriptQuality(note.note),
+              noteVersionId: version.id,
+            },
+          }
+        : {}),
     }
   }
   async function capture(input: unknown) {
@@ -669,7 +741,9 @@ export function createAttachmentCapture(options: {
       async function captureEmail(source: (typeof scope.emails)[number]) {
         const entry: ManifestEntry = {
           emailId: source.emailId,
+          sweepId: options.emailSweepId,
           state: source.decision === 'confirmed' ? 'listing' : source.decision,
+          attemptedAt: new Date().toISOString(),
         }
         manifest.push(entry)
         await save()
@@ -737,6 +811,8 @@ export function createAttachmentCapture(options: {
         await save()
         for (let i = 0; i < files.length; i++) {
           options.signal?.throwIfAborted()
+          entry.files[i].attemptedAt = new Date().toISOString()
+          await save()
           const result = await storeFile(
             database,
             record.id,
@@ -759,6 +835,7 @@ export function createAttachmentCapture(options: {
         const entry: ManifestEntry = {
           noteId: source.noteId,
           state: source.decision === 'confirmed' ? 'listing' : source.decision,
+          attemptedAt: new Date().toISOString(),
         }
         manifest.push(entry)
         await save()
@@ -795,8 +872,10 @@ export function createAttachmentCapture(options: {
             return
           }
           note = found
-        } catch {
+        } catch (error) {
           entry.state = 'listing_failed'
+          entry.failure =
+            error instanceof CaptureFailure ? error.code : 'unknown'
           await save()
           return
         }
@@ -811,6 +890,7 @@ export function createAttachmentCapture(options: {
             source.expectedTextHash,
           ),
         )
+        entry.checkedAt = new Date().toISOString()
         await save()
       }
       for (const source of scope.notes) await captureNote(source)
@@ -823,14 +903,15 @@ export function createAttachmentCapture(options: {
       const state = !gaps ? 'completed' : pagesRetrieved ? 'partial' : 'failed'
       await database
         .update(leadCaptureRuns)
-        .set({ state, endedAt: new Date() })
+        // Match the database clock and precision used by started_at.
+        .set({ state, endedAt: sql`clock_timestamp()` })
         .where(eq(leadCaptureRuns.id, run.id))
       return { id: run.id, state }
     } catch {
       if (runId)
         await database
           .update(leadCaptureRuns)
-          .set({ state: 'failed', endedAt: new Date() })
+          .set({ state: 'failed', endedAt: sql`clock_timestamp()` })
           .where(eq(leadCaptureRuns.id, runId))
           .catch(() => {})
       throw new Error('Capture failed; inspect the local capture-run log')
@@ -1035,9 +1116,113 @@ export function createAttachmentCapture(options: {
       throw new Error('Email integrity failure')
     return emailContentSchema.parse(JSON.parse(bytes.toString('utf8')))
   }
+  async function coverage(id: number) {
+    await authorize(id)
+    const [owner] = await db
+      .select()
+      .from(leadRecords)
+      .where(eq(leadRecords.nutshellLeadId, id))
+    if (
+      owner &&
+      (owner.accountId !== accountId || owner.provider !== 'nutshell')
+    )
+      throw new Error('Lead account mismatch')
+    const [provenance] = await db
+      .select()
+      .from(nutshellLeads)
+      .where(eq(nutshellLeads.nutshellLeadId, id))
+    const [outcome] = await db
+      .select()
+      .from(leadTrackingState)
+      .where(eq(leadTrackingState.leadId, id))
+    const evidence = await read(id)
+    return buildEvidenceCoverage(
+      provenance,
+      evidence,
+      outcome,
+      new Date(),
+      await emailBodyAvailability(id, evidence),
+      await disputedSources(evidence),
+    )
+  }
+
+  async function disputedSources(evidence: Awaited<ReturnType<typeof read>>) {
+    const ids = new Set([
+      ...evidence.emails.map((email) => email.emailId),
+      ...evidence.attachments.map((file) => file.emailId),
+      ...evidence.notes.map((note) => String(note.noteId)),
+    ])
+    if (!evidence.lead || !ids.size) return new Set<string>()
+    // A refused capture has no version on the other lead. Only an explicit
+    // rejection there clears its claim; refreshing the original cannot do so.
+    const conflicts = await connection.query<{ source_id: string }>(
+      `WITH decisions AS (
+         SELECT DISTINCT ON (r.lead_id, source_id)
+           r.lead_id, coalesce(entry->>'emailId', entry->>'noteId') AS source_id,
+           entry->>'state' AS decision
+         FROM lead_capture_runs r JOIN lead_records l ON l.id=r.lead_id
+         CROSS JOIN LATERAL jsonb_array_elements(r.manifest) entry
+         WHERE r.lead_id<>$1 AND l.account_id=$2 AND l.provider='nutshell'
+           AND coalesce(entry->>'emailId', entry->>'noteId')=ANY($3::text[])
+           AND entry->>'state' IN ('association_conflict','uncertain','rejected')
+         ORDER BY r.lead_id, source_id, r.started_at DESC, r.id DESC
+       ) SELECT source_id FROM decisions WHERE decision<>'rejected'`,
+      [evidence.lead.id, accountId, [...ids]],
+    )
+    return new Set(conflicts.rows.map((row) => row.source_id))
+  }
+
+  async function emailBodyAvailability(
+    id: number,
+    evidence: Awaited<ReturnType<typeof read>>,
+  ) {
+    const latestEmails = new Map(
+      evidence.emails.map((email) => [email.emailId, email]),
+    )
+    const byVersion = new Map(evidence.emails.map((email) => [email.id, email]))
+    for (const run of evidence.runs) {
+      const entries = z
+        .array(z.object({ emailVersionId: z.string().optional() }))
+        .parse(run.manifest)
+      for (const entry of entries) {
+        const version = entry.emailVersionId
+          ? byVersion.get(entry.emailVersionId)
+          : undefined
+        if (version) latestEmails.set(version.emailId, version)
+      }
+    }
+    const bodies = new Map<string, 'missing' | 'empty' | 'nonempty'>()
+    for (const [emailId, version] of latestEmails) {
+      // Legacy originals have no empty-body metadata column. Reduce decrypted
+      // content to availability here; never return headers, addresses or text.
+      const content = await emailOriginal(id, version.id)
+      const available = [content.body, content.bodyHtml].filter(
+        (value) => value !== null,
+      )
+      bodies.set(
+        emailId,
+        available.length === 0
+          ? 'missing'
+          : available.every((value) => value === '')
+            ? 'empty'
+            : 'nonempty',
+      )
+    }
+    return bodies
+  }
+  /** Server capability: HTTP callers must additionally enforce an admin session. */
+  async function analysisGate(id: number, requiredContractVersion: string) {
+    return evidenceAnalysisGate(
+      await coverage(id),
+      requiredContractVersion,
+      accountId,
+    )
+  }
   return {
     capture,
     read,
+    coverage,
+    analysisGate,
     original,
     noteOriginal,
     emailOriginal,
