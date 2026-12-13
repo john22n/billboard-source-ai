@@ -39,8 +39,10 @@ const rpcLead = z.object({
     .object({
       amount: z
         .union([z.number().finite(), z.string().regex(/^-?\d+(?:\.\d+)?$/)])
-        .transform(String),
-      currency: z.string().length(3),
+        .transform(String)
+        .nullable()
+        .default(null),
+      currency: z.string().length(3).nullable().default(null),
     })
     .nullish(),
   sources: z.array(z.object({ id })),
@@ -116,8 +118,8 @@ function snapshotAssignee(
 function changeKinds(
   before: LeadOutcomeSnapshot | undefined,
   current: LeadOutcomeSnapshot,
-): OutcomeObservationKind[] {
-  if (!before) return ['baseline']
+) {
+  if (!before) return sql`ARRAY['baseline']`
   const kinds: OutcomeObservationKind[] = []
   if (
     before.stageId !== current.stageId ||
@@ -125,7 +127,15 @@ function changeKinds(
   )
     kinds.push('stage')
   if (before.status !== current.status) kinds.push('status')
-  return kinds
+  if (kinds.length)
+    return sql`ARRAY[${sql.join(
+      kinds.map((kind) => sql`${kind}`),
+      sql`, `,
+    )}]::text[]`
+  // Compare as decimals, not JS floats or differently formatted strings.
+  return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
+    OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
+    THEN ARRAY['value'] ELSE ARRAY[]::text[] END`
 }
 
 async function fetchLeadSnapshot(leadId: number) {
@@ -178,7 +188,7 @@ export async function refreshTrackedLead(
         ${JSON.stringify(snapshot)}::jsonb, ${observedAt}::timestamptz,
         ${trigger.eventId ?? null}, ${trigger.eventAt?.toISOString() ?? null}::timestamptz,
         ${trigger.receivedAt?.toISOString() ?? null}::timestamptz
-      FROM saved CROSS JOIN jsonb_array_elements_text(${JSON.stringify(kinds)}::jsonb) AS kind
+      FROM saved CROSS JOIN unnest(${kinds}) AS kind
       RETURNING id
     ) SELECT lead_id FROM saved
   `)
@@ -186,7 +196,7 @@ export async function refreshTrackedLead(
     throw new Error('Lead tracking observation superseded; retry')
 }
 
-/** Current state plus immutable baseline/stage/status observations, oldest first. */
+/** Current state plus immutable baseline/stage/status/value observations, oldest first. */
 export async function readTrackedLead(leadId: number) {
   id.parse(leadId)
   const db = await getDb()

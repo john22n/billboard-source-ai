@@ -438,6 +438,7 @@ it.skipIf(!enabled)(
       },
     ])
     expect(rows[0].inquiries[0].pricing.source).toBe('default')
+    expect(rows[0].inquiries[0].marketLeadCount).toBe(1)
     expect((await report(created))[0]).toMatchObject({
       status: 'pending',
       target: 'immature',
@@ -477,7 +478,8 @@ it.skipIf(!enabled)(
     await observe(2, '2026-01-01T23:59:59Z', 10, 19, '1.20')
     await observe(3, deadline, 10, 19)
     await observe(4, deadline, 11, 18)
-    await observe(6, deadline, 10, 18)
+    // Retain the deadline observation even after the next refresh replaces state.
+    await observe(6, deadline, 10, 18, '10', 'CAD')
     await observe(6, '2026-01-02T00:00:01Z', 10, 19, '0', 'CAD')
     expect(await report('2026-01-02T00:00:01Z')).toMatchObject([
       {
