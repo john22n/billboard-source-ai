@@ -119,9 +119,7 @@ beforeEach(async () => {
   state.cronSecret = 'test-cron-secret'
   state.tasks.length = 0
   if (!enabled) return
-  await pool.query(
-    'TRUNCATE lead_records, nutshell_leads RESTART IDENTITY CASCADE',
-  )
+  await pool.query('DELETE FROM lead_records; DELETE FROM nutshell_leads')
 })
 
 afterEach(() => {
