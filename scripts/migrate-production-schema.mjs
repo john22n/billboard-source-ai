@@ -176,20 +176,9 @@ function readCliApproval() {
   return validateApproval(JSON.parse(readFileSync(args[2], 'utf8')))
 }
 
-async function readGithubApproval() {
-  const candidate = await verifyProductionPromotion({ requireApproval: true })
-  const approval = validateApproval(candidate.approval)
-  assert.equal(
-    approval.releaseCommit,
-    candidate.releaseCommit,
-    'Release approval does not match verified CI source SHA',
-  )
-  return approval
-}
-
 async function approveRollout(githubRelease) {
   const approval = githubRelease
-    ? await readGithubApproval()
+    ? await verifyProductionPromotion({ requireApproval: true })
     : readCliApproval()
   const cwd = fileURLToPath(new URL('..', import.meta.url))
   const assertCheckout = () => {
@@ -260,6 +249,32 @@ async function productionAuth(githubRelease) {
   return ExternalAccountClient.fromJSON(config)
 }
 
+export async function verifyProductionBackup(auth, now = Date.now()) {
+  const [project, , name] = instance.split(':')
+  const { data } = await auth
+    .request({
+      url: `https://sqladmin.googleapis.com/sql/v1beta4/projects/${project}/instances/${name}/backupRuns`,
+      timeout: 15000,
+    })
+    .catch((cause) => {
+      throw new Error(
+        `Cannot verify production backups. Check cloudsql.backupRuns.list on ${name}.`,
+        { cause },
+      )
+    })
+  const backup = data.items?.find((run) => {
+    const age = now - Date.parse(run.endTime)
+    return (
+      run.instance === name &&
+      run.status === 'SUCCESSFUL' &&
+      age >= 0 &&
+      age <= 24 * 60 * 60 * 1000
+    )
+  })
+  assert(backup, `No successful backup for ${name} in the last 24 hours`)
+  return backup
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const verifyOnly = isDeepStrictEqual(args, [
@@ -272,10 +287,19 @@ async function main() {
   ].some((mode) => isDeepStrictEqual(args, mode))
   await approveRollout(githubRelease)
   if (verifyOnly) return
+  const auth = await productionAuth(githubRelease)
+  if (githubRelease) {
+    const { id, endTime } = await verifyProductionBackup(auth)
+    console.log(`Verified production backup ${id} completed at ${endTime}`)
+  }
+  await runMigration(auth)
+}
+
+async function runMigration(auth) {
   const { Connector, AuthTypes, IpAddressTypes } =
     await import('@google-cloud/cloud-sql-connector')
   const { Client } = await import('pg')
-  const connector = new Connector({ auth: await productionAuth(githubRelease) })
+  const connector = new Connector({ auth })
   let ready = false
   let client
   try {

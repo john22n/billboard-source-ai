@@ -130,6 +130,9 @@ test('a retry needs a fresh deployment gate for its own job and release', async 
   f.job.name = `Approve schema for ${'b'.repeat(40)}`
   await expect(verify()).rejects.toThrow(/approval/i)
   f.job.name = `Approve schema for ${sha}`
+  f.job.run_attempt = 1
+  await expect(verify()).rejects.toThrow(/approval/i)
+  f.job.run_attempt = 2
   f.statuses.pop()
   await expect(verify()).rejects.toThrow(/approval/i)
 })
@@ -158,6 +161,13 @@ test('backup check requires a successful production backup within 24 hours', asy
     )
   const running = { ...backup, status: 'RUNNING' }
   await expect(check([running, backup])).resolves.toEqual(backup)
+  await expect(
+    verifyProductionBackup({
+      async request() {
+        throw new Error('Forbidden')
+      },
+    }),
+  ).rejects.toThrow(/cloudsql.backupRuns.list/)
   for (const items of [
     [],
     [running],
