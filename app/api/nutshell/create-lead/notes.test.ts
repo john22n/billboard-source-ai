@@ -252,6 +252,7 @@ test('saves the original intake and unpriced target without copying private evid
       advertiserType: 'Est. B2C',
       duration: '3 months, 6 months',
       otherAdvertising: 'false',
+      budgetSource: 'explicit',
       budget: {
         text: '$2,000 - $3,000 per month',
         low: '2000',
@@ -467,6 +468,20 @@ test('keeps a spoken budget separate from Ballpark without copying the conversat
     rateEstimate: { low: '3000' },
   })
   expect(JSON.stringify(rows)).not.toMatch(/private|9000|9,000/)
+})
+
+test('discards unrelated form text without hiding a clear spoken budget', async () => {
+  transcriptFixture()
+  await submitTranscript('Caller: I can spend $2,500 per month.', {
+    budget: 'call private@example.test',
+    ballpark: '$900, email private@example.test',
+  })
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).toMatchObject({
+    budgetSource: 'conversation',
+    budget: { low: '2500', currency: 'USD', period: 'month' },
+  })
+  expect(JSON.stringify(rows)).not.toContain('private')
 })
 
 test('keeps Ballpark as an estimate when the caller gives no budget', async () => {
@@ -903,6 +918,7 @@ test('returns 409 and does not schedule capture when note_delivery changes concu
 })
 
 test('omits noteRecovery when local persistence fails after the preflight', async () => {
+  const log = vi.spyOn(console, 'error')
   try {
     vi.stubGlobal(
       'fetch',
@@ -941,7 +957,14 @@ test('omits noteRecovery when local persistence fails after the preflight', asyn
     expect(body.noteDelivery?.state).toBe('unknown')
     expect(body.noteRecovery).toBeUndefined()
     expect(body.captureGap).toBe(true)
+    expect(log).toHaveBeenCalledWith('Lead intake capture failed', {
+      nutshellLeadId: 42,
+    })
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /client@|3035550100|4,000/,
+    )
   } finally {
+    log.mockRestore()
     actor.dbUnavailable = false
   }
 })

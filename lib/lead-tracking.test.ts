@@ -301,13 +301,13 @@ it.skipIf(!enabled)(
 
 const created = '2026-01-01T00:00:00Z'
 const deadline = '2026-01-02T00:00:00Z'
-async function report(cutoff: string) {
+async function report(cutoff: string, days = 1) {
   return (
     await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
       created,
       deadline,
       cutoff,
-      1,
+      days,
     ])
   ).rows
 }
@@ -345,6 +345,87 @@ async function observe(
     vi.useRealTimers()
   }
 }
+
+it.skipIf(!enabled)(
+  'retains unchanged coverage across later refreshes without inventing history or bridging gaps',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) SELECT id,$1 FROM generate_series(1,3) id',
+      [created],
+    )
+    const cutoff = '2026-01-04T00:00:00Z'
+    for (const id of [1, 2, 3]) {
+      await observe(id, created, 0, 18)
+      await observe(id, id === 2 ? '2026-01-02T00:00:01Z' : deadline, 0, 18)
+      await observe(id, '2026-01-03T00:00:00Z', 0, 18)
+      if (id !== 3) await observe(id, cutoff, 0, 18)
+      await observe(id, '2026-01-04T01:00:00Z', id === 1 ? 10 : 0, 19, '1200')
+    }
+    expect(await report(cutoff, 3)).toMatchObject([
+      {
+        target: 'negative',
+        last_observed_at: new Date(cutoff),
+        qualified: false,
+        latest_amount: null,
+        denominator: 1,
+      },
+      { target: 'coverage_gap' },
+      { target: 'coverage_gap' },
+    ])
+    expect((await readTrackedLead(1)).history.map((row) => row.kind)).toEqual([
+      'baseline',
+      'stage',
+      'status',
+    ])
+  },
+)
+
+it.skipIf(!enabled)(
+  'compares only exact requested cities with matching four-week prices',
+  async () => {
+    const budget = {
+      low: '200',
+      currency: 'USD',
+      scope: 'market',
+      period: 'four_week',
+    }
+    for (const lead of [1, 2, 3, 4]) {
+      const id = crypto.randomUUID()
+      const inquiry = {
+        id,
+        primary: true,
+        city: lead === 3 ? 'Aurora' : 'Denver',
+        state: 'CO',
+        area: '',
+        status: 'available',
+        pricing: {
+          city: 'Denver',
+          state: 'CO',
+          matchPrecision: lead === 2 ? 'broader' : 'city_state',
+          source: 'four_week',
+          ranges: [
+            {
+              period: 'four_week',
+              currency: 'USD',
+              low: lead === 4 ? '201' : '200',
+            },
+          ],
+        },
+      }
+      await pool.query(
+        `WITH added AS (INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,intake) VALUES ($1,$2,$3) RETURNING id)
+    INSERT INTO lead_market_inquiries(id,lead_id,inquiry) SELECT $4,id,$5 FROM added`,
+        [lead, created, { version: 1, budget }, id, inquiry],
+      )
+    }
+    expect((await report(deadline)).map((row) => row.budget_fit)).toEqual([
+      true,
+      null,
+      null,
+      false,
+    ])
+  },
+)
 
 it.skipIf(!enabled)(
   'keeps later Nutshell budgets out of creation features and contract values',

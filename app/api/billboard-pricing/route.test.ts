@@ -79,6 +79,16 @@ it('binds displayed tiers to this inquiry and session, independent of later cata
       { label: 'Large Market', high: '1000' },
     ],
   })
+  row.general_range = '$1 - $2, $1 - $2, $3 - $4, $5 - $6, $7 - $8'
+  const repeated = await lookup()
+  expect(repeated.pricing.ranges).toMatchObject([
+    { label: 'Small Market', text: '$1 - $2' },
+    { label: 'Medium Market', text: '$3 - $4' },
+    { label: 'Large Market', text: '$5 - $6' },
+  ])
+  expect(await verifyMarketReceipt(session, inquiry, repeated.receipt)).toEqual(
+    repeated.pricing,
+  )
   row.general_range = 'ask for rates'
   expect((await lookup()).pricing).toMatchObject({
     source: 'default',
