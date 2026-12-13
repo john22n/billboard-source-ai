@@ -1,7 +1,9 @@
 import { InferSelectModel, sql, type SQLWrapper } from 'drizzle-orm'
+import type { LeadIntake, MarketInquiry } from '@/lib/lead-intake'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
 import {
   pgTable,
+  uuid,
   serial,
   text,
   timestamp,
@@ -166,6 +168,7 @@ export const nutshellLeads = pgTable(
     }),
     nutshellCreatedAt: timestamp('nutshell_created_at'),
     platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
+    intake: jsonb('intake').$type<LeadIntake>(),
     closedAt: timestamp('closed_at'),
     noteDelivery:
       jsonb('note_delivery').$type<
@@ -204,6 +207,10 @@ export const nutshellLeads = pgTable(
   },
   (table) => [
     check(
+      'nutshell_leads_intake_check',
+      sql`${table.intake} IS NULL OR (${table.platformCreatedAt} IS NOT NULL AND ${table.intake} @> '{"version":1}'::jsonb)`,
+    ),
+    check(
       'nutshell_leads_transcript_checkpoint_check',
       captureCheckpointCheck(
         table.transcriptCapture,
@@ -221,10 +228,35 @@ export const nutshellLeads = pgTable(
 )
 
 // Reporting/provenance cache, not the authoritative outcome or evidence record.
-export type NutshellLeadCache = InferSelectModel<typeof nutshellLeads>
+export type NutshellLeadCache = Omit<
+  InferSelectModel<typeof nutshellLeads>,
+  'intake'
+>
+
+export const leadMarketInquiries = pgTable(
+  'lead_market_inquiries',
+  {
+    id: uuid('id').primaryKey(),
+    leadId: integer('lead_id')
+      .notNull()
+      .references(() => nutshellLeads.id),
+    locationId: integer('location_id').references(() => billboardLocations.id, {
+      onDelete: 'set null',
+    }),
+    inquiry: jsonb('inquiry').$type<MarketInquiry>().notNull(),
+  },
+  (table) => [
+    index('lead_market_inquiries_lead_idx').on(table.leadId),
+    index('lead_market_inquiries_location_idx').on(table.locationId),
+    check(
+      'lead_market_inquiries_id_check',
+      sql`((${table.inquiry}->>'id')::uuid = ${table.id}) IS TRUE`,
+    ),
+  ],
+)
 
 export type SalesStatus = 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
-export type OutcomeObservationKind = 'baseline' | 'stage' | 'status'
+export type OutcomeObservationKind = 'baseline' | 'stage' | 'status' | 'value'
 
 export interface LeadOutcomeSnapshot {
   rev: string
@@ -339,7 +371,7 @@ export const leadTrackingHistory = pgTable(
     index('lead_tracking_history_lead_idx').on(table.leadId, table.id),
     check(
       'lead_tracking_history_kind',
-      sql`${table.kind} IN ('baseline', 'stage', 'status')`,
+      sql`${table.kind} IN ('baseline', 'stage', 'status', 'value')`,
     ),
     uniqueIndex('lead_tracking_history_baseline_unique')
       .on(table.leadId)
