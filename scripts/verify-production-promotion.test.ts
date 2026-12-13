@@ -51,7 +51,8 @@ function fixture() {
     GITHUB_WORKFLOW_REF: `${repository.full_name}/.github/workflows/promote-production-schema.yml@refs/heads/main`,
     // workflow_run's own SHA is not the release SHA.
     GITHUB_SHA: 'b'.repeat(40),
-    GITHUB_ACTOR: 'initiator',
+    GITHUB_ACTOR: 'john22n',
+    GITHUB_ACTOR_ID: '15069297',
     GITHUB_RUN_ID: '789',
     GITHUB_RUN_ATTEMPT: '1',
     GH_TOKEN: 'synthetic-token',
@@ -235,7 +236,7 @@ globalThis.fetch = async (url) => {
       rollbackPlan: 'fixture-rollback',
     }
     const approval = {
-      user: { login: 'fixture-reviewer' },
+      user: { login: 'john22n', id: 15069297 },
       state: 'approved',
       environments: [{ name: 'cloud-sql-production' }],
       comment: JSON.stringify(evidence),
@@ -270,11 +271,15 @@ globalThis.fetch = async (url) => {
     const admitted = invoke([approval])
     expect(admitted.stderr).toBe('')
     expect(admitted.status).toBe(0)
+    f.env.GITHUB_ACTOR = 'other-developer'
+    f.env.GITHUB_ACTOR_ID = '1234'
+    expect(invoke([approval]).status).toBe(0)
     for (const reviews of [
       [],
       [approval, approval],
+      [{ ...approval, state: 'pending' }],
       [{ ...approval, state: 'rejected' }],
-      [{ ...approval, user: { login: 'Initiator' } }],
+      [{ ...approval, user: { login: 'other-developer', id: 1234 } }],
       [{ ...approval, environments: [{ name: 'dev' }] }],
       [{ ...approval, comment: 'approved' }],
       [{ ...approval, comment: '{}' }],
