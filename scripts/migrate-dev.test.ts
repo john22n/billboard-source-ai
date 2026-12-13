@@ -745,7 +745,7 @@ test.skipIf(!enabled)(
       await applyConstraints()
       expect(
         (await client.query('SELECT * FROM lead_tracking_state')).rows,
-      ).toEqual(original)
+      ).toEqual(original.map((row) => ({ ...row, prior_syncs: [] })))
       expect((await client.query(catalog)).rows).toEqual(expectedSchema)
     } finally {
       await client.end()

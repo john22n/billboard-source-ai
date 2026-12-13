@@ -1,22 +1,19 @@
-export type MarketTarget = {
-  id: string
-  city: string
-  state: string
-  area: string
-}
+import { z } from 'zod'
+import type { MoneyRange } from './lead-money'
+
+export const marketTarget = z.object({
+  id: z.string().uuid(),
+  city: z.string().trim().max(256),
+  state: z.string().trim().max(256),
+  area: z.string().trim().max(2000),
+})
+export type MarketTarget = z.infer<typeof marketTarget>
 
 export function pricingLocation({ city, state, area }: MarketTarget) {
   return city && state ? `${city}, ${state}` : area
 }
 
-type PriceRange = {
-  label: string
-  text: string
-  low?: string
-  high?: string
-  currency?: string
-  period?: string
-}
+type PriceRange = MoneyRange & { label: string }
 
 export type MarketPricing = {
   locationId: number | null
@@ -102,7 +99,7 @@ export function marketPricing(
     }
   if (!row?.general_range)
     return { ...match, source: 'unavailable', ranges: [] }
-  const tiers = row.general_range.match(dollars) ?? []
+  const tiers = [...new Set(row.general_range.match(dollars))].slice(0, 3)
   if (!tiers.length)
     return {
       ...match,
@@ -118,8 +115,6 @@ export function marketPricing(
   return {
     ...match,
     source: 'general',
-    ranges: tiers.map((text, index) =>
-      priceRange(labels[index] ?? 'Price Range', text),
-    ),
+    ranges: tiers.map((text, index) => priceRange(labels[index], text)),
   }
 }

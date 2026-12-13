@@ -7,9 +7,8 @@ import {
 } from './lead-intake'
 import { verifyMarketReceipt } from './market-receipt'
 import { money, spokenBudget } from './lead-money'
+import { marketTarget } from './market-pricing'
 
-const location = z.string().trim().max(256)
-const area = z.string().trim().max(2000)
 const field = z
   .string()
   .trim()
@@ -21,13 +20,9 @@ const campaign = {
   boardType: field,
   campaignLength: z.union([field, z.array(z.string().trim().max(50)).max(15)]),
 }
-const inquiry = z
-  .object({
-    id: z.string().uuid(),
+const inquiry = marketTarget
+  .extend({
     primary: z.boolean(),
-    city: location,
-    state: location,
-    area,
     requestedAt: z.string().datetime({ offset: true }),
     status: z.enum(inquiryStatuses),
     ...campaign,
@@ -38,9 +33,13 @@ const inquiry = z
 
 // Allowlist analytic fields. Never spread the submission, which includes contacts and transcripts.
 const submission = z.object({
-  targetCity: location.nullish().transform((value) => value ?? ''),
-  state: location.nullish().transform((value) => value ?? ''),
-  targetArea: area.nullish().transform((value) => value ?? ''),
+  targetCity: marketTarget.shape.city
+    .nullish()
+    .transform((value) => value ?? ''),
+  state: marketTarget.shape.state.nullish().transform((value) => value ?? ''),
+  targetArea: marketTarget.shape.area
+    .nullish()
+    .transform((value) => value ?? ''),
   marketInquiries: z.array(inquiry).max(50).default([]),
   businessName: field,
   typeName: field,
@@ -60,7 +59,8 @@ const submission = z.object({
 })
 
 function originalIntake(data: z.infer<typeof submission>): LeadIntake {
-  const budget = money(data.budget) ?? spokenBudget(data.transcript)
+  const explicit = money(data.budget)
+  const budget = explicit ?? spokenBudget(data.transcript)
   const duration = Array.isArray(data.campaignLength)
     ? data.campaignLength.join(', ')
     : data.campaignLength
@@ -81,11 +81,7 @@ function originalIntake(data: z.infer<typeof submission>): LeadIntake {
     decisionMaker: data.decisionMaker,
     promisedDeliverables: data.sendOver ?? undefined,
     budget,
-    budgetSource: data.budget
-      ? 'submitted'
-      : budget
-        ? 'conversation'
-        : undefined,
+    budgetSource: explicit ? 'explicit' : budget ? 'conversation' : undefined,
     rateEstimate: money(data.ballpark),
   }
 }

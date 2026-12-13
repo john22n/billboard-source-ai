@@ -362,7 +362,7 @@ test('saves the signed price even when the catalog changes before submission', a
         low: '1000',
         high: '3000',
         currency: 'USD',
-        period: 'four_week',
+        period: 'four_week' as const,
       },
     ],
   }

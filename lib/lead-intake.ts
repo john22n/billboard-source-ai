@@ -1,13 +1,6 @@
 import type { LeadIntent } from '@/types/lead-intake'
 import type { MarketPricing, MarketTarget } from './market-pricing'
-
-type MoneyRange = {
-  text: string
-  low?: string
-  high?: string
-  currency?: string
-  period?: string
-}
+import type { MoneyRange } from './lead-money'
 
 export type LeadIntake = {
   version: 1
@@ -25,9 +18,9 @@ export type LeadIntake = {
   boardQuantity?: string
   decisionMaker?: string
   promisedDeliverables?: string[]
-  budgetSource?: 'submitted' | 'conversation'
-  budget?: MoneyRange & { scope?: string }
-  rateEstimate?: MoneyRange & { scope?: string }
+  budgetSource?: 'explicit' | 'conversation'
+  budget?: MoneyRange
+  rateEstimate?: MoneyRange
 }
 
 export const inquiryStatuses = [

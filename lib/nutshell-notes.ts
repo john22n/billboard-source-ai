@@ -149,7 +149,12 @@ export async function deliverInitialLeadNote(options: {
     }
   } catch {
     if (noteDelivery) noteDelivery = { ...noteDelivery, state: 'unknown' }
-    console.error('Failed to persist lead/note delivery metadata')
+    console.error(
+      persisted ? 'Lead note delivery failed' : 'Lead intake capture failed',
+      {
+        nutshellLeadId: lead.nutshellLeadId,
+      },
+    )
   }
   return { noteDelivery, recoverable: persisted }
 }

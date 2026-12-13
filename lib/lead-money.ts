@@ -1,4 +1,17 @@
-import type { LeadIntake } from './lead-intake'
+export type MoneyRange = {
+  text: string
+  low?: string
+  high?: string
+  currency?: string
+  period?: 'month' | 'four_week' | 'campaign'
+  scope?: 'market' | 'campaign'
+}
+
+function moneyPeriod(raw: string): MoneyRange['period'] {
+  if (!raw) return undefined
+  if (raw.startsWith('4')) return 'four_week'
+  return raw.toLowerCase() === 'campaign' ? 'campaign' : 'month'
+}
 
 function moneyScope(period: string, scope: string) {
   if (scope === 'per market') return 'market'
@@ -10,14 +23,14 @@ function minorUnits(amount: string) {
   return BigInt(whole + fraction.padEnd(2, '0'))
 }
 
-// Preserve ambiguous form text without making up a comparable amount or period.
-export function money(text?: string): LeadIntake['budget'] {
+// Retain only complete monetary expressions. Free-form notes belong in evidence.
+export function money(text?: string): MoneyRange | undefined {
   if (!text) return undefined
   const match =
     /^(USD\s*|\$)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:\s*(?:-|–|to)\s*\$?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?)?(?:\s*(?:per\s+|a\s+|\/\s*)?(month|monthly|4[- ]weeks?|campaign))?(?:\s+(per market|total))?$/i.exec(
       text,
     )
-  if (!match) return { text }
+  if (!match) return undefined
   const [
     ,
     unit,
@@ -30,15 +43,13 @@ export function money(text?: string): LeadIntake['budget'] {
   ] = match
   const low = first.replaceAll(',', '') + cents
   const high = last ? last.replaceAll(',', '') + lastCents : low
-  if (minorUnits(low) > minorUnits(high)) return { text }
+  if (minorUnits(low) > minorUnits(high)) return undefined
   return {
     text,
     low,
     high,
     currency: unit ? 'USD' : undefined,
-    period: period.startsWith('4')
-      ? 'four_week'
-      : period.toLowerCase().replace('monthly', 'month') || undefined,
+    period: moneyPeriod(period),
     scope: moneyScope(period.toLowerCase(), scope.toLowerCase()),
   }
 }
@@ -47,12 +58,22 @@ export function money(text?: string): LeadIntake['budget'] {
 export function spokenBudget(transcript?: string | null) {
   if (!transcript) return undefined
   const statement =
-    /(?:^|[.,!]\s+)(?:(?:my|our|the) |(?:we|I) have a )?budget(?: is|:| of)\s*(?:about |around )?((?:\$|USD)[^!?;\n]{1,100}?)(?=\s+for\s+|[.,!](?:\s|$)|$)/i
-  for (const line of transcript.split('\n').reverse()) {
+    /^(?:(?:(?:my|our|the) |(?:we|I) have a )?budget(?: is|:| of)|(?:I|we) can spend)\s+(.+)$/i
+  const sentences = transcript.split('\n').flatMap((line) => {
     const caller = /^(?:Caller|Client):\s*(.*)$/i.exec(line.trim())
-    if (!caller) continue
-    const match = statement.exec(caller[1])
-    const amount = money(match?.[1].trim())
-    if (amount?.low !== undefined) return amount
+    return caller ? caller[1].split(/[.!](?:\s+|$)/) : []
+  })
+  let budget: MoneyRange | undefined
+  for (const sentence of sentences) {
+    const match = statement.exec(sentence)
+    if (!match) {
+      if (budget && /^(?:or|maybe|actually|instead)\b.*\d/i.test(sentence))
+        return undefined
+      continue
+    }
+    const amount = money(match[1].replace(/\s+for [a-z .'-]+$/i, '').trim())
+    if (!amount || (budget && budget.text !== amount.text)) return undefined
+    budget = amount
   }
+  return budget
 }

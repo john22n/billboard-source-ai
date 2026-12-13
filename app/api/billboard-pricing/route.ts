@@ -14,18 +14,14 @@ import {
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels } from '@/lib/ai-models'
-import { z } from 'zod'
-import { marketPricing, pricingLocation } from '@/lib/market-pricing'
+import {
+  marketPricing,
+  marketTarget,
+  pricingLocation,
+} from '@/lib/market-pricing'
 import { signMarketReceipt } from '@/lib/market-receipt'
 
-const inquirySchema = z
-  .object({
-    id: z.string().uuid(),
-    city: z.string().trim().max(256),
-    state: z.string().trim().max(256),
-    area: z.string().trim().max(2000),
-  })
-  .optional()
+const inquirySchema = marketTarget.optional()
 
 export const dynamic = 'force-dynamic'
 

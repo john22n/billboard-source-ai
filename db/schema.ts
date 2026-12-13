@@ -342,6 +342,10 @@ export const leadTrackingState = pgTable(
     version: text('version').notNull(),
     snapshot: jsonb('snapshot').$type<LeadOutcomeSnapshot>().notNull(),
     syncedAt: timestamp('synced_at', { withTimezone: true }).notNull(),
+    priorSyncs: timestamp('prior_syncs', { withTimezone: true })
+      .array()
+      .notNull()
+      .default(sql`'{}'::timestamptz[]`),
   },
   (table) => [
     index('lead_tracking_state_sync_idx').on(table.syncedAt),

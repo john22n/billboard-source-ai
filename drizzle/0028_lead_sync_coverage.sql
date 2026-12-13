@@ -1,0 +1,1 @@
+ALTER TABLE "lead_tracking_state" ADD COLUMN "prior_syncs" timestamp with time zone[] DEFAULT '{}'::timestamptz[] NOT NULL;

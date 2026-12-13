@@ -184,7 +184,10 @@ export async function refreshTrackedLead(
     )
   if (!created) return
   const [previous] = await db
-    .select()
+    .select({
+      version: leadTrackingState.version,
+      snapshot: leadTrackingState.snapshot,
+    })
     .from(leadTrackingState)
     .where(eq(leadTrackingState.leadId, leadId))
   const snapshot = await fetchLeadSnapshot(leadId)
@@ -198,6 +201,7 @@ export async function refreshTrackedLead(
       INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)
       VALUES (${leadId}, ${crypto.randomUUID()}, ${JSON.stringify(snapshot)}::jsonb, ${observedAt}::timestamptz)
       ON CONFLICT (lead_id) DO UPDATE SET version = EXCLUDED.version,
+        prior_syncs = array_append(lead_tracking_state.prior_syncs, lead_tracking_state.synced_at),
         snapshot = EXCLUDED.snapshot, synced_at = EXCLUDED.synced_at
       WHERE lead_tracking_state.version = ${previous?.version ?? null}
       RETURNING lead_id
@@ -223,7 +227,15 @@ export async function readTrackedLead(leadId: number) {
   // One database snapshot prevents a read racing a transition from returning
   // old current state alongside newer history (or the reverse).
   const rows = await db
-    .select({ current: leadTrackingState, event: leadTrackingHistory })
+    .select({
+      current: {
+        leadId: leadTrackingState.leadId,
+        version: leadTrackingState.version,
+        snapshot: leadTrackingState.snapshot,
+        syncedAt: leadTrackingState.syncedAt,
+      },
+      event: leadTrackingHistory,
+    })
     .from(leadTrackingState)
     .innerJoin(
       nutshellLeads,
