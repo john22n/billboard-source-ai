@@ -214,12 +214,15 @@ export function LeadForm({
                 <div className="flex-1 min-w-0">
                   <LeadTypeButtonGroup />
                 </div>
-                {/* Ballpark section */}
-                <div className="flex items-center gap-2 flex-shrink-0">
+                <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 sm:w-64 xl:w-80">
+                  <Label className="text-sm sm:text-md font-bold whitespace-nowrap">
+                    Caller budget:
+                  </Label>
+                  <FieldInput field="budget" placeholder="Optional" />
                   <Label className="text-sm sm:text-md font-bold whitespace-nowrap">
                     Ballpark:
                   </Label>
-                  <BallparkInput />
+                  <BallparkInput className="sm:w-full md:w-full xl:w-full" />
                 </div>
               </div>
             </div>
@@ -338,9 +341,9 @@ export function LeadForm({
                 >
                   Mkt #1
                 </button>
-                {additionalMarkets.map((_, index) => (
+                {additionalMarkets.map((market, index) => (
                   <button
-                    key={index + 1}
+                    key={market.inquiry.id}
                     onClick={(event) => {
                       if (
                         (event.target as HTMLElement).closest(

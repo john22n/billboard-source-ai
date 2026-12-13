@@ -34,6 +34,7 @@ export interface CallIntakeLead {
   startMonth: string | null
   campaignLength: string[] | string | null
   boardType?: string | null
+  budget?: string | null
 
   hasMediaExperience: boolean | null
   yearsInBusiness: string | null
