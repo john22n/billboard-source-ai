@@ -112,6 +112,90 @@ import { useDashboardStore } from '@/stores/dashboardStore'
 import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
+import { marketPricing } from '@/lib/market-pricing'
+
+it('keeps each price receipt and campaign with its draft after reordering', () => {
+  const quote = (city: string, range: string) =>
+    marketPricing(`${city}, CO`, {
+      id: 1,
+      city,
+      state: 'CO',
+      market: null,
+      four_week_range: range,
+      market_range: null,
+      general_range: null,
+    })
+  const store = useFormStore.getState()
+  store.reset()
+  try {
+    store.updateFromAI({
+      targetArea: 'Denver',
+      startMonth: '2027-01',
+      campaignLength: ['3 months'],
+      boardType: 'Digital',
+    })
+    store.addMarket()
+    store.updateMarketField(1, 'targetArea', 'Boulder')
+    store.updateMarketField(1, 'startMonth', '2027-05')
+    store.updateMarketField(1, 'campaignLength', ['6 months'])
+    store.updateMarketField(1, 'boardType', 'Static')
+    const [boulder] = useFormStore.getState().additionalMarkets
+    store.removeMarket(1)
+    store.addMarket()
+    store.updateMarketField(1, 'targetArea', 'Aspen')
+    const [aspen] = useFormStore.getState().additionalMarkets
+    // Seed a multi-additional draft without changing the UI's one-addition limit.
+    useFormStore.setState({ additionalMarkets: [boulder, aspen] })
+    const pending = { ...aspen.inquiry, status: 'pending' as const }
+    store.replaceInquiry(aspen.inquiry, pending)
+    store.replaceInquiry(boulder.inquiry, {
+      ...boulder.inquiry,
+      status: 'available',
+      pricing: quote('Boulder', '$1,700 - $2,000'),
+      receipt: 'signed-$1700',
+    })
+    useFormStore.setState(({ additionalMarkets }) => ({
+      additionalMarkets: [...additionalMarkets].reverse(),
+    }))
+    store.replaceInquiry(pending, {
+      ...pending,
+      status: 'available',
+      pricing: quote('Aspen', '$9,500 - $12,000'),
+      receipt: 'signed-$9500',
+    })
+    expect(
+      useFormStore
+        .getState()
+        .additionalMarkets.map(({ targetArea, inquiry }) => [
+          targetArea,
+          inquiry.pricing?.ranges[0].low,
+        ]),
+    ).toEqual([
+      ['Aspen', '9500'],
+      ['Boulder', '1700'],
+    ])
+    expect(store.getMarketInquiries()).toMatchObject([
+      {
+        primary: true,
+        area: 'Denver',
+        startMonth: '2027-01',
+        campaignLength: ['3 months'],
+        boardType: 'Digital',
+      },
+      { id: aspen.inquiry.id, area: 'Aspen', receipt: 'signed-$9500' },
+      {
+        id: boulder.inquiry.id,
+        area: 'Boulder',
+        receipt: 'signed-$1700',
+        startMonth: '2027-05',
+        campaignLength: ['6 months'],
+        boardType: 'Static',
+      },
+    ])
+  } finally {
+    store.reset()
+  }
+})
 
 it('submits retained targets and receipts only, ignoring superseded lookups and clearing on local capture gaps', async () => {
   vi.useFakeTimers()
@@ -181,6 +265,7 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
     await act(async () => submit.click())
     const body = (index: number) =>
       JSON.parse(fetcher.mock.calls[index][1].body)
+    expect(body(0)).not.toHaveProperty('transcript')
     expect(body(3)).toMatchObject({
       budget: '$0',
       marketInquiries: [
@@ -209,7 +294,9 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
     })
     expect(body(4).marketInquiries[1]).not.toHaveProperty('receipt')
     expect(toast).toHaveBeenCalledWith(
-      expect.stringMatching(/Lead created\. Local.*do not resubmit/i),
+      expect.stringMatching(
+        /Lead created\. Local.*Nutshell API ID 42.*do not resubmit/i,
+      ),
     )
     expect(useFormStore.getState().additionalMarkets).toHaveLength(0)
     await tick()

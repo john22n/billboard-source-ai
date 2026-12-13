@@ -129,11 +129,12 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   actor.id = 'rep'
+  actor.dbUnavailable = false
   background.enabled = false
   background.tasks.length = 0
 })
 
-function transcriptFixture() {
+function transcriptFixture(leadId: unknown = 42) {
   background.enabled = true
   vi.spyOn(console, 'log').mockImplementation(() => {})
   const source = {
@@ -165,7 +166,7 @@ function transcriptFixture() {
         searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
         newContact: { id: 3 },
         newSource: { id: 4 },
-        newLead: { id: 42 },
+        newLead: { id: leadId },
         newNote: { id: 77 },
         getLead: {
           id: 42,
@@ -227,6 +228,7 @@ test('saves the original intake and unpriced target without copying private evid
     state: 'CO',
     businessName: 'Dentistry',
     typeName: 'Est. B2C',
+    leadType: 'Availer',
     campaignLength: ['3 months', '6 months'],
     budget: '$2,000 - $3,000 per month',
     ballpark: '$0',
@@ -245,7 +247,8 @@ test('saves the original intake and unpriced target without copying private evid
     inquiry: denver,
     intake: {
       version: 1,
-      industry: 'Dentistry',
+      advertiserCategory: 'Dentistry',
+      leadIntent: 'Availer',
       advertiserType: 'Est. B2C',
       duration: '3 months, 6 months',
       otherAdvertising: 'false',
@@ -264,6 +267,80 @@ test('saves the original intake and unpriced target without copying private evid
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toMatch(
     /private details|client@example|3035550100|María/,
   )
+})
+
+const draft = { targetCity: 'Denver', state: 'CO', marketInquiries: [denver] }
+
+test.each(
+  [true, [42], '4.2e1', '42.0', 0, -1, 2147483648].map((id) => ({ id })),
+)('treats malformed Nutshell API ID $id as unconfirmed', async ({ id }) => {
+  transcriptFixture(id)
+  const response = await submitTranscript('', draft)
+  expect(response.status).toBe(502)
+  expect((await response.json()).error).toMatch(/check nutshell/i)
+  expect((await pool.query('SELECT id FROM nutshell_leads')).rows).toEqual([])
+})
+
+test('blocks replay of even one previously submitted UUID before CRM writes', async () => {
+  transcriptFixture('42')
+  const initial = await submitTranscript('', { ...draft, leadType: '' })
+  expect(await initial.json()).toMatchObject({ leadId: 42, captureGap: false })
+  vi.mocked(fetch).mockClear()
+  const replay = await submitTranscript('', {
+    ...draft,
+    marketInquiries: [
+      { ...denver, id: crypto.randomUUID() },
+      { ...denver, primary: false },
+    ],
+  })
+  expect(replay.status).toBe(409)
+  expect((await replay.json()).error).toMatch(/check nutshell/i)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('fails closed when the database cannot check submitted UUIDs', async () => {
+  transcriptFixture()
+  actor.dbUnavailable = true
+  const response = await submitTranscript('', draft)
+  expect(response.status).toBe(503)
+  expect((await response.json()).error).toMatch(/try again/i)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('persists campaign details for each requested market', async () => {
+  transcriptFixture()
+  const primary = {
+    ...denver,
+    startMonth: '2027-01',
+    campaignLength: ['3 months'],
+    boardType: 'Digital',
+  }
+  const other = {
+    ...denver,
+    id: crypto.randomUUID(),
+    primary: false,
+    city: 'Boulder',
+    startMonth: '2027-05',
+    campaignLength: ['6 months'],
+    boardType: 'Static',
+  }
+  const response = await submitTranscript('', {
+    ...draft,
+    marketInquiries: [primary, other],
+  })
+  expect(response.status).toBe(200)
+  const { rows } = await pool.query('SELECT inquiry FROM lead_market_inquiries')
+  expect(rows).toEqual(
+    expect.arrayContaining([{ inquiry: primary }, { inquiry: other }]),
+  )
+})
+
+test('rejects an unknown lead intent before CRM writes', async () => {
+  transcriptFixture()
+  expect((await submitTranscript('', { leadType: 'Dentistry' })).status).toBe(
+    400,
+  )
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 test('saves the signed price even when the catalog changes before submission', async () => {
@@ -315,6 +392,7 @@ test.each(
     [{ ...denver, city: 'Pueblo' }],
     [{ ...denver, status: 'available', receipt: 'forged' }],
     [{ ...denver, pricing: { low: '1' } }],
+    [{ ...denver, campaignLength: [123] }],
   ].map((marketInquiries) => ({ marketInquiries })),
 )(
   'rejects invalid inquiry data before any CRM request: %j',
@@ -798,13 +876,13 @@ test('returns 409 and does not schedule capture when note_delivery changes concu
   expect(stored.state).toBe('attempting')
 })
 
-test('omits noteRecovery when initial local provenance persistence fails', async () => {
-  actor.dbUnavailable = true
+test('omits noteRecovery when local persistence fails after the preflight', async () => {
   try {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
         const { method } = JSON.parse(String(init?.body))
+        if (method === 'newLead') actor.dbUnavailable = true
         const results: Record<string, unknown> = {
           findUsers: [{ id: 1, emails: ['rep@example.test'] }],
           searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
@@ -827,6 +905,7 @@ test('omits noteRecovery when initial local provenance persistence fails', async
           phone: '3035550100',
           email: 'client@example.test',
           transcript: 'Caller: $4,000 if available.',
+          ...draft,
         }),
       }),
     )
