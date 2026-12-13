@@ -86,11 +86,11 @@ it.runIf(enabled)(
     await seedOutcome(101, 'won', true, '118.55', 'USD')
     await seedOutcome(102, 'lost', false, '50', 'CAD')
     await pool.query(`INSERT INTO lead_tracking_history (lead_id,kind,current,observed_at)
-    SELECT lead_id,'baseline',snapshot,'2026-11-01' FROM lead_tracking_state;
+    SELECT lead_id,'baseline',snapshot || '{"value":"80"}','2026-11-01T00:00:00Z' FROM lead_tracking_state;
     INSERT INTO lead_tracking_history (lead_id,kind,previous,current,observed_at)
-    SELECT lead_id,'status',snapshot || '{"status":"won"}',snapshot || '{"status":"open","value":"99"}','2026-11-02' FROM lead_tracking_state WHERE lead_id=101;
+    SELECT lead_id,'status',snapshot || '{"status":"won","value":"80"}',snapshot || '{"status":"open","value":"99"}','2026-11-02T00:00:00Z' FROM lead_tracking_state WHERE lead_id=101;
     INSERT INTO lead_tracking_history (lead_id,kind,previous,current,observed_at)
-    SELECT lead_id,'status',snapshot || '{"status":"open"}',snapshot || '{"value":"110.25"}','2026-11-03' FROM lead_tracking_state WHERE lead_id=101`)
+    SELECT lead_id,'status',snapshot || '{"status":"open","value":"99"}',snapshot || '{"value":"110.25"}','2026-11-03T00:00:00Z' FROM lead_tracking_state WHERE lead_id=101`)
     vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
     session.role = 'user'
     expect((await read('101')).status).toBe(403)
@@ -99,7 +99,7 @@ it.runIf(enabled)(
     expect(response.headers.get('cache-control')).toBe('no-store')
     expect((await response.json()).leadValue).toMatchObject({
       initial: {
-        amount: '118.55',
+        amount: '80',
         currency: 'USD',
         observedAt: '2026-11-01T00:00:00.000Z',
       },

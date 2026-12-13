@@ -4,6 +4,7 @@ import { IneligibleLeadError } from './lead-attachment-capture'
 import { evidenceTimestamp } from './evidence-timestamp'
 import { AnalysisError } from './lead-analysis-error'
 import { createEvidenceAnalysis } from './lead-evidence-analysis'
+import { summarizeValues } from './lead-value'
 import { comparisonDimensions as dimensions } from './lead-evidence-facts'
 
 const selectionSchema = z
@@ -198,6 +199,8 @@ function describeLead(leadId: number, analysis: Analysis, window: Window) {
     leadId,
     ...outcome,
     ...evidence,
+    leadValue:
+      outcome.outcomeWindow === 'within' ? analysis.leadValue.current : null,
     coverage: analysis.coverage,
     exclusionReasons,
     gaps: [...new Set(gaps)].sort(),
@@ -205,20 +208,40 @@ function describeLead(leadId: number, analysis: Analysis, window: Window) {
 }
 type Lead = ReturnType<typeof describeLead>
 
+function groupCells(rows: Lead[], dimension: string) {
+  const buckets: (Cell & { members: Lead[] })[] = []
+  for (const row of rows) {
+    for (const cell of row.cells.get(dimension)!) {
+      const bucket = buckets.find((item) => compareCells(item, cell) === 0)
+      if (bucket) bucket.members.push(row)
+      else buckets.push({ ...cell, members: [row] })
+    }
+  }
+  return buckets.sort(compareCells)
+}
+
+function dimensionReport(rows: Lead[]) {
+  const counts: Record<string, (Cell & { leads: number })[]> = {}
+  const values: Record<
+    string,
+    (Cell & { leadValue: ReturnType<typeof summarizeValues> })[]
+  > = {}
+  for (const dimension of dimensions) {
+    const buckets = groupCells(rows, dimension)
+    counts[dimension] = buckets.map(({ members, ...cell }) => ({
+      ...cell,
+      leads: members.length,
+    }))
+    values[dimension] = buckets.map(({ members, ...cell }) => ({
+      ...cell,
+      leadValue: summarizeValues(members),
+    }))
+  }
+  return { dimensions: counts, valueByDimension: values }
+}
+
 function groupReport(outcome: string, leads: Lead[]) {
   const rows = leads.filter((lead) => lead.outcome === outcome)
-  const dimensionCounts = Object.fromEntries(
-    dimensions.map((dimension) => {
-      const counts: (Cell & { leads: number })[] = []
-      for (const row of rows)
-        for (const cell of row.cells.get(dimension)!) {
-          const count = counts.find((item) => compareCells(item, cell) === 0)
-          if (count) count.leads++
-          else counts.push({ ...cell, leads: 1 })
-        }
-      return [dimension, counts.sort(compareCells)]
-    }),
-  )
   const reasons = [...new Set(rows.flatMap((row) => row.gaps))].sort()
   return {
     outcome,
@@ -258,7 +281,8 @@ function groupReport(outcome: string, leads: Lead[]) {
         leads: rows.filter((row) => row.gaps.includes(reason)).length,
       })),
     },
-    dimensions: dimensionCounts,
+    leadValue: summarizeValues(rows),
+    ...dimensionReport(rows),
   }
 }
 
@@ -317,6 +341,7 @@ export async function createEvidenceComparison(
     ),
     leads: leads.map((lead) => ({
       leadId: lead.leadId,
+      leadValue: lead.leadValue,
       outcome: lead.outcome,
       complete: lead.complete,
       outcomeWindow: lead.outcomeWindow,
@@ -325,7 +350,8 @@ export async function createEvidenceComparison(
       coverage: lead.coverage,
     })),
     limitations: [
-      'Descriptive unique-lead counts only; no conversion estimates, causal claims or salesperson rankings. Outcome-enriched selections are not population cohorts.',
+      'Descriptive unique-lead comparisons only; no conversion estimates, causal claims or salesperson rankings. Outcome-enriched selections are not population cohorts.',
+      'Current in-window CRM lead values are estimates, not signed contract values or collected revenue. Each currency is separate. Missing values do not enter statistics. Evidence buckets overlap; do not add their totals.',
       'Window is inclusive start, exclusive end. Only the current outcome snapshot is considered, by last successful observation time; this is NOT a historical as-of reconstruction. Outside/absent snapshots yield unknown outcome and Complete.',
       'Only currently supported, explicitly human-reviewed event times place evidence within the window. Outside-window facts are excluded; absent/unsupported times stay in separate window:unknown buckets. Current known states with undated evidence are not within-window evidence. Source, capture and review times are not event times.',
       'Coverage is current at read time, not window-filtered historical coverage. Exclusion policy removes leads with capture-coverage or outcome gaps; missing analytical dimensions and unknown event timing remain disclosed, not evidence of failed capture. Neither policy requires or asserts complete communications.',

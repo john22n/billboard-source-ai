@@ -7,6 +7,8 @@ import { z } from 'zod'
 import { createAttachmentCapture } from './lead-attachment-capture'
 import { analysisApproval } from './lead-analysis-approval'
 import { evidenceTimestamp } from './evidence-timestamp'
+import { outcomeReport } from './lead-evidence-coverage'
+import { readLeadValues } from './lead-value'
 import { factSchema, constraintSchema } from './lead-evidence-facts'
 
 type Fact = z.infer<typeof factSchema>
@@ -65,19 +67,14 @@ export function createEvidenceAnalysis(options: {
     const { history, latest } = await revisions.load(pool, evidence.lead?.id)
     // The authoritative provider snapshot is separate from legacy cache dates and
     // observation times. A baseline Won/Complete never supplies a close time.
-    const outcome = await pool.query<{
-      snapshot: { status: string; closedAt: string | null }
-      synced_at: Date
-    }>('SELECT snapshot, synced_at FROM lead_tracking_state WHERE lead_id=$1', [
-      leadId,
-    ])
-    const snapshot = outcome.rows[0]?.snapshot
+    const { outcome, leadValue } = await readLeadValues(pool, leadId)
+    const snapshot = outcome?.snapshot
     const close =
       snapshot && ['won', 'lost', 'cancelled'].includes(snapshot.status)
         ? evidenceTimestamp.safeParse(snapshot.closedAt)
         : null
     const recordedCloseAt = close?.success ? close.data : null
-    const closeObservedAt = outcome.rows[0]?.synced_at.toISOString() ?? null
+    const closeObservedAt = outcome?.syncedAt.toISOString() ?? null
     // Recheck current associations; historical reviews do not override new gaps.
     const facts = await Promise.all(
       [...latest.values()].map(async (fact) => {
@@ -131,10 +128,12 @@ export function createEvidenceAnalysis(options: {
     )
     return {
       contractVersion: 'lead-evidence-analysis-v1',
-      coverage,
+      coverage: { ...coverage, outcomes: outcomeReport(outcome, new Date()) },
+      leadValue,
       facts,
       history,
       limitations: [
+        'Nutshell lead values are observed estimates, not verified contract amounts or collected payments. A closed baseline alone supplies no observed close transition.',
         'Passage matching proves text identity, not semantic truth or claimant identity. Human review supplies attribution.',
         'Missing dialogue, replies and document contents remain unknown. Source times are provider-reported, not verified event times.',
         'Use current classifications, timing.phase and timing.analyticalRole, not historical reviews. Signatures are closing evidence regardless of chronological phase, never early predictors. Post-close execution and unknown timing are not early predictors.',

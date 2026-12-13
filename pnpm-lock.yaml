@@ -135,6 +135,9 @@ importers:
       csv-parse:
         specifier: ^6.1.0
         version: 6.1.0
+      decimal.js:
+        specifier: 10.6.0
+        version: 10.6.0
       dotenv:
         specifier: ^17.2.0
         version: 17.3.1

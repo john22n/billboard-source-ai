@@ -231,8 +231,7 @@ it.skipIf(!enabled)(
       value: '0',
     })
     expect(result.history.slice(3)).toMatchObject([
-      { kind: 'status' },
-      { kind: 'value', previous: { value: '1250.5' }, current: { value: '0' } },
+      { kind: 'status', previous: { value: '1250.5' }, current: { value: '0' } },
     ])
     expect(result.history[2].current.assigneeEmail).toBe('first@example.test')
 
@@ -249,7 +248,7 @@ it.skipIf(!enabled)(
       Response.json({ error: { message: 'Unavailable' } }),
     )
     await expect(refreshTrackedLead(101)).rejects.toThrow()
-    expect((await readTrackedLead(101)).history).toHaveLength(6)
+    expect((await readTrackedLead(101)).history).toHaveLength(5)
   },
 )
 

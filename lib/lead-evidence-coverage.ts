@@ -361,7 +361,10 @@ function expectedTranscriptNote(lead: NutshellLeadCache, evidence: Evidence) {
   }
 }
 
-function outcomeReport(outcome: Outcome | undefined, now: Date) {
+export function outcomeReport(
+  outcome: Pick<Outcome, 'snapshot' | 'syncedAt'> | undefined,
+  now: Date,
+) {
   return {
     lastAttemptedAt: null,
     lastSuccessfulAt: outcome?.syncedAt.toISOString() ?? null,
