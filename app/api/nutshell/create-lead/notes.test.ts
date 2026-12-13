@@ -111,8 +111,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   if (enabled) {
-    await pool.query('TRUNCATE lead_records CASCADE')
-    await pool.query('TRUNCATE nutshell_leads CASCADE')
+    await pool.query(`DELETE FROM lead_records;
+      DELETE FROM lead_market_inquiries;
+      DELETE FROM nutshell_leads`)
   }
 })
 
@@ -632,7 +633,9 @@ test('does not capture without a transcript, platform provenance, or cron author
     state: 'idle',
   })
   expect((await savedEvidence().read(42)).notes).toEqual([])
-  await pool.query('TRUNCATE nutshell_leads CASCADE')
+  await pool.query(
+    'DELETE FROM lead_market_inquiries; DELETE FROM nutshell_leads',
+  )
   await submitTranscript()
   background.tasks.length = 0
   expect(

@@ -18,8 +18,7 @@ const requiredJobs = [
   'Playwright browser tests',
   'Dependency security',
   'Rehearse migrations on disposable PostgreSQL',
-  'Verify Cloud SQL dev identity (read-only)',
-  'Migrate Cloud SQL dev only',
+  'Verify staged release',
 ]
 
 function fixture() {
@@ -51,8 +50,12 @@ function fixture() {
     GITHUB_WORKFLOW_REF: `${repository.full_name}/.github/workflows/promote-production-schema.yml@refs/heads/main`,
     // workflow_run's own SHA is not the release SHA.
     GITHUB_SHA: 'b'.repeat(40),
+    GITHUB_ACTOR: 'john22n',
+    GITHUB_ACTOR_ID: '15069297',
+    GITHUB_RUN_ID: '789',
+    GITHUB_RUN_ATTEMPT: '1',
     GH_TOKEN: 'synthetic-token',
-    PROD_MIGRATIONS_ENABLED: 'true',
+    PROD_MIGRATIONS_ENABLED: '',
   }
   const event = { repository, workflow_run: { ...run } }
   const responses: Record<string, unknown> = {
@@ -63,11 +66,11 @@ function fixture() {
     '/actions/runs/123': run,
     '/git/ref/heads/main': { object: { sha } },
     '/actions/runs/123/attempts/2/jobs?per_page=100&page=1': {
-      total_count: 6,
+      total_count: jobs.length,
       jobs: jobs.slice(0, 3),
     },
     '/actions/runs/123/attempts/2/jobs?per_page=100&page=2': {
-      total_count: 6,
+      total_count: jobs.length,
       jobs: jobs.slice(3),
     },
   }
@@ -82,7 +85,7 @@ function fixture() {
   return { env, event, fetch, run, jobs, responses }
 }
 
-test('promotion uses the tested source SHA and rejects skipped dev migration despite overall success', async () => {
+test('promotion uses the tested source SHA and rejects skipped staging verification despite overall success', async () => {
   const { verifyProductionPromotion } = await import(entry)
   const f = fixture()
   expect(await verifyProductionPromotion(f)).toEqual({
@@ -90,7 +93,7 @@ test('promotion uses the tested source SHA and rejects skipped dev migration des
     runId: 123,
     runAttempt: 2,
   })
-  f.jobs[5].conclusion = 'skipped'
+  f.jobs[4].conclusion = 'skipped'
   await expect(verifyProductionPromotion(f)).rejects.toThrow(/required job/i)
 })
 
@@ -164,14 +167,14 @@ test.each([
   [
     'duplicate required job',
     (f: ReturnType<typeof fixture>) => {
-      f.jobs[5].name = f.jobs[4].name
+      f.jobs[4].name = f.jobs[3].name
     },
   ],
   [
     'incomplete pagination',
     (f: ReturnType<typeof fixture>) => {
       f.responses['/actions/runs/123/attempts/2/jobs?per_page=100&page=2'] = {
-        total_count: 6,
+        total_count: f.jobs.length,
         jobs: [],
       }
     },
@@ -220,18 +223,24 @@ test('approved workflow_run CLI validates release evidence and checkout before a
       `const responses = ${JSON.stringify(f.responses).replaceAll(sha, release)};
 globalThis.fetch = async (url) => {
  const key = url.replace('https://api.github.com/repos/john22n/billboard-source-ai', '');
+ if (key === '/actions/runs/789/approvals') return Response.json(JSON.parse(process.env.TEST_REVIEWS));
  if (!(key in responses)) throw new Error('Unexpected network request');
  return new Response(JSON.stringify(responses[key]), {status: 200});
 };`,
     )
-    const approval = {
+    const evidence = {
       releaseCommit: release,
-      approvedBy: 'fixture-reviewer',
       backupReference: 'fixture-backup',
       restoreEvidence: 'fixture-restore',
       rollbackPlan: 'fixture-rollback',
     }
-    const invoke = (evidence: unknown, verifyOnly = true) =>
+    const approval = {
+      user: { login: 'john22n', id: 15069297 },
+      state: 'approved',
+      environments: [{ name: 'cloud-sql-production' }],
+      comment: JSON.stringify(evidence),
+    }
+    const invoke = (reviews: unknown[], verifyOnly = true) =>
       spawnSync(
         process.execPath,
         [
@@ -250,8 +259,7 @@ globalThis.fetch = async (url) => {
             HOME: dir,
             ...f.env,
             GITHUB_EVENT_PATH: eventPath,
-            PROD_SCHEMA_APPROVAL:
-              evidence === undefined ? '' : JSON.stringify(evidence),
+            TEST_REVIEWS: JSON.stringify(reviews),
             GOOGLE_APPLICATION_CREDENTIALS: join(
               dir,
               'authentication-boundary.json',
@@ -259,24 +267,45 @@ globalThis.fetch = async (url) => {
           },
         },
       )
-    const admitted = invoke(approval)
+    const admitted = invoke([approval])
     expect(admitted.stderr).toBe('')
     expect(admitted.status).toBe(0)
-    for (const evidence of [
-      undefined,
-      {},
-      { ...approval, releaseCommit: 'e'.repeat(40) },
+    f.env.GITHUB_ACTOR = 'other-developer'
+    f.env.GITHUB_ACTOR_ID = '1234'
+    expect(invoke([approval]).status).toBe(0)
+    for (const reviews of [
+      [],
+      [approval, approval],
+      [{ ...approval, state: 'pending' }],
+      [{ ...approval, state: 'rejected' }],
+      [{ ...approval, user: { login: 'other-developer', id: 1234 } }],
+      [{ ...approval, environments: [{ name: 'dev' }] }],
+      [{ ...approval, comment: 'approved' }],
+      [{ ...approval, comment: '{}' }],
+      [
+        {
+          ...approval,
+          comment: JSON.stringify({
+            ...evidence,
+            releaseCommit: 'e'.repeat(40),
+          }),
+        },
+      ],
     ]) {
-      const rejected = invoke(evidence)
+      const rejected = invoke(reviews)
       expect(rejected.status).not.toBe(0)
       expect(rejected.stderr).toMatch(/approval/i)
       expect(rejected.stderr).not.toContain('authentication-boundary')
     }
-    const authentication = invoke(approval, false)
+    f.env.GITHUB_RUN_ATTEMPT = '2'
+    expect(invoke([approval]).stderr).toMatch(/approval/i)
+    f.env.GITHUB_RUN_ATTEMPT = '1'
+    f.env.PROD_MIGRATIONS_ENABLED = 'true'
+    const authentication = invoke([approval], false)
     expect(authentication.status).not.toBe(0)
     expect(authentication.stderr).toContain('authentication-boundary.json')
     writeFileSync(join(cwd, 'unreviewed.txt'), 'unreviewed')
-    expect(invoke(approval).stderr).toContain('clean reviewed checkout')
+    expect(invoke([approval]).stderr).toContain('clean reviewed checkout')
     git('add', 'unreviewed.txt')
     git(
       '-c',
@@ -287,7 +316,7 @@ globalThis.fetch = async (url) => {
       '-m',
       'Different checkout',
     )
-    expect(invoke(approval).stderr).toContain('Checkout differs')
+    expect(invoke([approval]).stderr).toContain('Checkout differs')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

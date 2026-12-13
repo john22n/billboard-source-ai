@@ -108,7 +108,7 @@ beforeAll(async () => {
 }, 30000)
 
 beforeEach(async () => {
-  if (enabled) await pool.query('TRUNCATE lead_records CASCADE')
+  if (enabled) await pool.query('DELETE FROM lead_records')
 })
 
 afterAll(async () => {

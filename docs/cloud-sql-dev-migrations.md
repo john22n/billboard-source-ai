@@ -216,11 +216,11 @@ and any data migration need a separate reviewed change and authorization.
 
 ## GitHub Actions dev migrations (disabled until provisioned)
 
-The CI workflow rehearses the chain in disposable PostgreSQL 18 with pgvector
-0.8.5 on pull requests and pushes to `main`, without cloud credentials. Only a
-successful `main` push can reach the shared-dev migration job, after quality,
-browser, security, and migration checks pass. No production migration job exists;
-production remains on Neon. App runtime routing is unchanged by this workflow.
+CI rehearses the chain in disposable PostgreSQL 18 with pgvector 0.8.5 on PRs
+and pushes to `staging` and `main`. Only a successful `staging` push can
+migrate `billboard_dev`, the database used by Vercel staging. PRs never run
+shared migrations. See [production promotion](cloud-sql-production-cutover.md#github-schema-promotion-by-approval)
+for the separate approval required on `main`.
 
 The job is additionally gated by the **repository** Actions variable
 `DEV_MIGRATIONS_ENABLED=true`. Leave it unset until the following administrator
@@ -228,8 +228,8 @@ setup is approved and verified. Do not put this switch in an environment: job
 conditions are evaluated before environment variables become available.
 
 1. Create GitHub Environment `dev` in `john22n/billboard-source-ai`, restrict its
-   deployment branches to `main`, and configure required reviewers where the
-   repository plan supports them. Protect `main` and review workflow/migration
+   deployment branches to `staging`, and configure required reviewers where the
+   repository plan supports them. Protect `staging` and review workflow/migration
    changes before merging. Anyone able to change trusted workflow code can use
    the migration identity; the runtime app must never receive it.
 2. Inspect existing GCP resources before creating anything. Use a **separate**
@@ -245,9 +245,9 @@ conditions are evaluated before environment variables become available.
    assertion.repository_id == '1016437788' &&
    assertion.repository_owner_id == '15069297' &&
    assertion.sub == 'repo:john22n/billboard-source-ai:environment:dev' &&
-   assertion.ref == 'refs/heads/main' &&
+   assertion.ref == 'refs/heads/staging' &&
    assertion.event_name == 'push' &&
-   assertion.workflow_ref == 'john22n/billboard-source-ai/.github/workflows/ci-cd.yml@refs/heads/main'
+   assertion.workflow_ref == 'john22n/billboard-source-ai/.github/workflows/ci-cd.yml@refs/heads/staging'
    ```
 
 4. On **only** service account
@@ -263,12 +263,12 @@ conditions are evaluated before environment variables become available.
    bindings. Confirm the instance/database still match this runbook. Keep the
    repository switch `false` through verification. Enable it only after a
    successful GitHub verification run and separate rollout approval. Enabling
-   it does not run a migration immediately; the next successful push to `main`
+   it does not run a migration immediately; the next successful push to `staging`
    (or rerun of a qualifying push) can do so.
 
 ### Read-only identity verification
 
-The `verify-dev` job runs after all four CI checks on a `main` push, independently
+The `verify-dev` job runs after all four CI checks on a `staging` push, independently
 of `DEV_MIGRATIONS_ENABLED`. Pull requests cannot invoke it. It uses the same
 GitHub WIF provider, migration identity, and exact dev proxy target as the rollout
 job, without calling the migrator. It connects with read-only transactions enabled
