@@ -235,5 +235,22 @@ it.runIf(enabled)(
         inquiry,
       })),
     )
+    // Another call retained the same catalog quote before deletion, but the
+    // rep submitted it afterwards. Even concurrent retries must save it once.
+    const inquiry = { ...primary, id: crypto.randomUUID() }
+    const late = { ...creation, nutshellLeadId: 402, inquiries: [inquiry] }
+    const [first, second] = await Promise.all([
+      upsertNutshellLead(late),
+      upsertNutshellLead(late),
+    ])
+    expect(second.id).toBe(first.id)
+    expect(
+      (
+        await pool.query(
+          'SELECT location_id,inquiry FROM lead_market_inquiries WHERE lead_id=$1',
+          [first.id],
+        )
+      ).rows,
+    ).toEqual([{ location_id: null, inquiry }])
   },
 )
