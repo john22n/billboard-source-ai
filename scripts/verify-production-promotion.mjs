@@ -11,8 +11,7 @@ const requiredJobs = [
   'Playwright browser tests',
   'Dependency security',
   'Rehearse migrations on disposable PostgreSQL',
-  'Verify Cloud SQL dev identity (read-only)',
-  'Migrate Cloud SQL dev only',
+  'Verify staged release',
 ]
 
 async function readAttemptJobs(get, run) {
@@ -215,7 +214,7 @@ if (
           process.env.GITHUB_STEP_SUMMARY,
           `## Production schema candidate
 
-[Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) and dev migration succeeded. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
+[Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) matched the release to the tested staging deployment and database migration. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
 
 Fill in these non-sensitive references and paste the JSON as the **cloud-sql-production** approval comment. The owner can approve their own release. Approval applies pending migrations automatically if this commit is still current main.
 

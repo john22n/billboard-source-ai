@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [staging, main]
   push:
-    branches: [main, integration/lead-notifications]
+    branches: [staging, main, integration/lead-notifications]
 
 permissions:
   contents: read
@@ -55,7 +55,7 @@ jobs:
   verify-dev:
     name: Verify Cloud SQL dev identity (read-only)
     needs: [quality, e2e, security, migration-test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: dev
@@ -127,7 +127,7 @@ jobs:
     needs: [verify-dev]
     if: >-
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/staging' &&
       vars.DEV_MIGRATIONS_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -157,6 +157,58 @@ jobs:
       - name: Apply guarded dev migrations through IAM proxy
         shell: bash
         run: bash scripts/with-dev-sql-proxy.sh pnpm db:migrate:dev --apply-dev
+
+  staging-deployment:
+    name: Verify Vercel staging
+    needs: migrate-dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: node scripts/verify-staging.mjs deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  release-pr:
+    needs: staging-deployment
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/open-pull-request.yml
+
+  staged-release:
+    name: Verify staged release
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    steps:
+      - name: Only promote the repository staging branch
+        if: github.event_name == 'pull_request' && (github.head_ref != 'staging' || github.event.pull_request.head.repo.id != github.event.repository.id)
+        run: exit 1
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # An open release PR updates immediately when staging advances, before its CI finishes.
+      - name: Wait for the staging push checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          run=$(gh run list --workflow ci-cd.yml --branch staging --event push --commit "$STAGING_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -n "$run" ]]; then gh run watch "$run" --exit-status --interval 20; fi
+      - run: node scripts/verify-staging.mjs release
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   quality:
     name: Lint, typecheck, and test
