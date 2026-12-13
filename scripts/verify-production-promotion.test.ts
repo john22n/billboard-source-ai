@@ -51,8 +51,11 @@ function fixture() {
     GITHUB_WORKFLOW_REF: `${repository.full_name}/.github/workflows/promote-production-schema.yml@refs/heads/main`,
     // workflow_run's own SHA is not the release SHA.
     GITHUB_SHA: 'b'.repeat(40),
+    GITHUB_ACTOR: 'initiator',
+    GITHUB_RUN_ID: '789',
+    GITHUB_RUN_ATTEMPT: '1',
     GH_TOKEN: 'synthetic-token',
-    PROD_MIGRATIONS_ENABLED: 'true',
+    PROD_MIGRATIONS_ENABLED: '',
   }
   const event = { repository, workflow_run: { ...run } }
   const responses: Record<string, unknown> = {
@@ -220,18 +223,24 @@ test('approved workflow_run CLI validates release evidence and checkout before a
       `const responses = ${JSON.stringify(f.responses).replaceAll(sha, release)};
 globalThis.fetch = async (url) => {
  const key = url.replace('https://api.github.com/repos/john22n/billboard-source-ai', '');
+ if (key === '/actions/runs/789/approvals') return Response.json(JSON.parse(process.env.TEST_REVIEWS));
  if (!(key in responses)) throw new Error('Unexpected network request');
  return new Response(JSON.stringify(responses[key]), {status: 200});
 };`,
     )
-    const approval = {
+    const evidence = {
       releaseCommit: release,
-      approvedBy: 'fixture-reviewer',
       backupReference: 'fixture-backup',
       restoreEvidence: 'fixture-restore',
       rollbackPlan: 'fixture-rollback',
     }
-    const invoke = (evidence: unknown, verifyOnly = true) =>
+    const approval = {
+      user: { login: 'fixture-reviewer' },
+      state: 'approved',
+      environments: [{ name: 'cloud-sql-production' }],
+      comment: JSON.stringify(evidence),
+    }
+    const invoke = (reviews: unknown[], verifyOnly = true) =>
       spawnSync(
         process.execPath,
         [
@@ -250,8 +259,7 @@ globalThis.fetch = async (url) => {
             HOME: dir,
             ...f.env,
             GITHUB_EVENT_PATH: eventPath,
-            PROD_SCHEMA_APPROVAL:
-              evidence === undefined ? '' : JSON.stringify(evidence),
+            TEST_REVIEWS: JSON.stringify(reviews),
             GOOGLE_APPLICATION_CREDENTIALS: join(
               dir,
               'authentication-boundary.json',
@@ -259,24 +267,41 @@ globalThis.fetch = async (url) => {
           },
         },
       )
-    const admitted = invoke(approval)
+    const admitted = invoke([approval])
     expect(admitted.stderr).toBe('')
     expect(admitted.status).toBe(0)
-    for (const evidence of [
-      undefined,
-      {},
-      { ...approval, releaseCommit: 'e'.repeat(40) },
+    for (const reviews of [
+      [],
+      [approval, approval],
+      [{ ...approval, state: 'rejected' }],
+      [{ ...approval, user: { login: 'Initiator' } }],
+      [{ ...approval, environments: [{ name: 'dev' }] }],
+      [{ ...approval, comment: 'approved' }],
+      [{ ...approval, comment: '{}' }],
+      [
+        {
+          ...approval,
+          comment: JSON.stringify({
+            ...evidence,
+            releaseCommit: 'e'.repeat(40),
+          }),
+        },
+      ],
     ]) {
-      const rejected = invoke(evidence)
+      const rejected = invoke(reviews)
       expect(rejected.status).not.toBe(0)
       expect(rejected.stderr).toMatch(/approval/i)
       expect(rejected.stderr).not.toContain('authentication-boundary')
     }
-    const authentication = invoke(approval, false)
+    f.env.GITHUB_RUN_ATTEMPT = '2'
+    expect(invoke([approval]).stderr).toMatch(/approval/i)
+    f.env.GITHUB_RUN_ATTEMPT = '1'
+    f.env.PROD_MIGRATIONS_ENABLED = 'true'
+    const authentication = invoke([approval], false)
     expect(authentication.status).not.toBe(0)
     expect(authentication.stderr).toContain('authentication-boundary.json')
     writeFileSync(join(cwd, 'unreviewed.txt'), 'unreviewed')
-    expect(invoke(approval).stderr).toContain('clean reviewed checkout')
+    expect(invoke([approval]).stderr).toContain('clean reviewed checkout')
     git('add', 'unreviewed.txt')
     git(
       '-c',
@@ -287,7 +312,7 @@ globalThis.fetch = async (url) => {
       '-m',
       'Different checkout',
     )
-    expect(invoke(approval).stderr).toContain('Checkout differs')
+    expect(invoke([approval]).stderr).toContain('Checkout differs')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
