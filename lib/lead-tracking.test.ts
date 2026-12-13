@@ -230,7 +230,10 @@ it.skipIf(!enabled)(
       isComplete: true,
       value: '0',
     })
-    expect(result.history).toHaveLength(4)
+    expect(result.history.slice(3)).toMatchObject([
+      { kind: 'status' },
+      { kind: 'value', previous: { value: '1250.5' }, current: { value: '0' } },
+    ])
     expect(result.history[2].current.assigneeEmail).toBe('first@example.test')
 
     // Same stage name/ID in a different pipeline must not count as Complete.
@@ -246,7 +249,52 @@ it.skipIf(!enabled)(
       Response.json({ error: { message: 'Unavailable' } }),
     )
     await expect(refreshTrackedLead(101)).rejects.toThrow()
-    expect((await readTrackedLead(101)).history).toHaveLength(5)
+    expect((await readTrackedLead(101)).history).toHaveLength(6)
+  },
+)
+
+it.skipIf(!enabled)(
+  'records amount and currency changes independently without counting formatting or retries',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (101, now())',
+    )
+    const observe = async (
+      amount: string | number | null,
+      currency = 'USD',
+    ) => {
+      const result = {
+        id: 101,
+        rev: 'test',
+        status: 0,
+        milestone: null,
+        stageset: null,
+        assignee: null,
+        sources: [],
+        value: amount === null ? null : { amount, currency },
+      }
+      vi.stubGlobal('fetch', async () => Response.json({ result }))
+      await refreshTrackedLead(101)
+    }
+    await observe(null)
+    await observe(0)
+    await observe('0.00')
+    await observe('12.30')
+    await observe(12.3, 'CAD')
+    await observe(null)
+    await observe(null)
+    const { history } = await readTrackedLead(101)
+    expect(history).toMatchObject([
+      { kind: 'baseline', current: { value: null } },
+      { kind: 'value', previous: { value: null }, current: { value: '0' } },
+      { kind: 'value', current: { value: '12.30', currency: 'USD' } },
+      { kind: 'value', current: { value: '12.3', currency: 'CAD' } },
+      {
+        kind: 'value',
+        previous: { currency: 'CAD' },
+        current: { value: null, currency: null },
+      },
+    ])
   },
 )
 
