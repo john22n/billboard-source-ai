@@ -194,7 +194,7 @@ function transcriptFixture() {
 
 const sampleTranscript =
   'Client: Budget is $8,500.\nRep: I will send three locations.\nClient: Email the signed agreement to María.'
-const submitTranscript = (transcript = sampleTranscript) =>
+const submitTranscript = (transcript = sampleTranscript, intake = {}) =>
   POST(
     new NextRequest('http://localhost/api/nutshell/create-lead', {
       method: 'POST',
@@ -204,9 +204,104 @@ const submitTranscript = (transcript = sampleTranscript) =>
         phone: '3035550100',
         email: 'client@example.test',
         transcript,
+        ...intake,
       }),
     }),
   )
+
+const denver = {
+  id: '54382cb9-e289-4d9b-8f50-ab5fe439c972',
+  primary: true,
+  city: 'Denver',
+  state: 'CO',
+  area: '',
+  requestedAt: '2026-12-03T09:45:00Z',
+  status: 'pending',
+}
+
+test('saves the original intake and unpriced target without copying private evidence', async () => {
+  transcriptFixture()
+  const response = await submitTranscript(sampleTranscript, {
+    targetCity: 'Denver',
+    state: 'CO',
+    businessName: 'Dentistry',
+    typeName: 'Est. B2C',
+    campaignLength: ['3 months', '6 months'],
+    budget: '$2,000 - $3,000 per month',
+    ballpark: '$0',
+    hasMediaExperience: false,
+    notes: 'private details',
+    createdByUserId: 'other',
+    marketInquiries: [denver],
+  })
+  expect(response.status).toBe(200)
+  const { rows } = await pool.query(`SELECT created_by_user_id, intake, inquiry
+    FROM nutshell_leads l JOIN lead_market_inquiries m ON m.lead_id=l.id
+    WHERE nutshell_lead_id=42`)
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({
+    created_by_user_id: 'rep',
+    inquiry: denver,
+    intake: {
+      version: 1,
+      industry: 'Dentistry',
+      advertiserType: 'Est. B2C',
+      duration: '3 months, 6 months',
+      otherAdvertising: 'false',
+      budget: {
+        text: '$2,000 - $3,000 per month',
+        low: '2000',
+        high: '3000',
+        period: 'month',
+      },
+      rateEstimate: { text: '$0', low: '0', high: '0' },
+    },
+  })
+  expect(JSON.stringify(rows)).not.toMatch(
+    /private details|client@example|3035550100|Alpine Dental|María/,
+  )
+  expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toMatch(
+    /private details|client@example|3035550100|María/,
+  )
+})
+
+test.each(
+  [
+    [denver, denver],
+    [{ ...denver, city: 'Pueblo' }],
+    [{ ...denver, status: 'available', receipt: 'forged' }],
+    [{ ...denver, pricing: { low: '1' } }],
+  ].map((marketInquiries) => ({ marketInquiries })),
+)(
+  'rejects invalid inquiry data before any CRM request: %j',
+  async ({ marketInquiries }) => {
+    transcriptFixture()
+    const response = await submitTranscript('', {
+      targetCity: 'Denver',
+      state: 'CO',
+      marketInquiries,
+    })
+    expect(response.status).toBe(400)
+    expect(fetch).not.toHaveBeenCalled()
+  },
+)
+
+test('does not retry a lead creation with an uncertain outcome', async () => {
+  transcriptFixture()
+  const rpc = globalThis.fetch
+  let attempts = 0
+  vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (JSON.parse(String(init?.body)).method === 'newLead') {
+      attempts++
+      throw new Error('lost response')
+    }
+    return rpc(url, init)
+  })
+  const response = await submitTranscript()
+  expect(attempts).toBe(1)
+  expect(response.status).toBe(502)
+  expect((await response.json()).error).toMatch(/check nutshell/i)
+})
 
 const savedEvidence = () =>
   createAttachmentCapture({
@@ -694,6 +789,7 @@ test('omits noteRecovery when initial local provenance persistence fails', async
     expect(body.leadId).toBe(42)
     expect(body.noteDelivery?.state).toBe('unknown')
     expect(body.noteRecovery).toBeUndefined()
+    expect(body.captureGap).toBe(true)
   } finally {
     actor.dbUnavailable = false
   }
