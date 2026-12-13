@@ -40,6 +40,156 @@ const approval = {
   keyRecoveryRotation: 'https://example.test/keys',
 }
 const comparisonPath = '../app/api/nutshell/lead-tracking/comparison/route'
+async function seedOutcome(
+  id: number,
+  status: string,
+  complete: boolean,
+  value: string | null = null,
+  currency: string | null = null,
+) {
+  await pool.query(
+    "INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES ($1, 'baseline', $2, '2026-12-01T12:00:00Z')",
+    [
+      id,
+      JSON.stringify({
+        rev: 'baseline',
+        description: null,
+        stageId: complete ? 19 : 18,
+        stageName: null,
+        pipelineId: 7,
+        pipelineName: null,
+        status,
+        isComplete: complete,
+        completePipelineId: 7,
+        completeStageId: 19,
+        assigneeId: null,
+        assigneeEmail: null,
+        value,
+        currency,
+        sourceIds: [],
+        createdAt: null,
+        closedAt: null,
+      }),
+    ],
+  )
+}
+
+it.runIf(enabled)(
+  'shows admins the baseline, latest observed close and current lead value without using a closed baseline as a transition',
+  async () => {
+    const { GET } =
+      await import('../app/api/nutshell/lead-tracking/[id]/analysis/route')
+    const read = (id: string) =>
+      GET(new Request('http://example.test/analysis'), {
+        params: Promise.resolve({ id }),
+      })
+    await seedOutcome(101, 'won', true, '118.55', 'USD')
+    await seedOutcome(102, 'lost', false, '50', 'CAD')
+    await pool.query(`INSERT INTO lead_tracking_history (lead_id,kind,current,observed_at)
+    SELECT lead_id,'baseline',snapshot,'2026-11-01' FROM lead_tracking_state;
+    INSERT INTO lead_tracking_history (lead_id,kind,previous,current,observed_at)
+    SELECT lead_id,'status',snapshot || '{"status":"won"}',snapshot || '{"status":"open","value":"99"}','2026-11-02' FROM lead_tracking_state WHERE lead_id=101;
+    INSERT INTO lead_tracking_history (lead_id,kind,previous,current,observed_at)
+    SELECT lead_id,'status',snapshot || '{"status":"open"}',snapshot || '{"value":"110.25"}','2026-11-03' FROM lead_tracking_state WHERE lead_id=101`)
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
+    session.role = 'user'
+    expect((await read('101')).status).toBe(403)
+    session.role = 'admin'
+    const response = await read('101')
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect((await response.json()).leadValue).toMatchObject({
+      initial: {
+        amount: '118.55',
+        currency: 'USD',
+        observedAt: '2026-11-01T00:00:00.000Z',
+      },
+      atClose: {
+        amount: '110.25',
+        currency: 'USD',
+        observedAt: '2026-11-03T00:00:00.000Z',
+        status: 'won',
+      },
+      current: {
+        amount: '118.55',
+        currency: 'USD',
+        observedAt: '2026-12-01T12:00:00.000Z',
+      },
+    })
+    expect((await (await read('102')).json()).leadValue.atClose).toBeNull()
+    vi.unstubAllEnvs()
+  },
+)
+
+it.runIf(enabled)(
+  'summarizes unique in-window lead values by currency, including zero and disclosing missing amounts',
+  async () => {
+    const { POST } = await import(comparisonPath)
+    vi.stubEnv('LEAD_EVIDENCE_ANALYSIS_APPROVAL', JSON.stringify(approval))
+    session.role = 'admin'
+    await seedOutcome(101, 'won', true, '0', 'USD')
+    await seedOutcome(102, 'won', false, '0.10', 'USD')
+    await seedOutcome(103, 'won', false, '0.20', 'USD')
+    await seedOutcome(104, 'won', false, '100', 'CAD')
+    await seedOutcome(105, 'won', false)
+    await seedOutcome(106, 'won', false, '100.01', 'USD')
+    const compare = async (leadIds: number[]) =>
+      (
+        await POST(
+          new Request('http://example.test/comparison', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              leadIds,
+              question: 'Lead values?',
+              selectionKind: 'cohort',
+              selectionRules: 'All synthetic leads',
+              gapPolicy: 'disclose',
+              observationWindow: {
+                start: '2026-12-01T12:00:00Z',
+                end: '2026-12-02T00:00:00Z',
+              },
+            }),
+          }),
+        )
+      ).json()
+    const report = await compare([101, 102, 103, 104, 105, 106, 106])
+    expect(report.groups[0].leadValue).toEqual({
+      unknown: 1,
+      byCurrency: [
+        {
+          currency: 'CAD',
+          leads: 1,
+          total: '100',
+          average: '100',
+          median: '100',
+          minimum: '100',
+          maximum: '100',
+        },
+        {
+          currency: 'USD',
+          leads: 4,
+          total: '100.31',
+          average: '25.08',
+          median: '0.15',
+          minimum: '0',
+          maximum: '100.01',
+        },
+      ],
+    })
+    expect(report.leads[0].leadValue).toMatchObject({
+      amount: '0',
+      currency: 'USD',
+    })
+    expect(report.leads[4].leadValue).toBeNull()
+    const odd = await compare([101, 102, 103])
+    expect(odd.groups[0].leadValue.byCurrency[0]).toMatchObject({
+      median: '0.1',
+      total: '0.3',
+    })
+    vi.unstubAllEnvs()
+  },
+)
+
 it.runIf(enabled)(
   'compares unique selected leads with independent outcomes, coverage and explicit exclusions through the admin boundary',
   async () => {
@@ -71,39 +221,11 @@ it.runIf(enabled)(
       expect((await POST(request())).status).toBe(403)
     }
     session.role = 'admin'
-    for (const [id, status, complete] of [
-      [101, 'won', true],
-      [102, 'won', false],
-      [103, 'lost', true],
-      [104, 'cancelled', false],
-      [105, 'pending', false],
-    ]) {
-      await pool.query(
-        "INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at) VALUES ($1, 'baseline', $2, '2026-12-01T12:00:00Z')",
-        [
-          id,
-          JSON.stringify({
-            rev: 'baseline',
-            description: null,
-            stageId: complete ? 19 : 18,
-            stageName: null,
-            pipelineId: 7,
-            pipelineName: null,
-            status,
-            isComplete: complete,
-            completePipelineId: 7,
-            completeStageId: 19,
-            assigneeId: null,
-            assigneeEmail: null,
-            value: null,
-            currency: null,
-            sourceIds: [],
-            createdAt: null,
-            closedAt: null,
-          }),
-        ],
-      )
-    }
+    await seedOutcome(101, 'won', true, '250.10', 'USD')
+    await seedOutcome(102, 'won', false, '600', 'USD')
+    await seedOutcome(103, 'lost', true, '300', 'USD')
+    await seedOutcome(104, 'cancelled', false)
+    await seedOutcome(105, 'pending', false)
     await pool.query(`INSERT INTO lead_tracking_history (lead_id, kind, previous, current, observed_at)
       SELECT lead_id, 'baseline', NULL, snapshot, synced_at FROM lead_tracking_state;
       INSERT INTO lead_tracking_history (lead_id, kind, previous, current, observed_at)
@@ -400,6 +522,30 @@ it.runIf(enabled)(
     )
     const rich = await (await POST(request())).json()
     expect(rich.groups[0].leads).toBe(2)
+    for (const [dimension, state] of [
+      ['starting_condition.budget', 'documented'],
+      ['customer_obstacle.obstacle', 'documented'],
+      ['salesperson_action.action', 'documented'],
+      ['customer_response.response', 'rejects'],
+      ['constraint.resolution', 'explicitly_unresolved'],
+      ['milestone.payment', 'reported'],
+    ]) {
+      expect(rich.groups[0].valueByDimension[dimension]).toContainEqual(
+        expect.objectContaining({
+          state,
+          leadValue: {
+            unknown: 0,
+            byCurrency: [
+              expect.objectContaining({
+                currency: 'USD',
+                leads: 1,
+                total: '250.1',
+              }),
+            ],
+          },
+        }),
+      )
+    }
     expect(rich.groups[0].coverage.categories.emails).toMatchObject({
       leadsWithRetainedSources: 1,
       leadsWithMissingSources: 0,
@@ -479,6 +625,8 @@ it.runIf(enabled)(
       )
     ).json()
     expect(bounded.groups[4].leads).toBe(1)
+    expect(bounded.groups[4].leadValue).toEqual({ unknown: 1, byCurrency: [] })
+    expect(bounded.leads[0].leadValue).toBeNull()
     expect(bounded.groups[4].complete.unknown).toBe(1)
     expect(bounded.groups[4].dimensions['customer_response.response']).toEqual([
       { state: 'rejects', phase: 'pre_close', window: 'within', leads: 1 },
@@ -596,6 +744,9 @@ it.runIf(enabled)(
       excluded: 7,
     })
     expect(selectivelyExcluded.groups[0].leadIds).toEqual([102])
+    expect(selectivelyExcluded.groups[0].leadValue.byCurrency[0].total).toBe(
+      '600',
+    )
     expect(
       selectivelyExcluded.groups[0].dimensions['constraint.resolution'],
     ).toEqual([
