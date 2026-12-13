@@ -110,7 +110,7 @@ export const FieldInput = memo(function FieldInput({
 
   return (
     <Input
-      aria-label="Lead form field"
+      aria-label={field === 'budget' ? 'Caller budget' : 'Lead form field'}
       value={value ?? ''}
       onChange={handleChange}
       placeholder={placeholder}
@@ -1002,7 +1002,7 @@ export const BallparkInput = memo(function BallparkInput({
 
   return (
     <Input
-      aria-label="Ballpark budget"
+      aria-label="Ballpark rate estimate"
       value={ballpark}
       onChange={handleChange}
       placeholder="Manual entry"

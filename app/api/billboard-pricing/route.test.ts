@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server'
 import { expect, it, vi } from 'vitest'
+import { verifyMarketReceipt } from '@/lib/market-receipt'
 import { POST } from './route'
 
 const { session, row } = vi.hoisted(() => ({
@@ -31,7 +32,7 @@ vi.mock('@/lib/dal', () => ({
   logOpenAITokenUsage: vi.fn(),
 }))
 vi.mock('@/db', () => ({
-  getDb: () => ({ execute: async () => ({ rows: [row] }) }),
+  getDb: () => ({ execute: async () => ({ rows: row.id ? [row] : [] }) }),
 }))
 vi.mock('ai', () => ({ generateText: async () => ({ text: 'Dallas, TX' }) }))
 vi.mock('openai', () => ({
@@ -63,6 +64,7 @@ it('binds displayed tiers to this inquiry and session, independent of later cata
   expect(pricing).toMatchObject({
     locationId: 18,
     target: 'Dallas, TX',
+    matchPrecision: 'city_state',
     market: 'DFW',
     source: 'general',
     ranges: [
@@ -92,8 +94,6 @@ it('binds displayed tiers to this inquiry and session, independent of later cata
     source: 'four_week',
     ranges: [{ text: '$30 - $40', period: 'four_week' }],
   })
-  const modulePath = '../../../lib/market-receipt'
-  const { verifyMarketReceipt } = await import(modulePath)
   expect(await verifyMarketReceipt(session, inquiry, receipt)).toEqual(pricing)
   expect(await verifyMarketReceipt(session, inquiry, receipt + 'x')).toBeNull()
   expect(
@@ -108,4 +108,16 @@ it('binds displayed tiers to this inquiry and session, independent of later cata
   ).toBeNull()
   session.sessionStartedAt++
   expect(await verifyMarketReceipt(session, inquiry, receipt)).toBeNull()
+  row.city = 'Fort Worth'
+  expect((await lookup()).pricing.matchPrecision).toBe('broader')
+  row.id = 0
+  const missing = await lookup()
+  expect(
+    await verifyMarketReceipt(session, inquiry, missing.receipt),
+  ).toMatchObject({
+    matchPrecision: 'none',
+    locationId: null,
+    source: 'unavailable',
+    ranges: [],
+  })
 })

@@ -34,6 +34,7 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
 }))
 vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
+    startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
@@ -59,7 +60,10 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
   }),
 }))
 vi.mock('@/hooks/useBillboardFormExtraction', () => ({
-  useBillboardFormExtraction: () => ({ cleanup: mocks.cleanup }),
+  useBillboardFormExtraction: () => ({
+    cleanup: mocks.cleanup,
+    reset: vi.fn(),
+  }),
 }))
 vi.mock('@/hooks/useAutoLogout', () => ({ useAutoLogout: vi.fn() }))
 vi.mock('@/hooks/useMockupSession', () => ({ useMockupSession: vi.fn() }))
@@ -115,9 +119,13 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
   const toast = vi
     .spyOn(toasts, 'showSuccessToast')
     .mockImplementation(() => undefined)
+  const warning = vi
+    .spyOn(toasts, 'showErrorToast')
+    .mockImplementation(() => undefined)
   const store = useFormStore.getState()
   store.reset()
-  store.updateFromAI({ targetCity: 'Denver', state: 'CO', ...{ budget: '$0' } })
+  store.updateFromAI({ targetCity: 'Denver', state: 'CO' })
+  store.updateField('budget', '$0')
   useDashboardStore.getState().setActiveTab('form')
   const root = createRoot(
     document.body.appendChild(document.createElement('div')),
@@ -201,16 +209,39 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
     })
     expect(body(4).marketInquiries[1]).not.toHaveProperty('receipt')
     expect(toast).toHaveBeenCalledWith(
-      expect.stringMatching(/local.*do not resubmit/i),
+      expect.stringMatching(/Lead created\. Local.*do not resubmit/i),
     )
     expect(useFormStore.getState().additionalMarkets).toHaveLength(0)
     await tick()
     expect(fetcher).toHaveBeenCalledTimes(5)
+    const late = Promise.withResolvers<Response>()
+    fetcher
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+    await act(async () => store.updateField('targetArea', 'Aspen'))
+    await tick()
+    await act(async () =>
+      mocks.start.mock.lastCall![0]({ parameters: { CallSid: 'new' } }),
+    )
+    await act(async () => store.updateField('targetArea', 'Aspen'))
+    await act(async () => late.resolve(quote('old-call', '$8 - $9')))
+    await act(async () => submit.click())
+    const [current] = body(7).marketInquiries
+    expect(current).toMatchObject({ area: 'Aspen', status: 'unpriced' })
+    expect(current.id).not.toBe(body(5).inquiry.id)
+    expect(body(7)).not.toHaveProperty('budget')
+    fetcher.mockRejectedValueOnce(new Error('response lost'))
+    await act(async () => submit.click())
+    expect(warning).toHaveBeenLastCalledWith(
+      expect.stringMatching(/check Nutshell before resubmitting/i),
+    )
   } finally {
     await act(async () => root.unmount())
     document.body.replaceChildren()
     store.reset()
     toast.mockRestore()
+    warning.mockRestore()
     vi.useRealTimers()
     vi.unstubAllGlobals()
   }
