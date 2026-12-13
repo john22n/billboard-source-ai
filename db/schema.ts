@@ -272,6 +272,7 @@ export interface LeadOutcomeSnapshot {
   // CRM user/team identity, never a local creator or notification recipient ID.
   assigneeId: `Users:${number}` | `Teams:${number}` | null
   assigneeEmail: string | null
+  budget?: LeadIntake['budget']
   value: string | null
   currency: string | null
   sourceIds: number[]

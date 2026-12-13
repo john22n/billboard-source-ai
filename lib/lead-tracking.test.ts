@@ -320,7 +320,7 @@ async function observe(
   amount: string | null = null,
   currency = 'USD',
   pipeline = 7,
-  budget?: string | number,
+  budget?: string | number | { amount: string; currency: string },
 ) {
   vi.setSystemTime(new Date(at))
   try {
@@ -355,7 +355,10 @@ it.skipIf(!enabled)(
     )
     await observe(101, created, 0, 1)
     const later = '2026-01-01T02:00:00Z'
-    await observe(101, later, 0, 1, null, 'USD', 7, '$2,000')
+    await observe(101, later, 0, 1, null, 'USD', 7, {
+      amount: '2000.50',
+      currency: 'EUR',
+    })
     await observe(101, deadline, 0, 1, null, 'USD', 7, 0)
     expect((await report(created))[0]).toMatchObject({
       nutshell_budget: null,
@@ -363,7 +366,7 @@ it.skipIf(!enabled)(
       budget_signal: { text: '$900' },
     })
     expect((await report(later))[0]).toMatchObject({
-      nutshell_budget: { low: '2000' },
+      nutshell_budget: { low: '2000.50', currency: 'EUR' },
       budget_signal_source: 'nutshell',
       latest_amount: null,
     })

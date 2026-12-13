@@ -11,10 +11,27 @@ import {
   type SalesStatus,
 } from '@/db/schema'
 import { serverConfig } from './config'
+import { money } from './lead-money'
 import { nutshellRequest } from './nutshell'
 
 const id = z.coerce.number().int().positive().max(2147483647)
 const entity = z.object({ id, name: z.string() })
+const amountText = z
+  .union([z.string().trim().max(500), z.number().finite()])
+  .transform(String)
+const crmBudget = z
+  .union([
+    amountText.transform(money),
+    z
+      .object({ amount: amountText, currency: z.string().regex(/^[A-Z]{3}$/) })
+      .transform(({ amount, currency }) => ({
+        ...money(amount),
+        text: amount,
+        currency,
+      })),
+  ])
+  .transform((value) => (value?.low === undefined ? undefined : value))
+  .catch(undefined)
 const rpcLead = z.object({
   id,
   rev: z.string().min(1),
@@ -28,6 +45,7 @@ const rpcLead = z.object({
   ]),
   milestone: entity.nullable(),
   stageset: entity.nullable(),
+  customFields: z.object({ Budget: crmBudget }).optional().catch(undefined),
   assignee: z
     .object({
       id,
@@ -94,6 +112,7 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
       pipeline.id === complete.completePipelineId &&
       stage.id === complete.completeStageId,
     ...snapshotAssignee(lead.assignee),
+    budget: lead.customFields?.Budget,
     value: value.amount,
     currency: value.currency,
     sourceIds: lead.sources.map((source) => source.id),
@@ -135,6 +154,7 @@ function changeKinds(
   // Compare as decimals, not JS floats or differently formatted strings.
   return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
     OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
+    OR ${JSON.stringify(before.budget ?? null)}::jsonb IS DISTINCT FROM ${JSON.stringify(current.budget ?? null)}::jsonb
     THEN ARRAY['value'] ELSE ARRAY[]::text[] END`
 }
 

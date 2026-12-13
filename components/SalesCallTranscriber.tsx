@@ -77,7 +77,6 @@ function buildNutshellPayload(
     state: formData.state?.trim() ?? '',
     targetArea: formData.targetArea?.trim() ?? '',
     marketInquiries: useFormStore.getState().getMarketInquiries(),
-    budget: formData.budget || undefined,
     startMonth: valueOrEmpty(formData.startMonth),
     campaignLength: valueOrEmpty(formData.campaignLength),
     boardType: valueOrEmpty(formData.boardType),
@@ -101,7 +100,6 @@ type NutshellResult = {
   error?: string
   missingFields?: unknown
   leadId?: number
-  captureGap?: boolean
   imageAttachmentFailed?: boolean
   imageAttachmentReceipt?: string
 }
@@ -113,18 +111,6 @@ type NutshellResponseActions = {
   clearAll: () => void
 }
 
-function leadCreatedMessage(result: NutshellResult) {
-  let message = 'Lead created.'
-  if (result.imageAttachmentFailed)
-    message +=
-      ' One or more images could not be attached. Retry or download them from Creative Studio.'
-  if (result.captureGap)
-    message += ` Local intake could not be saved for Nutshell API ID ${result.leadId}. Contact support.`
-  if (result.imageAttachmentFailed || result.captureGap)
-    message += ' Do not resubmit the Lead Form.'
-  return message
-}
-
 function handleNutshellResponse(
   response: Response,
   result: NutshellResult,
@@ -132,7 +118,9 @@ function handleNutshellResponse(
 ) {
   if (response.ok) {
     actions.updateSubmissionStatus('success')
-    const message = leadCreatedMessage(result)
+    const message = result.imageAttachmentFailed
+      ? 'Lead created; one or more images could not be attached. Retry or download them from Creative Studio. Do not resubmit the Lead Form.'
+      : 'Lead created'
     actions.updateSubmissionMessage(message)
     showSuccessToast(message)
     actions.clearAll()
@@ -1197,11 +1185,9 @@ function useNutshellSubmission(
       })
       if (response.ok && stillCurrent) onSuccess()
     } catch {
-      const message =
-        'Lead creation could not be confirmed. Check Nutshell before resubmitting.'
       setNutshellStatus('error')
-      setNutshellMessage(message)
-      showErrorToast(message)
+      setNutshellMessage('Connection failed')
+      showErrorToast('Connection to Nutshell failed')
     } finally {
       setIsSubmittingNutshell(false)
     }

@@ -6,6 +6,7 @@ import {
   type MarketInquiry,
 } from './lead-intake'
 import { verifyMarketReceipt } from './market-receipt'
+import { money, spokenBudget } from './lead-money'
 
 const location = z.string().trim().max(256)
 const area = z.string().trim().max(2000)
@@ -55,52 +56,11 @@ const submission = z.object({
   sendOver: z.array(z.string().trim().max(100)).max(20).nullish(),
   budget: field,
   ballpark: field,
+  transcript: z.string().nullish(),
 })
 
-function moneyScope(period: string, scope: string) {
-  if (scope === 'per market') return 'market'
-  if (scope === 'total' || period === 'campaign') return 'campaign'
-}
-
-function minorUnits(amount: string) {
-  const [whole, fraction = ''] = amount.split('.')
-  return BigInt(whole + fraction.padEnd(2, '0'))
-}
-
-// Preserve ambiguous free text without making up a comparable amount or period.
-function money(text?: string) {
-  if (!text) return undefined
-  const match =
-    /^(USD\s*|\$)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:\s*(?:-|–|to)\s*\$?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?)?(?:\s*(?:per\s+|\/\s*)?(month|monthly|4[- ]weeks?|campaign))?(?:\s+(per market|total))?$/i.exec(
-      text,
-    )
-  if (!match) return { text }
-  const [
-    ,
-    unit,
-    first,
-    cents = '',
-    last,
-    lastCents = '',
-    period = '',
-    scope = '',
-  ] = match
-  const low = first.replaceAll(',', '') + cents
-  const high = last ? last.replaceAll(',', '') + lastCents : low
-  if (minorUnits(low) > minorUnits(high)) return { text }
-  return {
-    text,
-    low,
-    high,
-    currency: unit ? 'USD' : undefined,
-    period: period.startsWith('4')
-      ? 'four_week'
-      : period.toLowerCase().replace('monthly', 'month') || undefined,
-    scope: moneyScope(period.toLowerCase(), scope.toLowerCase()),
-  }
-}
-
 function originalIntake(data: z.infer<typeof submission>): LeadIntake {
+  const budget = money(data.budget) ?? spokenBudget(data.transcript)
   const duration = Array.isArray(data.campaignLength)
     ? data.campaignLength.join(', ')
     : data.campaignLength
@@ -120,7 +80,12 @@ function originalIntake(data: z.infer<typeof submission>): LeadIntake {
     boardQuantity: data.boardQuantity,
     decisionMaker: data.decisionMaker,
     promisedDeliverables: data.sendOver ?? undefined,
-    budget: money(data.budget),
+    budget,
+    budgetSource: data.budget
+      ? 'submitted'
+      : budget
+        ? 'conversation'
+        : undefined,
     rateEstimate: money(data.ballpark),
   }
 }

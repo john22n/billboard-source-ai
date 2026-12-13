@@ -52,6 +52,7 @@ WITH cohort AS (
   SELECT DISTINCT ON (lead_id) lead_id, observed_at AS last_observed_at,
          snapshot->>'status' AS status, (snapshot->>'isComplete')::boolean AS complete,
          qualified, (snapshot->>'value')::numeric AS latest_amount,
+         snapshot->'budget' AS nutshell_budget,
          snapshot->>'currency' AS latest_currency, snapshot->>'closedAt' AS crm_closed_at,
          snapshot->>'assigneeId' AS assignee_id
   FROM timeline ORDER BY lead_id, observed_at DESC, id DESC NULLS FIRST
@@ -63,6 +64,11 @@ WITH cohort AS (
   FROM timeline GROUP BY lead_id
 ), results AS (
   SELECT lead_id, c.created_at, c.creator_id, c.intake,
+         l.nutshell_budget,
+         coalesce(l.nutshell_budget, budget, c.intake->'rateEstimate') AS budget_signal,
+         CASE WHEN l.nutshell_budget IS NOT NULL THEN 'nutshell'
+              WHEN budget IS NOT NULL THEN coalesce(c.intake->>'budgetSource', 'submitted')
+              WHEN c.intake->'rateEstimate' IS NOT NULL THEN 'ballpark' END AS budget_signal_source,
          coalesce(m.market_count, 0) AS market_count, coalesce(m.priced_count, 0) AS priced_count,
          coalesce(m.inquiries, '[]') AS inquiries,
          CASE WHEN market_count = 1 AND priced_count = 1 AND budget->>'scope' = 'market'

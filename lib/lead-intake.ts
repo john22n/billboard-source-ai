@@ -25,6 +25,7 @@ export type LeadIntake = {
   boardQuantity?: string
   decisionMaker?: string
   promisedDeliverables?: string[]
+  budgetSource?: 'submitted' | 'conversation'
   budget?: MoneyRange & { scope?: string }
   rateEstimate?: MoneyRange & { scope?: string }
 }
