@@ -100,6 +100,36 @@ afterAll(async () => {
 })
 
 test.skipIf(!enabled)(
+  'upgrades verified leads from 0026 without inventing intake or resetting capture',
+  async () => {
+    for (const migration of migrations.slice(15, 27)) {
+      for (const sql of migration.sql) await client.query(sql)
+      await client.query(
+        'INSERT INTO drizzle.__drizzle_migrations(hash,created_at) VALUES ($1,$2)',
+        [migration.hash, migration.folderMillis],
+      )
+    }
+    const checkpoint = {
+      state: 'captured',
+      attempts: 2,
+      nextAttemptAt: '2026-12-01T12:00:00Z',
+    }
+    await client.query(
+      'UPDATE nutshell_leads SET platform_created_at=now(), transcript_capture=$1',
+      [checkpoint],
+    )
+    const { migrateProductionSchema } = await import(entry)
+    await migrateProductionSchema(client)
+    const leads = await client.query(
+      `SELECT intake, transcript_capture, (SELECT count(*)::int FROM lead_market_inquiries) AS inquiries FROM nutshell_leads WHERE platform_created_at IS NOT NULL`,
+    )
+    expect(leads.rows).toEqual([
+      { intake: null, transcript_capture: checkpoint, inquiries: 0 },
+    ])
+  },
+)
+
+test.skipIf(!enabled)(
   'upgrades a populated 0014 database, preserves leads, grants runtime access and safely reruns',
   async () => {
     const { migrateProductionSchema } = await import(entry)
@@ -126,7 +156,7 @@ test.skipIf(!enabled)(
           'SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations',
         )
       ).rows,
-    ).toEqual([{ count: 27 }])
+    ).toEqual([{ count: migrations.length }])
     expect(
       (
         await client.query(
