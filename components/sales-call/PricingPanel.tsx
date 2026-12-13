@@ -42,7 +42,6 @@ export function PricingPanel() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             inquiry: { id, city, state, area },
-            transcript: `The customer is interested in billboard advertising in ${currentLocation}.`,
           }),
         })
         if (!response.ok) throw new Error('Pricing request failed')

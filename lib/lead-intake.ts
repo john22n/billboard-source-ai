@@ -1,3 +1,4 @@
+import type { LeadIntent } from '@/types/lead-intake'
 import type { MarketPricing, MarketTarget } from './market-pricing'
 
 type MoneyRange = {
@@ -10,10 +11,10 @@ type MoneyRange = {
 
 export type LeadIntake = {
   version: 1
-  industry?: string
+  advertiserCategory?: string
   advertiserType?: string
   yearsInBusiness?: string
-  leadType?: string
+  leadIntent?: LeadIntent
   billboardExperience?: string
   otherAdvertising?: string
   campaignGoal?: string
@@ -28,9 +29,21 @@ export type LeadIntake = {
   rateEstimate?: MoneyRange & { scope?: string }
 }
 
+export const inquiryStatuses = [
+  'unpriced',
+  'pending',
+  'no_match',
+  'failed',
+  'available',
+] as const
+export type InquiryStatus = (typeof inquiryStatuses)[number]
+
 export type MarketInquiry = MarketTarget & {
   primary: boolean
   requestedAt: string
-  status: 'unpriced' | 'pending' | 'no_match' | 'failed' | 'available'
+  status: InquiryStatus
+  startMonth?: string
+  campaignLength?: string | string[]
+  boardType?: string
   pricing?: MarketPricing
 }

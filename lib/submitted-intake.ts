@@ -1,9 +1,25 @@
 import { z } from 'zod'
-import type { LeadIntake, MarketInquiry } from './lead-intake'
+import { LeadSentiment } from '@/types/sales-call'
+import {
+  inquiryStatuses,
+  type LeadIntake,
+  type MarketInquiry,
+} from './lead-intake'
 import { verifyMarketReceipt } from './market-receipt'
 
 const location = z.string().trim().max(256)
 const area = z.string().trim().max(2000)
+const field = z
+  .string()
+  .trim()
+  .max(500)
+  .nullish()
+  .transform((text) => text || undefined)
+const campaign = {
+  startMonth: field,
+  boardType: field,
+  campaignLength: z.union([field, z.array(z.string().trim().max(50)).max(15)]),
+}
 const inquiry = z
   .object({
     id: z.string().uuid(),
@@ -12,19 +28,14 @@ const inquiry = z
     state: location,
     area,
     requestedAt: z.string().datetime({ offset: true }),
-    status: z.enum(['unpriced', 'pending', 'failed', 'no_match', 'available']),
+    status: z.enum(inquiryStatuses),
+    ...campaign,
     receipt: z.string().min(1).max(16384).optional(),
   })
   .strict()
   .refine((row) => row.city || row.state || row.area)
 
 // Allowlist analytic fields. Never spread the submission, which includes contacts and transcripts.
-const field = z
-  .string()
-  .trim()
-  .max(500)
-  .nullish()
-  .transform((text) => text || undefined)
 const submission = z.object({
   targetCity: location.nullish().transform((value) => value ?? ''),
   state: location.nullish().transform((value) => value ?? ''),
@@ -33,14 +44,12 @@ const submission = z.object({
   businessName: field,
   typeName: field,
   yearsInBusiness: field,
-  leadType: field,
+  leadType: field.pipe(z.nativeEnum(LeadSentiment).optional()),
   billboardsBeforeYN: field,
   hasMediaExperience: z.union([z.boolean(), field]),
   billboardPurpose: field,
   targetAudience: field,
-  startMonth: field,
-  boardType: field,
-  campaignLength: z.union([field, z.array(z.string().trim().max(50)).max(15)]),
+  ...campaign,
   boardQuantity: field,
   decisionMaker: field,
   sendOver: z.array(z.string().trim().max(100)).max(20).nullish(),
@@ -97,10 +106,10 @@ function originalIntake(data: z.infer<typeof submission>): LeadIntake {
     : data.campaignLength
   return {
     version: 1,
-    industry: data.businessName,
+    advertiserCategory: data.businessName,
     advertiserType: data.typeName,
     yearsInBusiness: data.yearsInBusiness,
-    leadType: data.leadType,
+    leadIntent: data.leadType,
     billboardExperience: data.billboardsBeforeYN,
     otherAdvertising: data.hasMediaExperience?.toString(),
     campaignGoal: data.billboardPurpose,
@@ -168,6 +177,9 @@ export async function submittedIntake(input: unknown, session: Session) {
       state,
       area,
       primary: true,
+      startMonth: data.startMonth,
+      campaignLength: data.campaignLength,
+      boardType: data.boardType,
       requestedAt: new Date().toISOString(),
       status: 'unpriced',
     })

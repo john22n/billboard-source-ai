@@ -119,7 +119,7 @@ function leadCreatedMessage(result: NutshellResult) {
     message +=
       ' One or more images could not be attached. Retry or download them from Creative Studio.'
   if (result.captureGap)
-    message += ` Local intake could not be saved for Nutshell lead #${result.leadId}. Contact support.`
+    message += ` Local intake could not be saved for Nutshell API ID ${result.leadId}. Contact support.`
   if (result.imageAttachmentFailed || result.captureGap)
     message += ' Do not resubmit the Lead Form.'
   return message
@@ -932,11 +932,6 @@ function useCallerPhone(incomingCall: TwilioState['incomingCall']) {
     const from =
       customFrom || incomingCall?.parameters?.From || routedFrom || ''
     if (!from) return
-    console.log(
-      '📞 Captured caller phone:',
-      from,
-      customFrom ? '(custom param)' : '(parameters.From)',
-    )
     // The Twilio call object is external state; preserve the last captured number.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setCallerPhone(from)
@@ -1090,7 +1085,6 @@ function useTranscriptExtraction(
 
   useEffect(() => {
     if (!formData) return
-    console.log('🎯 Applying extracted data to form:', formData)
     updateFromAI(formData)
   }, [formData, extractionCount, updateFromAI])
   useEffect(() => {

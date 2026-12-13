@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { CallIntakeLead as BillboardFormData } from '@/types/lead-intake'
+import type { InquiryStatus, MarketInquiry } from '@/lib/lead-intake'
 import type { MarketPricing, MarketTarget } from '@/lib/market-pricing'
 
 // Re-export the type so other files can import from store
@@ -29,7 +30,7 @@ export interface MarketData {
 
 type Inquiry = MarketTarget & {
   requestedAt: string
-  status: 'unpriced' | 'pending' | 'available' | 'no_match' | 'failed'
+  status: InquiryStatus
   receipt?: string
   context?: string
   pricing?: MarketPricing
@@ -95,10 +96,9 @@ interface FormStore {
   primaryInquiry: Inquiry
   draftEpoch: number
   replaceInquiry: (previous: Inquiry, next: Inquiry) => void
-  getMarketInquiries: () => (MarketTarget &
-    Pick<Inquiry, 'status' | 'requestedAt' | 'receipt'> & {
-      primary: boolean
-    })[]
+  getMarketInquiries: () => (Omit<MarketInquiry, 'pricing'> & {
+    receipt?: string
+  })[]
 
   // ✅ Active indices
   activeContactIndex: number
@@ -389,10 +389,7 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       }
 
       // ✅ Skip if user has edited this field (user always wins)
-      if (userEditedFields.has(key)) {
-        console.log(`🔒 Skipping ${key}: user-edited`)
-        continue
-      }
+      if (userEditedFields.has(key)) continue
 
       // =========================================================================
       // PHONE FIELD SPECIAL HANDLING
@@ -422,21 +419,14 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       if (lockedFields.has(key)) {
         // Only update if caller provided DIFFERENT info (correction/expansion)
         if (isDifferentValue(currentValue, value)) {
-          console.log(
-            `🔄 Updating locked field ${key}: caller provided different info`,
-          )
-          console.log(`   Old: "${currentValue}" → New: "${value}"`)
           ;(newFields as Record<string, unknown>)[key] = value
           changed.add(key)
-        } else {
-          console.log(`⏭️ Skipping ${key}: same/similar value`)
         }
         continue
       }
 
       // ✅ Field is not locked - fill it if empty or different
       if (isEmptyValue(currentValue) || isDifferentValue(currentValue, value)) {
-        console.log(`✅ Filling ${key} with:`, value)
         ;(newFields as Record<string, unknown>)[key] = value
         changed.add(key)
         newLockedFields.add(key) // Lock the field after filling
@@ -444,15 +434,12 @@ export const useFormStore = create<FormStore>()((set, get) => ({
     }
 
     if (changed.size > 0) {
-      console.log(`📝 Updated ${changed.size} fields:`, Array.from(changed))
       set({
         fields: newFields,
         primaryInquiry: marketDraft(newFields, get().primaryInquiry),
         lockedFields: newLockedFields,
         recentlyChangedFields: changed,
       })
-    } else {
-      console.log('📝 No fields updated (all same values or user-edited)')
     }
   },
 
@@ -564,12 +551,15 @@ export const useFormStore = create<FormStore>()((set, get) => ({
     }),
 
   getMarketInquiries: () => {
-    const { primaryInquiry, additionalMarkets } = get()
-    return [primaryInquiry, ...additionalMarkets.map((m) => m.inquiry)]
-      .filter(hasTarget)
-      .map((m) => ({
+    const { fields, primaryInquiry, additionalMarkets } = get()
+    return [{ ...fields, inquiry: primaryInquiry }, ...additionalMarkets]
+      .filter(({ inquiry }) => hasTarget(inquiry))
+      .map(({ inquiry: m, startMonth, campaignLength, boardType }) => ({
         id: m.id,
         primary: m === primaryInquiry,
+        startMonth: startMonth || undefined,
+        campaignLength: campaignLength?.length ? campaignLength : undefined,
+        boardType: boardType || undefined,
         city: m.city,
         state: m.state,
         area: m.area,

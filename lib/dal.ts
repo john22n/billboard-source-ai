@@ -508,6 +508,16 @@ function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
   }
 }
 
+export async function hasSavedMarketInquiry(ids: string[]) {
+  const db = await getDb()
+  const [existing] = await db
+    .select({ id: leadMarketInquiries.id })
+    .from(leadMarketInquiries)
+    .where(inArray(leadMarketInquiries.id, ids))
+    .limit(1)
+  return Boolean(existing)
+}
+
 export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
   const db = await getDb()
   const now = new Date()

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
+import { hasSavedMarketInquiry } from '@/lib/dal'
 import { callTranscriptionOptions } from '@/lib/call-transcription'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
@@ -104,6 +105,16 @@ function validationError(data: NutshellLeadRequest) {
     : null
 }
 
+function apiId(value: unknown) {
+  if (
+    typeof value !== 'number' &&
+    !(typeof value === 'string' && /^\d+$/.test(value))
+  )
+    return null
+  const id = Number(value)
+  return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null
+}
+
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 }
@@ -169,9 +180,8 @@ async function findOrCreateAccount(
     account.url = [url.startsWith('http') ? url : `https://${url}`]
   }
   const result = await nutshellRequest('newAccount', { account }, credentials)
-  if (result.result?.id) return Number(result.result.id)
   if (result.error) console.error('Failed to create account')
-  return null
+  return apiId(result.result?.id)
 }
 
 function contactPayload(contact: ContactInfo, validEmail: string | null) {
@@ -245,9 +255,8 @@ async function findOrCreateContact(
     { contact: payload },
     credentials,
   )
-  if (result.result?.id) return Number(result.result.id)
   if (result.error) console.error('Failed to create contact')
-  return null
+  return apiId(result.result?.id)
 }
 
 async function resolveContacts(
@@ -448,9 +457,8 @@ async function resolveSource(credentials: string) {
     { name: 'Call (GPP2)' },
     credentials,
   )
-  if (result.result?.id) return Number(result.result.id)
   if (result.error) console.error('Failed to get/create source')
-  return null
+  return apiId(result.result?.id)
 }
 
 function buildLeadPayload(options: {
@@ -524,8 +532,8 @@ async function createLeadAndPersist(options: {
       { status: 400 },
     )
   }
-  const leadId = Number(result?.result?.id)
-  if (!Number.isInteger(leadId) || leadId < 1 || leadId > 2147483647) {
+  const leadId = apiId(result?.result?.id)
+  if (!leadId) {
     return NextResponse.json(
       {
         error:
@@ -586,6 +594,43 @@ async function createLeadAndPersist(options: {
   })
 }
 
+async function preflightIntake(
+  data: NutshellLeadRequest,
+  session: MockupSession,
+) {
+  const capture = await submittedIntake(data, session)
+  if (!capture)
+    return NextResponse.json(
+      {
+        error:
+          'Invalid intake or expired market pricing. Review the form and refresh pricing.',
+      },
+      { status: 400 },
+    )
+  // Catch sequential retries; the UUID constraint still guards racing local writes.
+  const ids = capture.inquiries.map(({ id }) => id)
+  if (!ids.length) return capture
+  try {
+    if (await hasSavedMarketInquiry(ids))
+      return NextResponse.json(
+        {
+          error:
+            'This market inquiry was already submitted. Check Nutshell before starting a new lead.',
+        },
+        { status: 409 },
+      )
+    return capture
+  } catch {
+    return NextResponse.json(
+      {
+        error:
+          'Could not check previous submissions. Nothing was sent to Nutshell. Try again later.',
+      },
+      { status: 503 },
+    )
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const session = await getSession()
@@ -595,15 +640,8 @@ export async function POST(req: NextRequest) {
     const data: NutshellLeadRequest = await req.json()
     const invalid = validationError(data)
     if (invalid) return invalid
-    const capture = await submittedIntake(data, session)
-    if (!capture)
-      return NextResponse.json(
-        {
-          error:
-            'Invalid intake or expired market pricing. Review the form and refresh pricing.',
-        },
-        { status: 400 },
-      )
+    const capture = await preflightIntake(data, session)
+    if (capture instanceof NextResponse) return capture
     data.transcript = omitTranscriptBoilerplate(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
