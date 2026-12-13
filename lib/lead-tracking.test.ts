@@ -320,6 +320,7 @@ async function observe(
   amount: string | null = null,
   currency = 'USD',
   pipeline = 7,
+  budget?: string | number,
 ) {
   vi.setSystemTime(new Date(at))
   try {
@@ -334,6 +335,7 @@ async function observe(
           assignee: null,
           description: 'private',
           sources: [],
+          customFields: { Budget: budget, Other: 'private' },
           value: amount === null ? null : { amount, currency },
         },
       }),
@@ -343,6 +345,38 @@ async function observe(
     vi.useRealTimers()
   }
 }
+
+it.skipIf(!enabled)(
+  'keeps later Nutshell budgets out of creation features and contract values',
+  async () => {
+    await pool.query(
+      `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,intake) VALUES (101,$1,$2)`,
+      [created, { version: 1, rateEstimate: { text: '$900' } }],
+    )
+    await observe(101, created, 0, 1)
+    const later = '2026-01-01T02:00:00Z'
+    await observe(101, later, 0, 1, null, 'USD', 7, '$2,000')
+    await observe(101, deadline, 0, 1, null, 'USD', 7, 0)
+    expect((await report(created))[0]).toMatchObject({
+      nutshell_budget: null,
+      budget_signal_source: 'ballpark',
+      budget_signal: { text: '$900' },
+    })
+    expect((await report(later))[0]).toMatchObject({
+      nutshell_budget: { low: '2000' },
+      budget_signal_source: 'nutshell',
+      latest_amount: null,
+    })
+    const [row] = await report(deadline)
+    expect(row).toMatchObject({
+      nutshell_budget: { low: '0' },
+      latest_amount: null,
+      budget_fit: null,
+    })
+    expect(row.intake).not.toHaveProperty('budget')
+    expect(JSON.stringify(row)).not.toContain('private')
+  },
+)
 
 it.skipIf(!enabled)(
   'reports one contract across inquiries and simultaneous changes, as of cutoff',

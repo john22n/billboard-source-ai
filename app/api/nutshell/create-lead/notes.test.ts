@@ -454,6 +454,32 @@ test.each([
   },
 )
 
+test('keeps a spoken budget separate from Ballpark without copying the conversation', async () => {
+  transcriptFixture()
+  await submitTranscript(
+    'Sales Rep: Budget is $9,000.\nCaller: Our budget is $2,500 per month. Email me at private@example.test.',
+    { ballpark: '$3,000' },
+  )
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).toMatchObject({
+    budgetSource: 'conversation',
+    budget: { text: '$2,500 per month', low: '2500', period: 'month' },
+    rateEstimate: { low: '3000' },
+  })
+  expect(JSON.stringify(rows)).not.toMatch(/private|9000|9,000/)
+})
+
+test('keeps Ballpark as an estimate when the caller gives no budget', async () => {
+  transcriptFixture()
+  await submitTranscript(
+    'Sales Rep: Is your budget $9,000?\nCaller: What does $4,000 get me?',
+    { ballpark: '$0' },
+  )
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).not.toHaveProperty('budget')
+  expect(rows[0].intake.rateEstimate.low).toBe('0')
+})
+
 test('preserves real speech beside boilerplate and legitimate advertising discussions', async () => {
   const source = transcriptFixture()
   const spoken = 'Caller: My budget is $8,500 for Denver.'

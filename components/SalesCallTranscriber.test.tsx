@@ -209,7 +209,7 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
   const store = useFormStore.getState()
   store.reset()
   store.updateFromAI({ targetCity: 'Denver', state: 'CO' })
-  store.updateField('budget', '$0')
+  store.setBallpark('$0')
   useDashboardStore.getState().setActiveTab('form')
   const root = createRoot(
     document.body.appendChild(document.createElement('div')),
@@ -266,8 +266,10 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
     const body = (index: number) =>
       JSON.parse(fetcher.mock.calls[index][1].body)
     expect(body(0)).not.toHaveProperty('transcript')
+    expect(document.body.textContent).not.toContain('Caller budget:')
+    expect(body(3)).not.toHaveProperty('budget')
     expect(body(3)).toMatchObject({
-      budget: '$0',
+      ballpark: '$0',
       marketInquiries: [
         {
           id: body(0).inquiry.id,
@@ -293,11 +295,7 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
       status: 'unpriced',
     })
     expect(body(4).marketInquiries[1]).not.toHaveProperty('receipt')
-    expect(toast).toHaveBeenCalledWith(
-      expect.stringMatching(
-        /Lead created\. Local.*Nutshell API ID 42.*do not resubmit/i,
-      ),
-    )
+    expect(toast).toHaveBeenCalledWith('Lead created')
     expect(useFormStore.getState().additionalMarkets).toHaveLength(0)
     await tick()
     expect(fetcher).toHaveBeenCalledTimes(5)
@@ -320,9 +318,7 @@ it('submits retained targets and receipts only, ignoring superseded lookups and 
     expect(body(7)).not.toHaveProperty('budget')
     fetcher.mockRejectedValueOnce(new Error('response lost'))
     await act(async () => submit.click())
-    expect(warning).toHaveBeenLastCalledWith(
-      expect.stringMatching(/check Nutshell before resubmitting/i),
-    )
+    expect(warning).toHaveBeenLastCalledWith('Connection to Nutshell failed')
   } finally {
     await act(async () => root.unmount())
     document.body.replaceChildren()
