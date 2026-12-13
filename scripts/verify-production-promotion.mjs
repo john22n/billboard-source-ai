@@ -147,9 +147,7 @@ export async function verifyProductionPromotion({
   assert.equal(run.head_sha, source.head_sha, 'Source SHA mismatch')
 
   assertRequiredJobs(await readAttemptJobs(get, run), run)
-  const approval = requireApproval
-    ? await readDeploymentApproval(get, env)
-    : undefined
+  if (requireApproval) await verifyDeploymentApproval(get, env, run.head_sha)
   const main = await get('/git/ref/heads/main')
   assert.equal(
     main.object.sha,
@@ -157,22 +155,48 @@ export async function verifyProductionPromotion({
     'Release is no longer current main',
   )
   return {
-    approval,
     releaseCommit: run.head_sha,
     runId: run.id,
     runAttempt: run.run_attempt,
   }
 }
 
-async function readDeploymentApproval(get, env) {
-  // GitHub lists reviews by run, not attempt. Never reuse a previous review.
-  assert.equal(
-    env.GITHUB_RUN_ATTEMPT,
-    '1',
-    'Fresh approval requires a new promotion run',
+async function verifyDeploymentApproval(get, env, sha) {
+  const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = env
+  assert.match(id, /^\d+$/, 'Invalid approval run ID')
+  assert.match(attempt, /^[1-9]\d*$/, 'Invalid approval attempt')
+  // Reviews are run-scoped. Only the deployment history links the environment
+  // wait to the specific job that GitHub released on this attempt.
+  const { jobs } = await get(`/actions/runs/${id}/attempts/${attempt}/jobs`)
+  const matches = jobs.filter((job) => job.name === `Approve schema for ${sha}`)
+  assert.equal(matches.length, 1, 'Expected one approval job for this release')
+  const [job] = matches
+  assert.equal(job.run_attempt, Number(attempt), 'Stale approval job')
+  assert.equal(job.head_sha, sha, 'Approval job targets another commit')
+  assert.equal(job.status, 'in_progress', 'Approval job is not running')
+  const [deployment] = await get(
+    `/deployments?environment=cloud-sql-production&sha=${sha}&per_page=1`,
   )
-  assert.match(env.GITHUB_RUN_ID, /^\d+$/, 'Invalid approval run ID')
-  const reviews = await get(`/actions/runs/${env.GITHUB_RUN_ID}/approvals`)
+  assert.equal(
+    deployment?.performed_via_github_app?.id,
+    15368,
+    'Expected GitHub Actions deployment',
+  )
+  assert.equal(deployment.environment, 'cloud-sql-production')
+  assert.equal(deployment.sha, sha)
+  const statuses = await get(`/deployments/${deployment.id}/statuses`)
+  const url = `https://github.com/${repository}/actions/runs/${id}/job/${job.id}`
+  assert.equal(
+    statuses[0]?.state,
+    'in_progress',
+    'Approval deployment is not active',
+  )
+  assert.equal(statuses[0].log_url, url, 'Approval belongs to another job')
+  assert(
+    statuses.some((s) => s.state === 'waiting' && s.log_url === url),
+    'Missing fresh production approval gate for this attempt',
+  )
+  const reviews = await get(`/actions/runs/${id}/approvals`)
   const production = reviews.filter((review) =>
     review.environments.some(
       (environment) => environment.name === 'cloud-sql-production',
@@ -181,21 +205,7 @@ async function readDeploymentApproval(get, env) {
   assert.equal(production.length, 1, 'Expected one production approval')
   const [review] = production
   assert.equal(review.state, 'approved', 'Production approval required')
-  assert.match(env.GITHUB_ACTOR_ID, /^\d+$/, 'Missing approval initiator ID')
-  assert(Number.isSafeInteger(review.user.id), 'Missing approval reviewer ID')
-  assert(
-    review.user.id === ownerId ||
-      review.user.id !== Number(env.GITHUB_ACTOR_ID),
-    'Only the repository owner can use self-approval for production',
-  )
-  try {
-    return {
-      ...JSON.parse(review.comment),
-      approvedBy: review.user.login,
-    }
-  } catch {
-    throw new Error('Production approval comment must contain JSON evidence')
-  }
+  assert.equal(review.user.id, ownerId, 'Repository owner approval required')
 }
 
 if (
@@ -216,11 +226,7 @@ if (
 
 [Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) matched the release to the tested staging deployment and database migration. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
 
-Fill in these non-sensitive references and paste the JSON as the **cloud-sql-production** approval comment. The owner can approve their own release. Approval applies pending migrations automatically if this commit is still current main.
-
-\`\`\`json
-{"releaseCommit":"${releaseCommit}","backupReference":"","restoreEvidence":"","rollbackPlan":""}
-\`\`\`
+In **Review deployments**, select **cloud-sql-production** and click **Approve and deploy**. Comments are optional. Each retry needs a new approval. The runner checks for a successful production backup from the last 24 hours before applying migrations to current main.
 `,
         )
     })

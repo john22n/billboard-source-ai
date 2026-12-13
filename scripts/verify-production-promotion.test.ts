@@ -58,7 +58,29 @@ function fixture() {
     PROD_MIGRATIONS_ENABLED: '',
   }
   const event = { repository, workflow_run: { ...run } }
+  const job = {
+    id: 987,
+    name: `Approve schema for ${sha}`,
+    status: 'in_progress',
+    run_attempt: 1,
+    head_sha: sha,
+  }
+  const log_url = `https://github.com/${repository.full_name}/actions/runs/789/job/987`
+  const statuses = ['in_progress', 'queued', 'waiting'].map((state) => ({
+    state,
+    log_url,
+  }))
   const responses: Record<string, unknown> = {
+    '/actions/runs/789/attempts/1/jobs': { jobs: [job] },
+    [`/deployments?environment=cloud-sql-production&sha=${sha}&per_page=1`]: [
+      {
+        id: 777,
+        sha,
+        environment: 'cloud-sql-production',
+        performed_via_github_app: { id: 15368 },
+      },
+    ],
+    '/deployments/777/statuses': statuses,
     '/actions/workflows/ci-cd.yml': {
       id: 456,
       path: '.github/workflows/ci-cd.yml',
@@ -82,8 +104,81 @@ function fixture() {
     if (!(key in responses)) throw new Error(`Unexpected URL: ${url}`)
     return new Response(JSON.stringify(responses[key]), { status: 200 })
   }
-  return { env, event, fetch, run, jobs, responses }
+  return { env, event, fetch, run, jobs, responses, statuses, job }
 }
+
+test('a retry needs a fresh deployment gate for its own job and release', async () => {
+  const { verifyProductionPromotion } = await import(entry)
+  const f = fixture()
+  f.env.GITHUB_RUN_ATTEMPT = '2'
+  f.responses['/actions/runs/789/approvals'] = [
+    {
+      user: { login: 'john22n', id: 15069297 },
+      state: 'approved',
+      environments: [{ name: 'cloud-sql-production' }],
+      comment: '',
+    },
+  ]
+  f.job.run_attempt = 2
+  f.responses['/actions/runs/789/attempts/2/jobs'] = { jobs: [f.job] }
+  const verify = () =>
+    verifyProductionPromotion({ ...f, requireApproval: true })
+  await expect(verify()).resolves.toMatchObject({ releaseCommit: sha })
+  f.job.id = 988
+  await expect(verify()).rejects.toThrow(/approval/i)
+  f.job.id = 987
+  f.job.name = `Approve schema for ${'b'.repeat(40)}`
+  await expect(verify()).rejects.toThrow(/approval/i)
+  f.job.name = `Approve schema for ${sha}`
+  f.job.run_attempt = 1
+  await expect(verify()).rejects.toThrow(/approval/i)
+  f.job.run_attempt = 2
+  f.statuses.pop()
+  await expect(verify()).rejects.toThrow(/approval/i)
+})
+
+test('backup check requires a successful production backup within 24 hours', async () => {
+  const modulePath = './migrate-production-schema.mjs'
+  const { verifyProductionBackup } = await import(modulePath)
+  const now = Date.parse('2026-12-13T00:00:00Z')
+  const backup = {
+    instance: 'billboard-source-db-prod',
+    id: '123',
+    status: 'SUCCESSFUL',
+    endTime: '2026-12-12T00:00:00Z',
+  }
+  const check = (items: unknown[]) =>
+    verifyProductionBackup(
+      {
+        async request({ url }: { url: string }) {
+          expect(url).toContain(
+            '/projects/cs-poc-l0o7at4xalxqxcyxekiay2j/instances/billboard-source-db-prod/backupRuns',
+          )
+          return { data: { items } }
+        },
+      },
+      now,
+    )
+  const running = { ...backup, status: 'RUNNING' }
+  await expect(check([running, backup])).resolves.toEqual(backup)
+  await expect(
+    verifyProductionBackup({
+      async request() {
+        throw new Error('Forbidden')
+      },
+    }),
+  ).rejects.toThrow(/cloudsql.backupRuns.list/)
+  for (const items of [
+    [],
+    [running],
+    [{ ...backup, status: 'FAILED' }],
+    [{ ...backup, instance: 'billboard-source-db-dev' }],
+    [{ ...backup, endTime: '2026-12-11T23:59:59Z' }],
+    [{ ...backup, endTime: '2026-12-13T00:00:01Z' }],
+    [{ ...backup, endTime: 'invalid' }],
+  ])
+    await expect(check(items)).rejects.toThrow(/backup/i)
+})
 
 test('promotion uses the tested source SHA and rejects skipped staging verification despite overall success', async () => {
   const { verifyProductionPromotion } = await import(entry)
@@ -186,7 +281,7 @@ test.each([
   await expect(verifyProductionPromotion(f)).rejects.toThrow()
 })
 
-test('approved workflow_run CLI validates release evidence and checkout before authentication, without a TTY', () => {
+test('approved workflow_run CLI validates the reviewer and checkout without requiring a comment', () => {
   mkdirSync('.amp/in/orb-backup', { recursive: true })
   const dir = mkdtempSync(resolve('.amp/in/orb-backup/promotion-cli-'))
   const cwd = join(dir, 'checkout')
@@ -228,17 +323,11 @@ globalThis.fetch = async (url) => {
  return new Response(JSON.stringify(responses[key]), {status: 200});
 };`,
     )
-    const evidence = {
-      releaseCommit: release,
-      backupReference: 'fixture-backup',
-      restoreEvidence: 'fixture-restore',
-      rollbackPlan: 'fixture-rollback',
-    }
     const approval = {
       user: { login: 'john22n', id: 15069297 },
       state: 'approved',
       environments: [{ name: 'cloud-sql-production' }],
-      comment: JSON.stringify(evidence),
+      comment: '',
     }
     const invoke = (reviews: unknown[], verifyOnly = true) =>
       spawnSync(
@@ -270,6 +359,7 @@ globalThis.fetch = async (url) => {
     const admitted = invoke([approval])
     expect(admitted.stderr).toBe('')
     expect(admitted.status).toBe(0)
+    expect(invoke([{ ...approval, comment: 'Looks good' }]).status).toBe(0)
     f.env.GITHUB_ACTOR = 'other-developer'
     f.env.GITHUB_ACTOR_ID = '1234'
     expect(invoke([approval]).status).toBe(0)
@@ -280,26 +370,12 @@ globalThis.fetch = async (url) => {
       [{ ...approval, state: 'rejected' }],
       [{ ...approval, user: { login: 'other-developer', id: 1234 } }],
       [{ ...approval, environments: [{ name: 'dev' }] }],
-      [{ ...approval, comment: 'approved' }],
-      [{ ...approval, comment: '{}' }],
-      [
-        {
-          ...approval,
-          comment: JSON.stringify({
-            ...evidence,
-            releaseCommit: 'e'.repeat(40),
-          }),
-        },
-      ],
     ]) {
       const rejected = invoke(reviews)
       expect(rejected.status).not.toBe(0)
       expect(rejected.stderr).toMatch(/approval/i)
       expect(rejected.stderr).not.toContain('authentication-boundary')
     }
-    f.env.GITHUB_RUN_ATTEMPT = '2'
-    expect(invoke([approval]).stderr).toMatch(/approval/i)
-    f.env.GITHUB_RUN_ATTEMPT = '1'
     f.env.PROD_MIGRATIONS_ENABLED = 'true'
     const authentication = invoke([approval], false)
     expect(authentication.status).not.toBe(0)

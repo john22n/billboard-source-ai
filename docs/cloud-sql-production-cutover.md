@@ -38,12 +38,23 @@ Before the first promotion, an administrator must:
    ```
 
 3. Grant `roles/iam.workloadIdentityUser` on **only** the existing production migration service account `amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com` to `principalSet://iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/attribute.repository_id/1016437788`. Verify the provider, binding and account's existing production-instance-only SQL permissions before enabling the repository switch. Do not grant project-wide SQL administration, reuse dev federation, or put migration credentials in Vercel.
+4. Give that migration account a custom role containing only `cloudsql.backupRuns.list`. Restrict the binding to production [backup runs](https://cloud.google.com/sql/docs/postgres/iam-conditions#limit-access-to-backup-operations-for-test-instances). A project IAM administrator can run these commands once in Cloud Shell:
 
-Only `john22n` (GitHub account ID `15069297`) can approve a release they initiated. A push or merge never counts as approval.
+   ```bash
+   project=cs-poc-l0o7at4xalxqxcyxekiay2j
+   gcloud iam roles create billboardProdBackupLister --project="$project" \
+     --title='List production Cloud SQL backups' --permissions=cloudsql.backupRuns.list --stage=GA
+   gcloud projects add-iam-policy-binding "$project" \
+     --member="serviceAccount:amp-billboard-db-prod@$project.iam.gserviceaccount.com" \
+     --role="projects/$project/roles/billboardProdBackupLister" \
+     --condition="title=production-backups,expression=resource.type == 'sqladmin.googleapis.com/BackupRun' && resource.name.startsWith('projects/$project/instances/billboard-source-db-prod/')"
+   ```
 
-For each release, open the candidate summary in Actions. Verify the exact `main` SHA, pending SQL, backup, restore evidence and rollback plan. In **Review deployments**, select `cloud-sql-production`, fill in the summary's JSON template and paste it as the approval comment. Use non-sensitive references only. GitHub records the reviewer. Approval starts the guarded migration automatically. The runner checks that the references are present; the reviewer must verify that they are valid.
+Only `john22n` (GitHub account ID `15069297`) can approve, including their own releases. Review the candidate SHA, pending SQL and recovery plan. In **Review deployments**, select `cloud-sql-production` and click **Approve and deploy**. Comments are optional and never supply migration inputs.
 
-If approval is missing, malformed or stale, rerun **all jobs of the source CI** on current `main` to get a new promotion request. GitHub's review history is scoped to a run, so rerunning the promotion itself cannot reuse approval. Inspect the live journal before retrying an ambiguous commit. The workflow must be on the default branch to receive completion events.
+Before opening a database connection, CI checks Cloud SQL for a successful backup of `billboard-source-db-prod` completed within the last 24 hours. The job logs its ID and completion time. If the lookup fails or no backup qualifies, fix access or wait for a successful backup before retrying. Backup status does not verify a restore. Keep a tested recovery plan.
+
+To retry a failed preflight, choose **Re-run failed jobs** in **Promote production schema** and approve the new deployment. GitHub reports reviews by run, so the runner also checks that the current attempt's exact job waited for the production environment and is now running. A previous job's deployment cannot qualify. If main advanced or CI was superseded, use the latest successful main CI run instead. Inspect the live journal before retrying an ambiguous commit. Runs created before this workflow change still use their original rules.
 
 ### Attended alternative
 
