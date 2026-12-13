@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
@@ -72,7 +72,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   tasks.length = 0
   if (enabled)
-    await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state;
+    await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state CASCADE;
     INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
 })
 
@@ -247,6 +247,262 @@ it.skipIf(!enabled)(
     )
     await expect(refreshTrackedLead(101)).rejects.toThrow()
     expect((await readTrackedLead(101)).history).toHaveLength(5)
+  },
+)
+
+it.skipIf(!enabled)(
+  'records value-only corrections, including currency, missing and zero without duplicate changes',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (42, now())',
+    )
+    const lead = {
+      id: 42,
+      rev: 'a',
+      status: 10,
+      milestone: null,
+      stageset: null,
+      assignee: null,
+      sources: [],
+    }
+    for (const value of [
+      null,
+      { amount: '0', currency: 'USD' },
+      { amount: '0.00', currency: 'USD' },
+      { amount: '0', currency: 'CAD' },
+      { amount: '9999999999999999.99', currency: 'CAD' },
+      { amount: '9999999999999999.98', currency: null },
+      { amount: null, currency: 'CAD' },
+      null,
+    ]) {
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ result: { ...lead, value } }),
+      )
+      await refreshTrackedLead(42)
+    }
+    const { history } = await readTrackedLead(42)
+    expect(
+      history.map(({ kind, current }) => [
+        kind,
+        current.value,
+        current.currency,
+      ]),
+    ).toEqual([
+      ['baseline', null, null],
+      ['value', '0', 'USD'],
+      ['value', '0', 'CAD'],
+      ['value', '9999999999999999.99', 'CAD'],
+      ['value', '9999999999999999.98', null],
+      ['value', null, 'CAD'],
+      ['value', null, null],
+    ])
+  },
+)
+
+const created = '2026-01-01T00:00:00Z'
+const deadline = '2026-01-02T00:00:00Z'
+async function report(cutoff: string) {
+  return (
+    await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+      created,
+      deadline,
+      cutoff,
+      1,
+    ])
+  ).rows
+}
+
+async function observe(
+  id: number,
+  at: string,
+  status: number,
+  stage: number,
+  amount: string | null = null,
+  currency = 'USD',
+  pipeline = 7,
+) {
+  vi.setSystemTime(new Date(at))
+  try {
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        result: {
+          id,
+          rev: at,
+          status,
+          milestone: { id: stage, name: 'Stage' },
+          stageset: { id: pipeline, name: 'Pipeline' },
+          assignee: null,
+          description: 'private',
+          sources: [],
+          value: amount === null ? null : { amount, currency },
+        },
+      }),
+    )
+    await refreshTrackedLead(id)
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
+it.skipIf(!enabled)(
+  'reports one contract across inquiries and simultaneous changes, as of cutoff',
+  async () => {
+    await pool.query(
+      `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,intake,call_transcript)
+    VALUES (101,$1,$2,'private'), (102,$1,null,null), (103,$3,null,null)`,
+      [
+        created,
+        {
+          version: 1,
+          budget: {
+            text: '200',
+            low: '200',
+            high: '200',
+            period: 'four_week',
+            currency: 'USD',
+            scope: 'campaign',
+          },
+        },
+        deadline,
+      ],
+    )
+    for (const [index, city] of ['A', 'B', 'A'].entries()) {
+      const id = crypto.randomUUID()
+      await pool.query(
+        `INSERT INTO lead_market_inquiries(id,lead_id,inquiry) SELECT $1,id,$2 FROM nutshell_leads WHERE nutshell_lead_id=101`,
+        [
+          id,
+          {
+            id,
+            primary: index === 0,
+            city,
+            state: 'CA',
+            area: '',
+            requestedAt: created,
+            status: index ? 'unpriced' : 'available',
+            pricing: index
+              ? undefined
+              : {
+                  locationId: null,
+                  city,
+                  state: 'CA',
+                  market: null,
+                  target: city,
+                  lookedUpAt: created,
+                  source: 'default',
+                  ranges: [
+                    {
+                      label: 'Default',
+                      text: '100',
+                      low: '100',
+                      currency: 'USD',
+                      period: 'four_week',
+                    },
+                  ],
+                },
+          },
+        ],
+      )
+    }
+    await observe(101, created, 1, 18)
+    await observe(101, deadline, 10, 19, '16200')
+    const correction = '2026-01-02T01:00:00Z'
+    await observe(101, correction, 10, 19, '17000')
+    await observe(101, '2026-01-02T02:00:00Z', 0, 19)
+    await observe(101, '2026-01-02T03:00:00Z', 10, 19, '17000')
+    const rows = await report(deadline)
+    expect(JSON.stringify(rows)).not.toContain('private')
+    expect(rows).toMatchObject([
+      {
+        lead_id: 101,
+        market_count: 3,
+        priced_count: 1,
+        budget_fit: null,
+        first_conversion_at: new Date(deadline),
+        first_amount: '16200',
+        first_currency: 'USD',
+        latest_amount: '16200',
+        qualified: true,
+        current_won_total: '16200',
+        target: 'positive',
+        denominator: 1,
+        excluded: 1,
+      },
+      {
+        lead_id: 102,
+        market_count: 0,
+        intake: null,
+        status: 'unknown',
+        qualified: null,
+        target: 'unavailable',
+      },
+    ])
+    expect(rows[0].inquiries[0].pricing.source).toBe('default')
+    expect(rows[0].inquiries[0].marketLeadCount).toBe(1)
+    expect((await report(created))[0]).toMatchObject({
+      status: 'pending',
+      target: 'immature',
+      first_amount: null,
+    })
+    expect((await report(correction))[0]).toMatchObject({
+      latest_amount: '17000',
+      current_won_total: '17000',
+      first_amount: '16200',
+    })
+    expect((await report('2026-01-02T02:00:00Z'))[0]).toMatchObject({
+      qualified: false,
+      current_won_total: null,
+      first_amount: '16200',
+    })
+    expect((await report('2026-01-02T03:00:00Z'))[0]).toMatchObject({
+      qualified: true,
+      current_won_total: '17000',
+      first_amount: '16200',
+    })
+  },
+)
+
+it.skipIf(!enabled)(
+  'separates baseline, missing coverage, observed negatives and both orders of qualification by currency',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) SELECT id,$1 FROM generate_series(1,6) id',
+      [created],
+    )
+    await observe(1, created, 10, 19, '1.10')
+    await observe(2, created, 10, 19, '100', 'USD', 8)
+    await observe(3, created, 0, 19)
+    await observe(4, created, 11, 18)
+    await observe(5, created, 12, 18)
+    await observe(6, created, 10, 18)
+    await observe(2, '2026-01-01T23:59:59Z', 10, 19, '1.20')
+    await observe(3, deadline, 10, 19)
+    await observe(4, deadline, 11, 18)
+    // Retain the deadline observation even after the next refresh replaces state.
+    await observe(6, deadline, 10, 18, '10', 'CAD')
+    await observe(6, '2026-01-02T00:00:01Z', 10, 19, '0', 'CAD')
+    expect(await report('2026-01-02T00:00:01Z')).toMatchObject([
+      {
+        target: 'baseline_qualified',
+        first_conversion_at: null,
+        current_won_total: '2.30',
+      },
+      { target: 'positive', first_amount: '1.20', current_won_total: '2.30' },
+      {
+        target: 'positive',
+        qualified: true,
+        latest_amount: null,
+        latest_currency: null,
+      },
+      { target: 'negative', status: 'lost' },
+      { target: 'coverage_gap', status: 'cancelled' },
+      {
+        target: 'negative',
+        qualified: true,
+        latest_currency: 'CAD',
+        current_won_total: '0',
+      },
+    ])
   },
 )
 

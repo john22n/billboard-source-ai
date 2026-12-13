@@ -35,7 +35,7 @@ Nutshell's numeric RPC lead ID, suffixed REST identity (such as `101-leads`), hu
 ### Snapshot and history fields
 
 - `lead_tracking_state`: one current authoritative snapshot per Nutshell API lead ID, an optimistic-concurrency version, and last successful sync time. `snapshot` contains pipeline/stage IDs and names, `isComplete`, status, assigned user/team and unambiguous user email, value/currency, source IDs, CRM creation/close dates, and the opaque CRM revision. JSONB fields can be queried directly.
-- `lead_tracking_history`: append-only observations with full previous/current snapshots. `kind` is `baseline`, `stage`, or `status`; a change affecting both stage and status produces two rows. Baseline imports are not conversions. Rep and value are frozen **at observation time**, not asserted to be historical event-time attribution.
+- `lead_tracking_history`: append-only observations with full previous/current snapshots. `kind` is `baseline`, `stage`, `status`, or `value`. A change affecting both stage and status produces two rows. If neither changes, a changed decimal amount or currency (including a change to/from null) produces one `value` row. Otherwise the stage/status rows already preserve the correction. Baselines are not conversions. Rep and value are frozen **at observation time**, not asserted to be historical event-time attribution.
 - `lead_tracking_inbox`: durable, deduplicated webhook references and reconciliation jobs, including event/received timestamps, attempts, lease token, retry time, and processed time. Processing failures retain the job. Replays do not reset it.
 
 Complete requires BOTH configured pipeline and stage IDs, never just a stage name or `completion: 100`. Won is RPC status `10`; Pending is `1`. The existing dashboard and manual sync are unchanged from production, including their legacy status interpretation; they are not the authoritative tracing record. No dashboard corrections or historical imports are part of this release. Outcome tracking includes all statuses, but only for locally recorded platform-created leads.
@@ -77,9 +77,29 @@ Webhooks are the primary update trigger; there is **no Sunday-only restriction**
 - Won without Complete: current status is `won` and `isComplete` is false.
 - Count unique lead IDs, not raw history rows, for conversion counts. Exclude baselines from observed conversions; distinguish them from already-won/complete imported leads.
 - Stage-entry and win durations derived from `observed_at` are **observed durations**, not exact CRM durations. Do not label them exact time-to-close.
-- Group monetary totals by currency; do not sum different currencies. Value/owner changes without stage/status changes update the current snapshot but are not separate audit events.
+- Group monetary totals by currency; do not sum different currencies. Owner-only edits still update state without a separate audit event. Before enabling value observations, apply the additive migration and verify all history readers accept `value`. Roll back writers first; do not remove stored history.
 - Short-lived Complete/Won transitions between fetches can be missed. Exact historical dates and exhaustive transition capture require a verified Nutshell history contract; they are not supplied by this implementation.
 - Email timing is different: retained `sourceSentAt` values describe provider-supplied message times, not capture time. Source timestamps can support future turnaround analysis, but chronological adjacency is not proof of a reply. See [email reply provenance](lead-attachment-capture.md#email-reply-provenance-and-response-timing); verified reply pairing and response-time calculations are not implemented.
+
+## Operator analysis
+
+Run [lead-insights.sql](../scripts/lead-insights.sql) only through approved, read-only PostgreSQL access after the intake/inquiries and `value` migration. No HTTP endpoint or CRM calls are required. Bind the inclusive platform creation start, exclusive end, inclusive observation cutoff (explicit time zones, no later than now) and positive integer follow-up days. For example, from the repository root using an already authorized `psql` environment:
+
+```sh
+{
+  echo 'BEGIN READ ONLY; PREPARE insights AS'
+  cat scripts/lead-insights.sql
+  echo "EXECUTE insights('2026-01-01T00:00Z','2026-02-01T00:00Z','2026-05-01T00:00Z',90); ROLLBACK;"
+} | psql -X -v ON_ERROR_STOP=1
+```
+
+Keep results internal. Record the query revision, parameters and database snapshot for reproducibility. Each row is one Platform-created Lead created by the cutoff, even without intake, pricing or outcomes.
+
+- **Intake:** `creator_id` is the local creator, not the observed CRM `assignee_id`. Missing intake stays null. `market_count` counts intentional requests including repeats; `priced_count` counts available results including labeled fallbacks. Each inquiry retains its original target and pricing, not today's catalog. `marketLeadCount` counts distinct cohort leads requesting that city/state/area (trimmed, case insensitive); groups overlap. Never sum these counts or allocate the contract to each group. This cohort statistic is not a creation-time predictor.
+- **Budget:** `budget_fit` asks whether the lower budget bound reaches the positive displayed minimum. Require one inquiry, one available `four_week` tier, explicit market scope, matching known currency and four-week periods. Other cases, including campaign budgets, unscoped inputs and default rates, stay null. Neither the Rate Estimate nor pricing substitutes for contract value.
+- **Outcomes:** the first stage/status observation entering Won and Complete together uses the mapping in the snapshots. `elapsed` measures time from platform creation to detection, not CRM close. First amount and currency stay fixed through corrections, reopening and requalification. Latest fields use the newest retained history or state at cutoff. `qualified` can be null. Each currently qualifying lead contributes its latest Nutshell total contract value once, never multiplied by duration. `current_won_total` repeats **per currency**, not per market; read once per distinct currency, never sum the column. Missing amounts or currencies are counted separately and omitted from totals, not treated as zero. No evidence tables are joined. Do not train on outcomes, CRM changes or follow-up data as predictors.
+- **Target:** already-qualified baselines are excluded. An observed entry on or before the inclusive deadline (creation plus N × 24 hours) is positive even without a value. Without one, a negative requires a full window, baseline within an hour, retained observation at or after the deadline, no gap over 24 hours through that observation, no unexplained qualification in-window and no in-window inbox work still unresolved at cutoff. These are conservative analysis thresholds, not a service guarantee. `denominator` counts positives and negatives; `excluded` counts `unavailable`, `baseline_qualified`, `immature` and `coverage_gap`. Both counts repeat across the cohort. Group by `target` to inspect exclusions.
+- **Limits:** `stale` flags a last observation older than 24 hours at cutoff. The latest state overwrites earlier unchanged refreshes, so a later run can lose proof of coverage at a historical cutoff. Earlier amount-only edits, mapping changes, owner-only changes and short-lived transitions may be unrecoverable. Do not infer missing observations from later snapshots, or interpret a negative as a CRM loss. Confirm configuration, webhook delivery and reconciliation health separately before interpreting results.
 
 ## Local verification
 
