@@ -18,8 +18,7 @@ const requiredJobs = [
   'Playwright browser tests',
   'Dependency security',
   'Rehearse migrations on disposable PostgreSQL',
-  'Verify Cloud SQL dev identity (read-only)',
-  'Migrate Cloud SQL dev only',
+  'Verify staged release',
 ]
 
 function fixture() {
@@ -67,11 +66,11 @@ function fixture() {
     '/actions/runs/123': run,
     '/git/ref/heads/main': { object: { sha } },
     '/actions/runs/123/attempts/2/jobs?per_page=100&page=1': {
-      total_count: 6,
+      total_count: jobs.length,
       jobs: jobs.slice(0, 3),
     },
     '/actions/runs/123/attempts/2/jobs?per_page=100&page=2': {
-      total_count: 6,
+      total_count: jobs.length,
       jobs: jobs.slice(3),
     },
   }
@@ -86,7 +85,7 @@ function fixture() {
   return { env, event, fetch, run, jobs, responses }
 }
 
-test('promotion uses the tested source SHA and rejects skipped dev migration despite overall success', async () => {
+test('promotion uses the tested source SHA and rejects skipped staging verification despite overall success', async () => {
   const { verifyProductionPromotion } = await import(entry)
   const f = fixture()
   expect(await verifyProductionPromotion(f)).toEqual({
@@ -94,7 +93,7 @@ test('promotion uses the tested source SHA and rejects skipped dev migration des
     runId: 123,
     runAttempt: 2,
   })
-  f.jobs[5].conclusion = 'skipped'
+  f.jobs[4].conclusion = 'skipped'
   await expect(verifyProductionPromotion(f)).rejects.toThrow(/required job/i)
 })
 
@@ -168,14 +167,14 @@ test.each([
   [
     'duplicate required job',
     (f: ReturnType<typeof fixture>) => {
-      f.jobs[5].name = f.jobs[4].name
+      f.jobs[4].name = f.jobs[3].name
     },
   ],
   [
     'incomplete pagination',
     (f: ReturnType<typeof fixture>) => {
       f.responses['/actions/runs/123/attempts/2/jobs?per_page=100&page=2'] = {
-        total_count: 6,
+        total_count: f.jobs.length,
         jobs: [],
       }
     },
