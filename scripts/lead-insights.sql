@@ -1,0 +1,125 @@
+-- Operator SELECT. Bind creation [start, end), inclusive cutoff (timestamptz),
+-- and follow-up days (positive integer). See docs/lead-outcome-tracking.md.
+WITH cohort AS (
+  SELECT id, nutshell_lead_id AS lead_id, platform_created_at AS created_at,
+         created_by_user_id AS creator_id, intake,
+         platform_created_at + $4::integer * interval '24 hours' AS deadline
+  FROM nutshell_leads
+  WHERE platform_created_at IS NOT NULL
+    AND platform_created_at >= $1::timestamptz AND platform_created_at < $2::timestamptz
+    AND platform_created_at <= $3::timestamptz AND $4::integer > 0
+), requests AS (
+  SELECT c.lead_id, i.id, inquiry,
+         ARRAY[lower(trim(inquiry->>'city')), lower(trim(inquiry->>'state')),
+               lower(trim(inquiry->>'area'))] AS target_market
+  FROM cohort c JOIN lead_market_inquiries i ON i.lead_id = c.id
+), market_size AS (
+  SELECT target_market, count(DISTINCT lead_id) AS leads
+  FROM requests GROUP BY target_market
+), markets AS (
+  SELECT lead_id, count(*)::int AS market_count,
+         count(*) FILTER (WHERE inquiry->>'status' = 'available')::int AS priced_count,
+         jsonb_agg(inquiry || jsonb_build_object('marketLeadCount', leads)
+                   ORDER BY (inquiry->>'primary')::boolean DESC, id) AS inquiries
+  FROM requests JOIN market_size USING (target_market)
+  GROUP BY lead_id
+), observations AS (
+  SELECT h.lead_id, h.id, h.observed_at, h.kind, h.previous, h.current AS snapshot
+  FROM lead_tracking_history h JOIN cohort c USING (lead_id)
+  WHERE h.observed_at BETWEEN c.created_at AND $3
+  UNION ALL
+  -- Never project a later snapshot backwards, even when earlier checks are known.
+  SELECT s.lead_id, NULL, s.synced_at, 'state', NULL, s.snapshot
+  FROM lead_tracking_state s JOIN cohort c USING (lead_id)
+  WHERE s.synced_at BETWEEN c.created_at AND $3
+), checks AS (
+  SELECT lead_id, observed_at FROM observations
+  UNION
+  SELECT s.lead_id, checked_at
+  FROM lead_tracking_state s JOIN cohort c USING (lead_id)
+  CROSS JOIN LATERAL unnest(s.prior_syncs) AS checked_at
+  WHERE checked_at BETWEEN c.created_at AND $3
+), gaps AS (
+  SELECT lead_id, deadline, observed_at,
+         lag(observed_at, 1, c.created_at) OVER (PARTITION BY lead_id ORDER BY observed_at) AS prior_at
+  FROM checks JOIN cohort c USING (lead_id)
+), followup AS (
+  SELECT lead_id, max(observed_at) AS last_observed_at,
+         max(observed_at - prior_at) FILTER (WHERE prior_at < deadline) AS max_gap
+  FROM gaps GROUP BY lead_id
+), timeline AS (
+  SELECT o.*, c.deadline,
+         snapshot @> '{"status":"won","isComplete":true}' AS qualified
+  FROM observations o JOIN cohort c USING (lead_id)
+), conversions AS (
+  -- Simultaneous stage/status rows share a snapshot. Take only the first entry.
+  SELECT DISTINCT ON (lead_id) lead_id, observed_at AS first_conversion_at,
+         (snapshot->>'value')::numeric AS first_amount, snapshot->>'currency' AS first_currency,
+         snapshot->>'closedAt' AS first_crm_closed_at
+  FROM timeline
+  WHERE kind IN ('stage','status') AND qualified
+    AND NOT previous @> '{"status":"won","isComplete":true}'
+  ORDER BY lead_id, observed_at, id
+), latest AS (
+  SELECT DISTINCT ON (lead_id) lead_id, observed_at AS snapshot_at,
+         snapshot->>'status' AS status, (snapshot->>'isComplete')::boolean AS complete,
+         qualified, (snapshot->>'value')::numeric AS latest_amount,
+         snapshot->'budget' AS nutshell_budget,
+         snapshot->>'currency' AS latest_currency, snapshot->>'closedAt' AS crm_closed_at,
+         snapshot->>'assigneeId' AS assignee_id
+  FROM timeline ORDER BY lead_id, observed_at DESC, id DESC NULLS FIRST
+), coverage AS (
+  SELECT lead_id, min(observed_at) FILTER (WHERE kind = 'baseline') AS baseline_at,
+         bool_or(qualified) FILTER (WHERE kind = 'baseline') AS baseline_qualified,
+         bool_or(qualified AND observed_at <= deadline) AS qualified_in_window
+  FROM timeline GROUP BY lead_id
+), results AS (
+  SELECT lead_id, c.created_at, c.creator_id, c.intake,
+         l.nutshell_budget,
+         coalesce(l.nutshell_budget, budget, c.intake->'rateEstimate') AS budget_signal,
+         CASE WHEN l.nutshell_budget IS NOT NULL THEN 'nutshell'
+              WHEN budget IS NOT NULL THEN coalesce(c.intake->>'budgetSource', 'explicit')
+              WHEN c.intake->'rateEstimate' IS NOT NULL THEN 'ballpark' END AS budget_signal_source,
+         coalesce(m.market_count, 0) AS market_count, coalesce(m.priced_count, 0) AS priced_count,
+         coalesce(m.inquiries, '[]') AS inquiries,
+         CASE WHEN market_count = 1 AND priced_count = 1 AND budget->>'scope' = 'market'
+                AND pricing->>'matchPrecision' = 'city_state'
+                AND lower(trim(m.inquiries->0->>'city')) = lower(trim(pricing->>'city'))
+                AND lower(trim(m.inquiries->0->>'state')) = lower(trim(pricing->>'state'))
+                AND pricing->>'source' = 'four_week' AND jsonb_array_length(pricing->'ranges') = 1
+                AND budget->>'period' = 'four_week' AND rate->>'period' = 'four_week'
+                AND budget->>'currency' = rate->>'currency' AND rate->>'currency' <> ''
+                AND (rate->>'low')::numeric > 0
+              THEN (budget->>'low')::numeric >= (rate->>'low')::numeric END AS budget_fit,
+         f.first_conversion_at, f.first_conversion_at - c.created_at AS elapsed,
+         f.first_amount, f.first_currency, f.first_crm_closed_at,
+         p.last_observed_at, l.snapshot_at, coalesce(l.status, 'unknown') AS status, l.complete, l.qualified,
+         l.latest_amount, l.latest_currency, l.crm_closed_at, l.assignee_id,
+         c.deadline, b.baseline_at, b.baseline_qualified, p.max_gap,
+         p.last_observed_at < $3 - interval '24 hours' AS stale,
+         CASE WHEN l.snapshot_at IS NULL THEN 'unavailable'
+              WHEN b.baseline_qualified THEN 'baseline_qualified'
+              WHEN f.first_conversion_at <= c.deadline THEN 'positive'
+              WHEN $3 < c.deadline THEN 'immature'
+              WHEN b.baseline_at IS NULL OR b.baseline_at > c.created_at + interval '1 hour'
+                OR b.qualified_in_window
+                OR p.max_gap > interval '24 hours' OR p.last_observed_at < c.deadline
+                OR EXISTS (SELECT FROM lead_tracking_inbox i WHERE i.lead_id = c.lead_id
+                           AND i.received_at <= c.deadline AND (i.processed_at IS NULL OR i.processed_at > $3))
+                THEN 'coverage_gap'
+              ELSE 'negative' END AS target
+  FROM cohort c LEFT JOIN markets m USING (lead_id)
+  LEFT JOIN conversions f USING (lead_id) LEFT JOIN latest l USING (lead_id)
+  LEFT JOIN coverage b USING (lead_id)
+  LEFT JOIN followup p USING (lead_id)
+  CROSS JOIN LATERAL (SELECT c.intake->'budget' AS budget, m.inquiries->0->'pricing' AS pricing) inputs
+  CROSS JOIN LATERAL (SELECT pricing->'ranges'->0 AS rate) tier
+)
+SELECT results.*,
+       sum(latest_amount) FILTER (WHERE qualified AND latest_currency IS NOT NULL)
+         OVER (PARTITION BY latest_currency) AS current_won_total,
+       count(*) FILTER (WHERE qualified AND latest_amount IS NULL) OVER ()::int AS won_missing_amount,
+       count(*) FILTER (WHERE qualified AND latest_currency IS NULL) OVER ()::int AS won_missing_currency,
+       count(*) FILTER (WHERE target IN ('positive','negative')) OVER ()::int AS denominator,
+       count(*) FILTER (WHERE target NOT IN ('positive','negative')) OVER ()::int AS excluded
+FROM results ORDER BY lead_id;

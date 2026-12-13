@@ -11,10 +11,27 @@ import {
   type SalesStatus,
 } from '@/db/schema'
 import { serverConfig } from './config'
+import { money } from './lead-money'
 import { nutshellRequest } from './nutshell'
 
 const id = z.coerce.number().int().positive().max(2147483647)
 const entity = z.object({ id, name: z.string() })
+const amountText = z
+  .union([z.string().trim().max(500), z.number().finite()])
+  .transform(String)
+const crmBudget = z
+  .union([
+    amountText.transform(money),
+    z
+      .object({ amount: amountText, currency: z.string().regex(/^[A-Z]{3}$/) })
+      .transform(({ amount, currency }) => ({
+        ...money(amount),
+        text: amount,
+        currency,
+      })),
+  ])
+  .transform((value) => (value?.low === undefined ? undefined : value))
+  .catch(undefined)
 const rpcLead = z.object({
   id,
   rev: z.string().min(1),
@@ -28,6 +45,7 @@ const rpcLead = z.object({
   ]),
   milestone: entity.nullable(),
   stageset: entity.nullable(),
+  customFields: z.object({ Budget: crmBudget }).optional().catch(undefined),
   assignee: z
     .object({
       id,
@@ -39,8 +57,10 @@ const rpcLead = z.object({
     .object({
       amount: z
         .union([z.number().finite(), z.string().regex(/^-?\d+(?:\.\d+)?$/)])
-        .transform(String),
-      currency: z.string().length(3),
+        .transform(String)
+        .nullable()
+        .default(null),
+      currency: z.string().length(3).nullable().default(null),
     })
     .nullish(),
   sources: z.array(z.object({ id })),
@@ -92,6 +112,7 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
       pipeline.id === complete.completePipelineId &&
       stage.id === complete.completeStageId,
     ...snapshotAssignee(lead.assignee),
+    budget: lead.customFields?.Budget,
     value: value.amount,
     currency: value.currency,
     sourceIds: lead.sources.map((source) => source.id),
@@ -116,8 +137,8 @@ function snapshotAssignee(
 function changeKinds(
   before: LeadOutcomeSnapshot | undefined,
   current: LeadOutcomeSnapshot,
-): OutcomeObservationKind[] {
-  if (!before) return ['baseline']
+) {
+  if (!before) return sql`ARRAY['baseline']`
   const kinds: OutcomeObservationKind[] = []
   if (
     before.stageId !== current.stageId ||
@@ -125,7 +146,16 @@ function changeKinds(
   )
     kinds.push('stage')
   if (before.status !== current.status) kinds.push('status')
-  return kinds
+  if (kinds.length)
+    return sql`ARRAY[${sql.join(
+      kinds.map((kind) => sql`${kind}`),
+      sql`, `,
+    )}]::text[]`
+  // Compare as decimals, not JS floats or differently formatted strings.
+  return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
+    OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
+    OR ${JSON.stringify(before.budget ?? null)}::jsonb IS DISTINCT FROM ${JSON.stringify(current.budget ?? null)}::jsonb
+    THEN ARRAY['value'] ELSE ARRAY[]::text[] END`
 }
 
 async function fetchLeadSnapshot(leadId: number) {
@@ -154,7 +184,10 @@ export async function refreshTrackedLead(
     )
   if (!created) return
   const [previous] = await db
-    .select()
+    .select({
+      version: leadTrackingState.version,
+      snapshot: leadTrackingState.snapshot,
+    })
     .from(leadTrackingState)
     .where(eq(leadTrackingState.leadId, leadId))
   const snapshot = await fetchLeadSnapshot(leadId)
@@ -168,6 +201,7 @@ export async function refreshTrackedLead(
       INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)
       VALUES (${leadId}, ${crypto.randomUUID()}, ${JSON.stringify(snapshot)}::jsonb, ${observedAt}::timestamptz)
       ON CONFLICT (lead_id) DO UPDATE SET version = EXCLUDED.version,
+        prior_syncs = array_append(lead_tracking_state.prior_syncs, lead_tracking_state.synced_at),
         snapshot = EXCLUDED.snapshot, synced_at = EXCLUDED.synced_at
       WHERE lead_tracking_state.version = ${previous?.version ?? null}
       RETURNING lead_id
@@ -178,7 +212,7 @@ export async function refreshTrackedLead(
         ${JSON.stringify(snapshot)}::jsonb, ${observedAt}::timestamptz,
         ${trigger.eventId ?? null}, ${trigger.eventAt?.toISOString() ?? null}::timestamptz,
         ${trigger.receivedAt?.toISOString() ?? null}::timestamptz
-      FROM saved CROSS JOIN jsonb_array_elements_text(${JSON.stringify(kinds)}::jsonb) AS kind
+      FROM saved CROSS JOIN unnest(${kinds}) AS kind
       RETURNING id
     ) SELECT lead_id FROM saved
   `)
@@ -186,14 +220,22 @@ export async function refreshTrackedLead(
     throw new Error('Lead tracking observation superseded; retry')
 }
 
-/** Current state plus immutable baseline/stage/status observations, oldest first. */
+/** Current state plus immutable baseline/stage/status/value observations, oldest first. */
 export async function readTrackedLead(leadId: number) {
   id.parse(leadId)
   const db = await getDb()
   // One database snapshot prevents a read racing a transition from returning
   // old current state alongside newer history (or the reverse).
   const rows = await db
-    .select({ current: leadTrackingState, event: leadTrackingHistory })
+    .select({
+      current: {
+        leadId: leadTrackingState.leadId,
+        version: leadTrackingState.version,
+        snapshot: leadTrackingState.snapshot,
+        syncedAt: leadTrackingState.syncedAt,
+      },
+      event: leadTrackingHistory,
+    })
     .from(leadTrackingState)
     .innerJoin(
       nutshellLeads,

@@ -1,4 +1,5 @@
 import { getDb } from '@/db'
+import type { LeadIntake, MarketInquiry } from './lead-intake'
 import { getSession } from './auth'
 import { serverConfig } from './config'
 import {
@@ -17,6 +18,8 @@ import {
   openaiLogs,
   user,
   nutshellLeads,
+  leadMarketInquiries,
+  billboardLocations,
   appMetrics,
   reportedIssues,
 } from '@/db/schema'
@@ -471,6 +474,8 @@ type UpsertNutshellLeadInput = {
   createdByUserId?: string | null
   nutshellCreatedAt?: Date | null
   platformCreatedAt?: Date
+  intake?: LeadIntake
+  inquiries?: MarketInquiry[]
   closedAt?: Date | null
   noteDelivery?: import('./nutshell-notes').NoteDelivery
   transcriptCapture?: typeof nutshellLeads.$inferInsert.transcriptCapture
@@ -480,6 +485,8 @@ type UpsertNutshellLeadInput = {
 function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
   const platformFields = lead.platformCreatedAt
     ? {
+        intake: sql`excluded.intake`,
+        noteDelivery: sql`coalesce(${nutshellLeads.noteDelivery}, excluded.note_delivery)`,
         createdByUserId: sql`coalesce(${nutshellLeads.createdByUserId}, excluded.created_by_user_id)`,
         transcriptCapture: sql`coalesce(${nutshellLeads.transcriptCapture}, excluded.transcript_capture)`,
         emailCapture: sql`coalesce(${nutshellLeads.emailCapture}, excluded.email_capture)`,
@@ -501,10 +508,20 @@ function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
   }
 }
 
+export async function hasSavedMarketInquiry(ids: string[]) {
+  const db = await getDb()
+  const [existing] = await db
+    .select({ id: leadMarketInquiries.id })
+    .from(leadMarketInquiries)
+    .where(inArray(leadMarketInquiries.id, ids))
+    .limit(1)
+  return Boolean(existing)
+}
+
 export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
   const db = await getDb()
   const now = new Date()
-  const [result] = await db
+  const upsert = db
     .insert(nutshellLeads)
     .values({
       nutshellLeadId: lead.nutshellLeadId,
@@ -516,6 +533,7 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
       createdByUserId: lead.createdByUserId ?? null,
       nutshellCreatedAt: lead.nutshellCreatedAt ?? null,
       platformCreatedAt: lead.platformCreatedAt,
+      intake: lead.platformCreatedAt ? lead.intake : undefined,
       closedAt: lead.closedAt ?? null,
       noteDelivery: lead.noteDelivery,
       transcriptCapture: lead.transcriptCapture,
@@ -525,9 +543,45 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
     .onConflictDoUpdate({
       target: nutshellLeads.nutshellLeadId,
       set: buildLeadConflictSet(lead, now),
+      // Only the first confirmed creation may write a snapshot. A concurrent
+      // retry waits on this row and returns nothing once provenance is set.
+      setWhere: lead.platformCreatedAt
+        ? isNull(nutshellLeads.platformCreatedAt)
+        : undefined,
     })
     .returning()
-  return result
+  if (!lead.platformCreatedAt) return (await upsert)[0]
+
+  // One statement even on Neon HTTP. A conflicting UUID or failed child
+  // constraint aborts the lead write, including promotion of a synced row.
+  const requests = JSON.stringify(lead.inquiries ?? [])
+  const created = db.$with('created').as(upsert)
+  const saved = db.$with('saved', {}).as(sql`
+    INSERT INTO ${leadMarketInquiries} (id, lead_id, location_id, inquiry)
+    SELECT DISTINCT (item->>'id')::uuid, created.id, catalog.id, item
+    FROM created CROSS JOIN jsonb_array_elements(${requests}::jsonb) AS item
+    LEFT JOIN ${billboardLocations} AS catalog ON catalog.id = (item#>>'{pricing,locationId}')::int
+  `)
+  const [result] = await db.with(created, saved).select().from(created)
+  if (result) return result
+
+  // A replay is read-only. Use a fresh snapshot so a concurrent winner is
+  // visible, and compare complete JSONB values independent of request order.
+  const [original] = await db
+    .select()
+    .from(nutshellLeads)
+    .where(
+      and(
+        eq(nutshellLeads.nutshellLeadId, lead.nutshellLeadId),
+        isNotNull(nutshellLeads.platformCreatedAt),
+        sql`NOT EXISTS (
+          SELECT item FROM jsonb_array_elements(${requests}::jsonb) AS item
+          EXCEPT SELECT inquiry FROM ${leadMarketInquiries} WHERE lead_id = ${nutshellLeads.id}
+        )`,
+      ),
+    )
+  if (!original) throw new Error('Conflicting market inquiry replay')
+  return original
 }
 
 export async function getLeadNoteDelivery(leadId: number, userId: string) {

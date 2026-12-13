@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
-import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
-import { nutshellLeads, user } from '@/db/schema'
+import { nutshellLeads } from '@/db/schema'
 
 const dbMocks = vi.hoisted(() => ({
   getDb: vi.fn(),
@@ -15,7 +15,7 @@ vi.mock('server-only', () => ({}))
 vi.mock('@/db', () => ({ getDb: () => dbMocks.getDb() }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => null }))
 
-import { getNutshellLeadStats, getUserByEmail } from './dal'
+import { getNutshellLeadStats, getUserByEmail, upsertNutshellLead } from './dal'
 import deployment from '../vercel.json'
 
 it('propagates database lookup failures from getUserByEmail instead of returning null', async () => {
@@ -72,11 +72,9 @@ beforeAll(async () => {
   pool = new Pool({ host: directory, user: 'postgres', database: 'postgres' })
   database = drizzle(pool)
   dbMocks.getDb.mockImplementation(async () => database)
-  for (const statement of await generateMigration(
-    generateDrizzleJson({}),
-    generateDrizzleJson({ user, nutshellLeads }),
-  ))
-    await pool.query(statement)
+  await pool.query('CREATE EXTENSION vector')
+  for (const migration of readMigrationFiles({ migrationsFolder: 'drizzle' }))
+    for (const statement of migration.sql) await pool.query(statement)
 }, 30_000)
 
 afterAll(async () => {
@@ -116,6 +114,7 @@ it.runIf(enabled)(
     for (const lead of stats.leads) {
       for (const field of [
         'callTranscript',
+        'intake',
         'noteDelivery',
         'platformCreatedAt',
         'transcriptCapture',
@@ -126,5 +125,133 @@ it.runIf(enabled)(
       ])
         expect(lead).not.toHaveProperty(field)
     }
+  },
+)
+
+it.runIf(enabled)(
+  'captures intake and markets only at first verified creation, atomically',
+  async () => {
+    await pool.query(
+      `INSERT INTO billboard_locations(id, city, state) VALUES (1,'Austin','TX')`,
+    )
+    const requestedAt = '2026-11-01T12:00:00.000Z'
+    const primary = {
+      id: crypto.randomUUID(),
+      primary: true,
+      city: 'Austin',
+      state: 'TX',
+      area: '',
+      requestedAt,
+      status: 'available' as const,
+      pricing: {
+        locationId: 1,
+        city: 'Austin',
+        state: 'TX',
+        market: null,
+        target: 'Austin, TX',
+        matchPrecision: 'city_state' as const,
+        lookedUpAt: requestedAt,
+        source: 'four_week' as const,
+        ranges: [{ label: 'Static', text: '$500+', low: '500' }],
+      },
+    }
+    const additional = {
+      id: crypto.randomUUID(),
+      primary: false,
+      city: 'Dallas',
+      state: 'TX',
+      area: '',
+      requestedAt,
+      status: 'unpriced' as const,
+    }
+    const input = {
+      nutshellLeadId: 400,
+      intake: { version: 1 as const, budget: { text: '$0', low: '0' } },
+      inquiries: [primary, additional],
+    }
+    const synced = await upsertNutshellLead(input)
+    expect(synced).toHaveProperty('intake', null)
+    const creation = { ...input, platformCreatedAt: new Date(requestedAt) }
+    expect(await upsertNutshellLead(creation)).toMatchObject({
+      id: synced.id,
+      intake: input.intake,
+    })
+    const verified = {
+      state: 'verified' as const,
+      noteId: 1,
+      contentHash: 'hash',
+      checkedAt: requestedAt,
+    }
+    await upsertNutshellLead({ nutshellLeadId: 400, noteDelivery: verified })
+    const retry = {
+      ...creation,
+      platformCreatedAt: new Date(),
+      intake: { version: 1 as const },
+      inquiries: [additional, primary],
+      noteDelivery: { ...verified, state: 'attempting' as const },
+    }
+    const replay = await upsertNutshellLead(retry)
+    expect(replay).toMatchObject({
+      platformCreatedAt: creation.platformCreatedAt,
+      intake: input.intake,
+      noteDelivery: verified,
+    })
+    const changed = {
+      ...creation,
+      inquiries: [{ ...primary, city: 'Houston' }],
+    }
+    await expect(upsertNutshellLead(changed)).rejects.toThrow()
+    const reused = {
+      ...creation,
+      nutshellLeadId: 401,
+      inquiries: [{ ...additional, id: crypto.randomUUID() }, primary],
+    }
+    await expect(upsertNutshellLead(reused)).rejects.toThrow()
+    expect(
+      (
+        await pool.query(
+          'SELECT id FROM nutshell_leads WHERE nutshell_lead_id=401',
+        )
+      ).rows,
+    ).toEqual([])
+    expect(
+      (
+        await pool.query(
+          'SELECT location_id FROM lead_market_inquiries WHERE id=$1',
+          [primary.id],
+        )
+      ).rows,
+    ).toEqual([{ location_id: 1 }])
+    await pool.query('DELETE FROM billboard_locations WHERE id=1')
+    expect(
+      (
+        await pool.query(
+          `SELECT lead_id,location_id,inquiry FROM lead_market_inquiries ORDER BY inquiry->>'city'`,
+        )
+      ).rows,
+    ).toEqual(
+      input.inquiries.map((inquiry) => ({
+        lead_id: synced.id,
+        location_id: null,
+        inquiry,
+      })),
+    )
+    // Another call retained the same catalog quote before deletion, but the
+    // rep submitted it afterwards. Even concurrent retries must save it once.
+    const inquiry = { ...primary, id: crypto.randomUUID() }
+    const late = { ...creation, nutshellLeadId: 402, inquiries: [inquiry] }
+    const [first, second] = await Promise.all([
+      upsertNutshellLead(late),
+      upsertNutshellLead(late),
+    ])
+    expect(second.id).toBe(first.id)
+    expect(
+      (
+        await pool.query(
+          'SELECT location_id,inquiry FROM lead_market_inquiries WHERE lead_id=$1',
+          [first.id],
+        )
+      ).rows,
+    ).toEqual([{ location_id: null, inquiry }])
   },
 )

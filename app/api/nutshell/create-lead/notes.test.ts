@@ -16,6 +16,7 @@ import { drizzle } from 'drizzle-orm/node-postgres'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createAttachmentCapture } from '@/lib/lead-attachment-capture'
 import { upsertNutshellLead } from '@/lib/dal'
+import { signMarketReceipt } from '@/lib/market-receipt'
 
 vi.mock('server-only', () => ({}))
 
@@ -111,7 +112,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (enabled) {
     await pool.query('TRUNCATE lead_records CASCADE')
-    await pool.query('TRUNCATE nutshell_leads')
+    await pool.query('TRUNCATE nutshell_leads CASCADE')
   }
 })
 
@@ -128,11 +129,12 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   actor.id = 'rep'
+  actor.dbUnavailable = false
   background.enabled = false
   background.tasks.length = 0
 })
 
-function transcriptFixture() {
+function transcriptFixture(leadId: unknown = 42) {
   background.enabled = true
   vi.spyOn(console, 'log').mockImplementation(() => {})
   const source = {
@@ -164,7 +166,7 @@ function transcriptFixture() {
         searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
         newContact: { id: 3 },
         newSource: { id: 4 },
-        newLead: { id: 42 },
+        newLead: { id: leadId },
         newNote: { id: 77 },
         getLead: {
           id: 42,
@@ -194,7 +196,7 @@ function transcriptFixture() {
 
 const sampleTranscript =
   'Client: Budget is $8,500.\nRep: I will send three locations.\nClient: Email the signed agreement to María.'
-const submitTranscript = (transcript = sampleTranscript) =>
+const submitTranscript = (transcript = sampleTranscript, intake = {}) =>
   POST(
     new NextRequest('http://localhost/api/nutshell/create-lead', {
       method: 'POST',
@@ -204,9 +206,225 @@ const submitTranscript = (transcript = sampleTranscript) =>
         phone: '3035550100',
         email: 'client@example.test',
         transcript,
+        ...intake,
       }),
     }),
   )
+
+const denver = {
+  id: '54382cb9-e289-4d9b-8f50-ab5fe439c972',
+  primary: true,
+  city: 'Denver',
+  state: 'CO',
+  area: '',
+  requestedAt: '2026-12-03T09:45:00Z',
+  status: 'pending',
+}
+
+test('saves the original intake and unpriced target without copying private evidence', async () => {
+  transcriptFixture()
+  const response = await submitTranscript(sampleTranscript, {
+    targetCity: 'Denver',
+    state: 'CO',
+    businessName: 'Dentistry',
+    typeName: 'Est. B2C',
+    leadType: 'Availer',
+    campaignLength: ['3 months', '6 months'],
+    budget: '$2,000 - $3,000 per month',
+    ballpark: '$0',
+    hasMediaExperience: false,
+    notes: 'private details',
+    createdByUserId: 'other',
+    marketInquiries: [denver],
+  })
+  expect(response.status).toBe(200)
+  const { rows } = await pool.query(`SELECT created_by_user_id, intake, inquiry
+    FROM nutshell_leads l JOIN lead_market_inquiries m ON m.lead_id=l.id
+    WHERE nutshell_lead_id=42`)
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({
+    created_by_user_id: 'rep',
+    inquiry: denver,
+    intake: {
+      version: 1,
+      advertiserCategory: 'Dentistry',
+      leadIntent: 'Availer',
+      advertiserType: 'Est. B2C',
+      duration: '3 months, 6 months',
+      otherAdvertising: 'false',
+      budgetSource: 'explicit',
+      budget: {
+        text: '$2,000 - $3,000 per month',
+        low: '2000',
+        high: '3000',
+        period: 'month',
+      },
+      rateEstimate: { text: '$0', low: '0', high: '0' },
+    },
+  })
+  expect(JSON.stringify(rows)).not.toMatch(
+    /private details|client@example|3035550100|Alpine Dental|María/,
+  )
+  expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toMatch(
+    /private details|client@example|3035550100|María/,
+  )
+})
+
+const draft = { targetCity: 'Denver', state: 'CO', marketInquiries: [denver] }
+
+test.each(
+  [true, [42], '4.2e1', '42.0', 0, -1, 2147483648].map((id) => ({ id })),
+)('treats malformed Nutshell API ID $id as unconfirmed', async ({ id }) => {
+  transcriptFixture(id)
+  const response = await submitTranscript('', draft)
+  expect(response.status).toBe(502)
+  expect((await response.json()).error).toMatch(/check nutshell/i)
+  expect((await pool.query('SELECT id FROM nutshell_leads')).rows).toEqual([])
+})
+
+test('blocks replay of even one previously submitted UUID before CRM writes', async () => {
+  transcriptFixture('42')
+  const initial = await submitTranscript('', { ...draft, leadType: '' })
+  expect(await initial.json()).toMatchObject({ leadId: 42, captureGap: false })
+  vi.mocked(fetch).mockClear()
+  const replay = await submitTranscript('', {
+    ...draft,
+    marketInquiries: [
+      { ...denver, id: crypto.randomUUID() },
+      { ...denver, primary: false },
+    ],
+  })
+  expect(replay.status).toBe(409)
+  expect((await replay.json()).error).toMatch(/check nutshell/i)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('fails closed when the database cannot check submitted UUIDs', async () => {
+  transcriptFixture()
+  actor.dbUnavailable = true
+  const response = await submitTranscript('', draft)
+  expect(response.status).toBe(503)
+  expect((await response.json()).error).toMatch(/try again/i)
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('persists campaign details for each requested market', async () => {
+  transcriptFixture()
+  const primary = {
+    ...denver,
+    startMonth: '2027-01',
+    campaignLength: ['3 months'],
+    boardType: 'Digital',
+  }
+  const other = {
+    ...denver,
+    id: crypto.randomUUID(),
+    primary: false,
+    city: 'Boulder',
+    startMonth: '2027-05',
+    campaignLength: ['6 months'],
+    boardType: 'Static',
+  }
+  const response = await submitTranscript('', {
+    ...draft,
+    marketInquiries: [primary, other],
+  })
+  expect(response.status).toBe(200)
+  const { rows } = await pool.query('SELECT inquiry FROM lead_market_inquiries')
+  expect(rows).toEqual(
+    expect.arrayContaining([{ inquiry: primary }, { inquiry: other }]),
+  )
+})
+
+test('rejects an unknown lead intent before CRM writes', async () => {
+  transcriptFixture()
+  expect((await submitTranscript('', { leadType: 'Dentistry' })).status).toBe(
+    400,
+  )
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+test('saves the signed price even when the catalog changes before submission', async () => {
+  transcriptFixture()
+  const pricing = {
+    locationId: 98,
+    city: 'Denver',
+    state: 'CO',
+    market: 'Denver Metro',
+    target: 'Denver, CO',
+    matchPrecision: 'city_state' as const,
+    lookedUpAt: denver.requestedAt,
+    source: 'four_week' as const,
+    ranges: [
+      {
+        label: '4-Week Range',
+        text: '$1,000 - $3,000',
+        low: '1000',
+        high: '3000',
+        currency: 'USD',
+        period: 'four_week' as const,
+      },
+    ],
+  }
+  const receipt = await signMarketReceipt(
+    { userId: actor.id, sessionStartedAt: 123 },
+    denver,
+    pricing,
+  )
+  await pool.query(
+    `INSERT INTO billboard_locations(id,city,state,four_week_range) VALUES(98,'Denver','CO','$9,000 - $10,000')`,
+  )
+  const response = await submitTranscript('', {
+    targetCity: 'Denver',
+    state: 'CO',
+    marketInquiries: [{ ...denver, status: 'available', receipt }],
+  })
+  expect(await response.json()).toMatchObject({ leadId: 42, captureGap: false })
+  await pool.query(`DELETE FROM billboard_locations WHERE id=98`)
+  const { rows } = await pool.query(
+    `SELECT inquiry->'pricing' AS pricing FROM lead_market_inquiries`,
+  )
+  expect(rows).toEqual([{ pricing }])
+})
+
+test.each(
+  [
+    [denver, denver],
+    [{ ...denver, city: 'Pueblo' }],
+    [{ ...denver, status: 'available', receipt: 'forged' }],
+    [{ ...denver, pricing: { low: '1' } }],
+    [{ ...denver, campaignLength: [123] }],
+  ].map((marketInquiries) => ({ marketInquiries })),
+)(
+  'rejects invalid inquiry data before any CRM request: %j',
+  async ({ marketInquiries }) => {
+    transcriptFixture()
+    const response = await submitTranscript('', {
+      targetCity: 'Denver',
+      state: 'CO',
+      marketInquiries,
+    })
+    expect(response.status).toBe(400)
+    expect(fetch).not.toHaveBeenCalled()
+  },
+)
+
+test('does not retry a lead creation with an uncertain outcome', async () => {
+  transcriptFixture()
+  const rpc = globalThis.fetch
+  let attempts = 0
+  vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (JSON.parse(String(init?.body)).method === 'newLead') {
+      attempts++
+      throw new Error('lost response')
+    }
+    return rpc(url, init)
+  })
+  const response = await submitTranscript()
+  expect(attempts).toBe(1)
+  expect(response.status).toBe(502)
+  expect((await response.json()).error).toMatch(/check nutshell/i)
+})
 
 const savedEvidence = () =>
   createAttachmentCapture({
@@ -236,6 +454,46 @@ test.each([
     expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
   },
 )
+
+test('keeps a spoken budget separate from Ballpark without copying the conversation', async () => {
+  transcriptFixture()
+  await submitTranscript(
+    'Sales Rep: Budget is $9,000.\nCaller: Our budget is $2,500 per month. Email me at private@example.test.',
+    { ballpark: '$3,000' },
+  )
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).toMatchObject({
+    budgetSource: 'conversation',
+    budget: { text: '$2,500 per month', low: '2500', period: 'month' },
+    rateEstimate: { low: '3000' },
+  })
+  expect(JSON.stringify(rows)).not.toMatch(/private|9000|9,000/)
+})
+
+test('discards unrelated form text without hiding a clear spoken budget', async () => {
+  transcriptFixture()
+  await submitTranscript('Caller: I can spend $2,500 per month.', {
+    budget: 'call private@example.test',
+    ballpark: '$900, email private@example.test',
+  })
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).toMatchObject({
+    budgetSource: 'conversation',
+    budget: { low: '2500', currency: 'USD', period: 'month' },
+  })
+  expect(JSON.stringify(rows)).not.toContain('private')
+})
+
+test('keeps Ballpark as an estimate when the caller gives no budget', async () => {
+  transcriptFixture()
+  await submitTranscript(
+    'Sales Rep: Is your budget $9,000?\nCaller: What does $4,000 get me?',
+    { ballpark: '$0' },
+  )
+  const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
+  expect(rows[0].intake).not.toHaveProperty('budget')
+  expect(rows[0].intake.rateEstimate.low).toBe('0')
+})
 
 test('preserves real speech beside boilerplate and legitimate advertising discussions', async () => {
   const source = transcriptFixture()
@@ -374,7 +632,7 @@ test('does not capture without a transcript, platform provenance, or cron author
     state: 'idle',
   })
   expect((await savedEvidence().read(42)).notes).toEqual([])
-  await pool.query('TRUNCATE nutshell_leads')
+  await pool.query('TRUNCATE nutshell_leads CASCADE')
   await submitTranscript()
   background.tasks.length = 0
   expect(
@@ -390,7 +648,9 @@ test('does not capture without a transcript, platform provenance, or cron author
     state: 'disabled',
   })
   background.enabled = true
-  await pool.query('UPDATE nutshell_leads SET platform_created_at = NULL')
+  await pool.query(
+    'UPDATE nutshell_leads SET platform_created_at = NULL, intake = NULL',
+  )
   expect(await (await retryCapture(cronRequest())).json()).toEqual({
     state: 'idle',
   })
@@ -657,13 +917,14 @@ test('returns 409 and does not schedule capture when note_delivery changes concu
   expect(stored.state).toBe('attempting')
 })
 
-test('omits noteRecovery when initial local provenance persistence fails', async () => {
-  actor.dbUnavailable = true
+test('omits noteRecovery when local persistence fails after the preflight', async () => {
+  const log = vi.spyOn(console, 'error')
   try {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
         const { method } = JSON.parse(String(init?.body))
+        if (method === 'newLead') actor.dbUnavailable = true
         const results: Record<string, unknown> = {
           findUsers: [{ id: 1, emails: ['rep@example.test'] }],
           searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
@@ -686,6 +947,7 @@ test('omits noteRecovery when initial local provenance persistence fails', async
           phone: '3035550100',
           email: 'client@example.test',
           transcript: 'Caller: $4,000 if available.',
+          ...draft,
         }),
       }),
     )
@@ -694,7 +956,15 @@ test('omits noteRecovery when initial local provenance persistence fails', async
     expect(body.leadId).toBe(42)
     expect(body.noteDelivery?.state).toBe('unknown')
     expect(body.noteRecovery).toBeUndefined()
+    expect(body.captureGap).toBe(true)
+    expect(log).toHaveBeenCalledWith('Lead intake capture failed', {
+      nutshellLeadId: 42,
+    })
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /client@|3035550100|4,000/,
+    )
   } finally {
+    log.mockRestore()
     actor.dbUnavailable = false
   }
 })

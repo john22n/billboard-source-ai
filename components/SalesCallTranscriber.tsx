@@ -73,9 +73,10 @@ function buildNutshellPayload(
     billboardPurpose: valueOrEmpty(formData.billboardPurpose),
     accomplishDetails: valueOrEmpty(formData.accomplishDetails),
     targetAudience: valueOrEmpty(formData.targetAudience),
-    targetCity: valueOrEmpty(formData.targetCity),
-    state: valueOrEmpty(formData.state),
-    targetArea: valueOrEmpty(formData.targetArea),
+    targetCity: formData.targetCity?.trim() ?? '',
+    state: formData.state?.trim() ?? '',
+    targetArea: formData.targetArea?.trim() ?? '',
+    marketInquiries: useFormStore.getState().getMarketInquiries(),
     startMonth: valueOrEmpty(formData.startMonth),
     campaignLength: valueOrEmpty(formData.campaignLength),
     boardType: valueOrEmpty(formData.boardType),
@@ -527,14 +528,11 @@ type TabbedBodyProps = {
   resetTrigger: number
   callerPhone: string
   validationErrors: string[]
-  billboardContext: string
   transcripts: TranscriptionState['transcripts']
   onNutshellSubmit: () => Promise<void>
   isSubmittingNutshell: boolean
   nutshellStatus: 'idle' | 'success' | 'error'
   nutshellMessage: string
-  setIsLoadingBillboard: React.Dispatch<React.SetStateAction<boolean>>
-  setBillboardContext: React.Dispatch<React.SetStateAction<string>>
   onClearAll: () => void
   currentMarketLocation: MarketLocation
   scrollRef: React.RefObject<HTMLDivElement | null>
@@ -681,14 +679,11 @@ function TabbedBody(props: TabbedBodyProps) {
     resetTrigger,
     callerPhone,
     validationErrors,
-    billboardContext,
     transcripts,
     onNutshellSubmit,
     isSubmittingNutshell,
     nutshellStatus,
     nutshellMessage,
-    setIsLoadingBillboard,
-    setBillboardContext,
     onClearAll,
     currentMarketLocation,
     scrollRef,
@@ -813,12 +808,7 @@ function TabbedBody(props: TabbedBodyProps) {
                 forceMount
                 className="mt-0 min-h-0 overflow-hidden data-[state=inactive]:hidden data-[state=active]:flex data-[state=active]:flex-col"
               >
-                <PricingPanel
-                  key={`pricing-${resetTrigger}`}
-                  billboardContext={billboardContext}
-                  setIsLoadingBillboard={setIsLoadingBillboard}
-                  setBillboardContext={setBillboardContext}
-                />
+                <PricingPanel key={`pricing-${resetTrigger}`} />
               </TabsContent>
               <TabsContent
                 value="google-map"
@@ -930,11 +920,6 @@ function useCallerPhone(incomingCall: TwilioState['incomingCall']) {
     const from =
       customFrom || incomingCall?.parameters?.From || routedFrom || ''
     if (!from) return
-    console.log(
-      '📞 Captured caller phone:',
-      from,
-      customFrom ? '(custom param)' : '(parameters.From)',
-    )
     // The Twilio call object is external state; preserve the last captured number.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setCallerPhone(from)
@@ -999,6 +984,7 @@ function useCallLifecycle(
 function useCallSessionProtection(
   sessionIssuedAt: number,
   twilio: TwilioState,
+  clearAll: (newCall: boolean) => void,
   transcription: Pick<
     TranscriptionState,
     'startTranscription' | 'stopTranscription'
@@ -1008,6 +994,7 @@ function useCallSessionProtection(
   const [hasPendingSubmission, setHasPendingSubmission] = useState(false)
   const handleCallAccepted = useCallback(
     (call: { parameters: { CallSid?: string } }) => {
+      clearAll(true)
       setHasPendingSubmission(true)
       void fetch('/api/auth/extend-for-call', {
         method: 'POST',
@@ -1020,7 +1007,7 @@ function useCallSessionProtection(
         (error) => console.error('Failed to extend session for call:', error),
       )
     },
-    [],
+    [clearAll],
   )
   useCallLifecycle(twilio, transcription, sessionIssuedAt, handleCallAccepted)
   const markSubmitted = useCallback(() => setHasPendingSubmission(false), [])
@@ -1086,7 +1073,6 @@ function useTranscriptExtraction(
 
   useEffect(() => {
     if (!formData) return
-    console.log('🎯 Applying extracted data to form:', formData)
     updateFromAI(formData)
   }, [formData, extractionCount, updateFromAI])
   useEffect(() => {
@@ -1162,6 +1148,7 @@ function useNutshellSubmission(
     setNutshellMessage('')
     setValidationErrors([])
     const formData = getFormData()
+    const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
     const payload = buildNutshellPayload(
       formData,
@@ -1176,6 +1163,7 @@ function useNutshellSubmission(
         body: JSON.stringify(payload),
       })
       const result: NutshellResult = await response.json()
+      const stillCurrent = useFormStore.getState().draftEpoch === draft
       if (response.ok && useMockupStore.getState().epoch === mockupEpoch) {
         useMockupStore
           .getState()
@@ -1191,11 +1179,12 @@ function useNutshellSubmission(
         updateSubmissionStatus: setNutshellStatus,
         updateSubmissionMessage: setNutshellMessage,
         setValidationErrors,
-        clearAll,
+        clearAll: () => {
+          if (stillCurrent) clearAll()
+        },
       })
-      if (response.ok) onSuccess()
-    } catch (error) {
-      console.error('Error submitting to Nutshell:', error)
+      if (response.ok && stillCurrent) onSuccess()
+    } catch {
       setNutshellStatus('error')
       setNutshellMessage('Connection failed')
       showErrorToast('Connection to Nutshell failed')
@@ -1225,27 +1214,27 @@ function useClearTranscriber(
   resetExtraction: () => void,
   resetFinalExtraction: () => void,
   setCallerPhone: React.Dispatch<React.SetStateAction<string>>,
-  setBillboardContext: React.Dispatch<React.SetStateAction<string>>,
   setResetTrigger: React.Dispatch<React.SetStateAction<number>>,
 ) {
   const resetForm = useFormStore((store) => store.reset)
-  return useCallback(() => {
-    clearTranscripts()
-    setBillboardContext('')
-    resetExtraction()
-    resetForm()
-    setCallerPhone('')
-    setResetTrigger((previous) => previous + 1)
-    resetFinalExtraction()
-  }, [
-    clearTranscripts,
-    resetExtraction,
-    resetForm,
-    setCallerPhone,
-    setBillboardContext,
-    setResetTrigger,
-    resetFinalExtraction,
-  ])
+  return useCallback(
+    (newCall = false) => {
+      clearTranscripts()
+      resetExtraction()
+      resetForm()
+      if (!newCall) setCallerPhone('')
+      setResetTrigger((previous) => previous + 1)
+      resetFinalExtraction()
+    },
+    [
+      clearTranscripts,
+      resetExtraction,
+      resetForm,
+      setCallerPhone,
+      setResetTrigger,
+      resetFinalExtraction,
+    ],
+  )
 }
 
 type Market = {
@@ -1317,8 +1306,6 @@ type TranscriberContentProps = {
   isLoadingBillboard: boolean
   billboardContext: string
   resetTrigger: number
-  setIsLoadingBillboard: React.Dispatch<React.SetStateAction<boolean>>
-  setBillboardContext: React.Dispatch<React.SetStateAction<string>>
   currentMarketLocation: ReturnType<typeof useMarketLocation>
   scrollRef: React.RefObject<HTMLDivElement | null>
 }
@@ -1333,8 +1320,6 @@ function TranscriberContent({
   isLoadingBillboard,
   billboardContext,
   resetTrigger,
-  setIsLoadingBillboard,
-  setBillboardContext,
   currentMarketLocation,
   scrollRef,
 }: TranscriberContentProps) {
@@ -1372,14 +1357,11 @@ function TranscriberContent({
             resetTrigger={resetTrigger}
             callerPhone={callerPhone}
             validationErrors={nutshell.validationErrors}
-            billboardContext={billboardContext}
             transcripts={transcription.transcripts}
             onNutshellSubmit={nutshell.submit}
             isSubmittingNutshell={nutshell.isSubmittingNutshell}
             nutshellStatus={nutshell.nutshellStatus}
             nutshellMessage={nutshell.nutshellMessage}
-            setIsLoadingBillboard={setIsLoadingBillboard}
-            setBillboardContext={setBillboardContext}
             onClearAll={nutshell.clearAllWithValidation}
             currentMarketLocation={currentMarketLocation}
             scrollRef={scrollRef}
@@ -1399,18 +1381,12 @@ export default function SalesCallTranscriber({
 }) {
   useMockupSession()
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const [billboardContext, setBillboardContext] = useState<string>('')
-  const [isLoadingBillboard, setIsLoadingBillboard] = useState(false)
+  const primary = useFormStore((s) => s.primaryInquiry)
   const [resetTrigger, setResetTrigger] = useState(0)
   const twilio = useTwilioContext()
   const transcription = useOpenAITranscription({
     onStatusChange: twilio.updateStatus,
   })
-  const callSession = useCallSessionProtection(
-    sessionIssuedAt,
-    twilio,
-    transcription,
-  )
   const { callerPhone, setCallerPhone } = useCallerPhone(twilio.incomingCall)
   const extraction = useTranscriptExtraction(
     transcription.transcripts,
@@ -1423,8 +1399,13 @@ export default function SalesCallTranscriber({
     extraction.reset,
     extraction.resetFinalExtraction,
     setCallerPhone,
-    setBillboardContext,
     setResetTrigger,
+  )
+  const callSession = useCallSessionProtection(
+    sessionIssuedAt,
+    twilio,
+    clearAll,
+    transcription,
   )
   const nutshell = useNutshellSubmission(
     extraction.fullTranscript,
@@ -1451,11 +1432,9 @@ export default function SalesCallTranscriber({
       nutshell={nutshell}
       callerPhone={callerPhone}
       isProcessing={isProcessing}
-      isLoadingBillboard={isLoadingBillboard}
-      billboardContext={billboardContext}
+      isLoadingBillboard={primary.status === 'pending'}
+      billboardContext={primary.context ?? ''}
       resetTrigger={resetTrigger}
-      setIsLoadingBillboard={setIsLoadingBillboard}
-      setBillboardContext={setBillboardContext}
       currentMarketLocation={currentMarketLocation}
       scrollRef={scrollRef}
     />

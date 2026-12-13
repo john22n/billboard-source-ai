@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import type { CallIntakeLead as BillboardFormData } from '@/types/lead-intake'
+import type { InquiryStatus, MarketInquiry } from '@/lib/lead-intake'
+import type { MarketPricing, MarketTarget } from '@/lib/market-pricing'
 
 // Re-export the type so other files can import from store
 export type { CallIntakeLead as BillboardFormData } from '@/types/lead-intake'
@@ -26,6 +28,47 @@ export interface MarketData {
   boardType: string
 }
 
+type Inquiry = MarketTarget & {
+  requestedAt: string
+  status: InquiryStatus
+  receipt?: string
+  context?: string
+  pricing?: MarketPricing
+  views?: string
+}
+
+function hasTarget({ city, state, area }: Omit<MarketTarget, 'id'>) {
+  return Boolean(city || state || area)
+}
+
+function marketDraft(
+  fields: Pick<BillboardFormData, 'targetCity' | 'state' | 'targetArea'>,
+  previous?: Inquiry,
+): Inquiry {
+  const [city, state, area] = [
+    fields.targetCity,
+    fields.state,
+    fields.targetArea,
+  ].map((value) => value?.trim() ?? '')
+  if (
+    previous &&
+    city === previous.city &&
+    state === previous.state &&
+    area === previous.area
+  )
+    return previous
+  const retained =
+    previous && hasTarget(previous) && hasTarget({ city, state, area })
+  return {
+    city,
+    state,
+    area,
+    id: retained ? previous.id : crypto.randomUUID(),
+    requestedAt: retained ? previous.requestedAt : new Date().toISOString(),
+    status: 'unpriced',
+  }
+}
+
 type FormFieldKey = keyof BillboardFormData
 
 // Fields that should ALWAYS update from AI (not locked)
@@ -49,7 +92,13 @@ interface FormStore {
 
   // ✅ Additional contacts and markets
   additionalContacts: ContactData[]
-  additionalMarkets: MarketData[]
+  additionalMarkets: (MarketData & { inquiry: Inquiry })[]
+  primaryInquiry: Inquiry
+  draftEpoch: number
+  replaceInquiry: (previous: Inquiry, next: Inquiry) => void
+  getMarketInquiries: () => (Omit<MarketInquiry, 'pricing'> & {
+    receipt?: string
+  })[]
 
   // ✅ Active indices
   activeContactIndex: number
@@ -198,6 +247,8 @@ export const useFormStore = create<FormStore>()((set, get) => ({
   recentlyChangedFields: new Set<string>(),
   additionalContacts: [],
   additionalMarkets: [],
+  primaryInquiry: marketDraft(INITIAL_FIELDS),
+  draftEpoch: 0,
   activeContactIndex: 0,
   activeMarketIndex: 0,
   confirmedLeadType: null,
@@ -215,9 +266,10 @@ export const useFormStore = create<FormStore>()((set, get) => ({
     set((state) => {
       const newUserEditedFields = new Set(state.userEditedFields).add(field)
       const newLockedFields = new Set(state.lockedFields).add(field)
-
+      const fields = { ...state.fields, [field]: value }
       return {
-        fields: { ...state.fields, [field]: value },
+        fields,
+        primaryInquiry: marketDraft(fields, state.primaryInquiry),
         userEditedFields: newUserEditedFields,
         lockedFields: newLockedFields,
         recentlyChangedFields: new Set([field]),
@@ -337,10 +389,7 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       }
 
       // ✅ Skip if user has edited this field (user always wins)
-      if (userEditedFields.has(key)) {
-        console.log(`🔒 Skipping ${key}: user-edited`)
-        continue
-      }
+      if (userEditedFields.has(key)) continue
 
       // =========================================================================
       // PHONE FIELD SPECIAL HANDLING
@@ -370,21 +419,14 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       if (lockedFields.has(key)) {
         // Only update if caller provided DIFFERENT info (correction/expansion)
         if (isDifferentValue(currentValue, value)) {
-          console.log(
-            `🔄 Updating locked field ${key}: caller provided different info`,
-          )
-          console.log(`   Old: "${currentValue}" → New: "${value}"`)
           ;(newFields as Record<string, unknown>)[key] = value
           changed.add(key)
-        } else {
-          console.log(`⏭️ Skipping ${key}: same/similar value`)
         }
         continue
       }
 
       // ✅ Field is not locked - fill it if empty or different
       if (isEmptyValue(currentValue) || isDifferentValue(currentValue, value)) {
-        console.log(`✅ Filling ${key} with:`, value)
         ;(newFields as Record<string, unknown>)[key] = value
         changed.add(key)
         newLockedFields.add(key) // Lock the field after filling
@@ -392,14 +434,12 @@ export const useFormStore = create<FormStore>()((set, get) => ({
     }
 
     if (changed.size > 0) {
-      console.log(`📝 Updated ${changed.size} fields:`, Array.from(changed))
       set({
         fields: newFields,
+        primaryInquiry: marketDraft(newFields, get().primaryInquiry),
         lockedFields: newLockedFields,
         recentlyChangedFields: changed,
       })
-    } else {
-      console.log('📝 No fields updated (all same values or user-edited)')
     }
   },
 
@@ -497,6 +537,38 @@ export const useFormStore = create<FormStore>()((set, get) => ({
   setActiveContactIndex: (index) => set({ activeContactIndex: index }),
 
   // ✅ Market management
+  // Object identity fences in-flight responses even for edits from A to B and back to A.
+  replaceInquiry: (previous, next) =>
+    set((state) => {
+      if (state.primaryInquiry === previous) return { primaryInquiry: next }
+      if (!state.additionalMarkets.some((m) => m.inquiry === previous))
+        return state
+      return {
+        additionalMarkets: state.additionalMarkets.map((m) =>
+          m.inquiry === previous ? { ...m, inquiry: next } : m,
+        ),
+      }
+    }),
+
+  getMarketInquiries: () => {
+    const { fields, primaryInquiry, additionalMarkets } = get()
+    return [{ ...fields, inquiry: primaryInquiry }, ...additionalMarkets]
+      .filter(({ inquiry }) => hasTarget(inquiry))
+      .map(({ inquiry: m, startMonth, campaignLength, boardType }) => ({
+        id: m.id,
+        primary: m === primaryInquiry,
+        startMonth: startMonth || undefined,
+        campaignLength: campaignLength?.length ? campaignLength : undefined,
+        boardType: boardType || undefined,
+        city: m.city,
+        state: m.state,
+        area: m.area,
+        requestedAt: m.requestedAt,
+        status: m.status,
+        receipt: m.receipt,
+      }))
+  },
+
   addMarket: () => {
     const { additionalMarkets } = get()
     if (additionalMarkets.length >= 1) return // Max 1 additional
@@ -511,7 +583,10 @@ export const useFormStore = create<FormStore>()((set, get) => ({
     }
 
     set({
-      additionalMarkets: [...additionalMarkets, newMarket],
+      additionalMarkets: [
+        ...additionalMarkets,
+        { ...newMarket, inquiry: marketDraft(newMarket) },
+      ],
       activeMarketIndex: additionalMarkets.length + 1,
     })
   },
@@ -553,9 +628,11 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       // Additional market
       const { additionalMarkets } = get()
       const additionalIndex = marketIndex - 1
-      const updated = additionalMarkets.map((market, i) =>
-        i === additionalIndex ? { ...market, [field]: value } : market,
-      )
+      const updated = additionalMarkets.map((market, i) => {
+        if (i !== additionalIndex) return market
+        const next = { ...market, [field]: value }
+        return { ...next, inquiry: marketDraft(next, market.inquiry) }
+      })
       set({ additionalMarkets: updated })
     }
   },
@@ -637,6 +714,8 @@ export const useFormStore = create<FormStore>()((set, get) => ({
       recentlyChangedFields: new Set<string>(),
       additionalContacts: [],
       additionalMarkets: [],
+      primaryInquiry: marketDraft(INITIAL_FIELDS),
+      draftEpoch: get().draftEpoch + 1,
       activeContactIndex: 0,
       activeMarketIndex: 0,
       confirmedLeadType: null,

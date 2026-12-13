@@ -34,6 +34,7 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
 }))
 vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
+    startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
@@ -59,7 +60,10 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
   }),
 }))
 vi.mock('@/hooks/useBillboardFormExtraction', () => ({
-  useBillboardFormExtraction: () => ({ cleanup: mocks.cleanup }),
+  useBillboardFormExtraction: () => ({
+    cleanup: mocks.cleanup,
+    reset: vi.fn(),
+  }),
 }))
 vi.mock('@/hooks/useAutoLogout', () => ({ useAutoLogout: vi.fn() }))
 vi.mock('@/hooks/useMockupSession', () => ({ useMockupSession: vi.fn() }))
@@ -68,7 +72,7 @@ vi.mock('@/components/mockup/ArtMockupWizard', () => ({
 }))
 vi.mock('@/components/sales-call', async () => ({
   LeadForm: () => <input aria-label="Lead name" defaultValue="Alpine" />,
-  PricingPanel: () => <p>Pricing</p>,
+  PricingPanel: (await import('./sales-call/PricingPanel')).PricingPanel,
   InventoryExplorerPanel: () => null,
   TranscriptView: (await import('./sales-call/TranscriptView')).TranscriptView,
 }))
@@ -107,6 +111,224 @@ import { NavDocuments } from './nav-documents'
 import { useDashboardStore } from '@/stores/dashboardStore'
 import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
+import * as toasts from '@/lib/error-handling'
+import { marketPricing } from '@/lib/market-pricing'
+
+it('keeps each price receipt and campaign with its draft after reordering', () => {
+  const quote = (city: string, range: string) =>
+    marketPricing(`${city}, CO`, {
+      id: 1,
+      city,
+      state: 'CO',
+      market: null,
+      four_week_range: range,
+      market_range: null,
+      general_range: null,
+    })
+  const store = useFormStore.getState()
+  store.reset()
+  try {
+    store.updateFromAI({
+      targetArea: 'Denver',
+      startMonth: '2027-01',
+      campaignLength: ['3 months'],
+      boardType: 'Digital',
+    })
+    store.addMarket()
+    store.updateMarketField(1, 'targetArea', 'Boulder')
+    store.updateMarketField(1, 'startMonth', '2027-05')
+    store.updateMarketField(1, 'campaignLength', ['6 months'])
+    store.updateMarketField(1, 'boardType', 'Static')
+    const [boulder] = useFormStore.getState().additionalMarkets
+    store.removeMarket(1)
+    store.addMarket()
+    store.updateMarketField(1, 'targetArea', 'Aspen')
+    const [aspen] = useFormStore.getState().additionalMarkets
+    // Seed a multi-additional draft without changing the UI's one-addition limit.
+    useFormStore.setState({ additionalMarkets: [boulder, aspen] })
+    const pending = { ...aspen.inquiry, status: 'pending' as const }
+    store.replaceInquiry(aspen.inquiry, pending)
+    store.replaceInquiry(boulder.inquiry, {
+      ...boulder.inquiry,
+      status: 'available',
+      pricing: quote('Boulder', '$1,700 - $2,000'),
+      receipt: 'signed-$1700',
+    })
+    useFormStore.setState(({ additionalMarkets }) => ({
+      additionalMarkets: [...additionalMarkets].reverse(),
+    }))
+    store.replaceInquiry(pending, {
+      ...pending,
+      status: 'available',
+      pricing: quote('Aspen', '$9,500 - $12,000'),
+      receipt: 'signed-$9500',
+    })
+    expect(
+      useFormStore
+        .getState()
+        .additionalMarkets.map(({ targetArea, inquiry }) => [
+          targetArea,
+          inquiry.pricing?.ranges[0].low,
+        ]),
+    ).toEqual([
+      ['Aspen', '9500'],
+      ['Boulder', '1700'],
+    ])
+    expect(store.getMarketInquiries()).toMatchObject([
+      {
+        primary: true,
+        area: 'Denver',
+        startMonth: '2027-01',
+        campaignLength: ['3 months'],
+        boardType: 'Digital',
+      },
+      { id: aspen.inquiry.id, area: 'Aspen', receipt: 'signed-$9500' },
+      {
+        id: boulder.inquiry.id,
+        area: 'Boulder',
+        receipt: 'signed-$1700',
+        startMonth: '2027-05',
+        campaignLength: ['6 months'],
+        boardType: 'Static',
+      },
+    ])
+  } finally {
+    store.reset()
+  }
+})
+
+it('submits retained targets and receipts only, ignoring superseded lookups and clearing on local capture gaps', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const toast = vi
+    .spyOn(toasts, 'showSuccessToast')
+    .mockImplementation(() => undefined)
+  const warning = vi
+    .spyOn(toasts, 'showErrorToast')
+    .mockImplementation(() => undefined)
+  const store = useFormStore.getState()
+  store.reset()
+  store.updateFromAI({ targetCity: 'Denver', state: 'CO' })
+  store.setBallpark('$0')
+  useDashboardStore.getState().setActiveTab('form')
+  const root = createRoot(
+    document.body.appendChild(document.createElement('div')),
+  )
+  const quote = (receipt: string, text: string) =>
+    Response.json({
+      context: `4-Week Price Range: ${text}`,
+      pricing: {
+        source: 'four_week',
+        ranges: [{ label: '4-Week Range', text }],
+      },
+      receipt,
+    })
+  let finish!: (response: Response) => void
+  const stale = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(quote('primary', '$1 - $2'))
+    .mockReturnValueOnce(stale)
+    .mockResolvedValueOnce(quote('second', '$3 - $4'))
+    .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ leadId: 42, captureGap: true }))
+  vi.stubGlobal('fetch', fetcher)
+  const tick = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(810)
+    })
+  try {
+    await act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+    await tick()
+    await act(async () => {
+      store.addMarket()
+      store.updateMarketField(1, 'targetArea', 'Boulder')
+    })
+    await tick()
+    await act(async () => {
+      store.removeMarket(1)
+      store.addMarket()
+      store.updateMarketField(1, 'targetArea', 'Boulder')
+    })
+    await tick()
+    await act(async () => finish(quote('stale', '$9 - $10')))
+    expect(document.body.textContent).toContain('$3 - $4')
+    await act(async () => store.setActiveMarketIndex(0))
+    expect(document.body.textContent).toContain('$1 - $2')
+    const submit = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Nutshell',
+    )!
+    await act(async () => submit.click())
+    const body = (index: number) =>
+      JSON.parse(fetcher.mock.calls[index][1].body)
+    expect(body(0)).not.toHaveProperty('transcript')
+    expect(document.body.textContent).not.toContain('Caller budget:')
+    expect(body(3)).not.toHaveProperty('budget')
+    expect(body(3)).toMatchObject({
+      ballpark: '$0',
+      marketInquiries: [
+        {
+          id: body(0).inquiry.id,
+          primary: true,
+          city: 'Denver',
+          status: 'available',
+          receipt: 'primary',
+        },
+        {
+          id: body(2).inquiry.id,
+          primary: false,
+          area: 'Boulder',
+          receipt: 'second',
+        },
+      ],
+    })
+    expect(body(2).inquiry.id).not.toBe(body(1).inquiry.id)
+    expect(body(3).marketInquiries[0]).not.toHaveProperty('pricing')
+    await act(async () => store.updateMarketField(1, 'targetArea', 'Aspen'))
+    await act(async () => submit.click())
+    expect(body(4).marketInquiries[1]).toMatchObject({
+      area: 'Aspen',
+      status: 'unpriced',
+    })
+    expect(body(4).marketInquiries[1]).not.toHaveProperty('receipt')
+    expect(toast).toHaveBeenCalledWith('Lead created')
+    expect(useFormStore.getState().additionalMarkets).toHaveLength(0)
+    await tick()
+    expect(fetcher).toHaveBeenCalledTimes(5)
+    const late = Promise.withResolvers<Response>()
+    fetcher
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+    await act(async () => store.updateField('targetArea', 'Aspen'))
+    await tick()
+    await act(async () =>
+      mocks.start.mock.lastCall![0]({ parameters: { CallSid: 'new' } }),
+    )
+    await act(async () => store.updateField('targetArea', 'Aspen'))
+    await act(async () => late.resolve(quote('old-call', '$8 - $9')))
+    await act(async () => submit.click())
+    const [current] = body(7).marketInquiries
+    expect(current).toMatchObject({ area: 'Aspen', status: 'unpriced' })
+    expect(current.id).not.toBe(body(5).inquiry.id)
+    expect(body(7)).not.toHaveProperty('budget')
+    fetcher.mockRejectedValueOnce(new Error('response lost'))
+    await act(async () => submit.click())
+    expect(warning).toHaveBeenLastCalledWith('Connection to Nutshell failed')
+  } finally {
+    await act(async () => root.unmount())
+    document.body.replaceChildren()
+    store.reset()
+    toast.mockRestore()
+    warning.mockRestore()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('keeps the lead and Nutshell submission beside Studio with Google Map and Inventory Explorer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

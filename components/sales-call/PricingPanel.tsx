@@ -1,14 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useFormStore } from '@/stores/formStore'
+import { pricingLocation } from '@/lib/market-pricing'
 import { ChevronDown, ChevronUp } from 'lucide-react'
-
-interface PricingPanelProps {
-  billboardContext: string
-  setIsLoadingBillboard: (loading: boolean) => void
-  setBillboardContext: (context: string) => void
-}
 
 interface PricingCard {
   market: string
@@ -21,194 +16,51 @@ interface PricingCard {
   tiers?: { label: string; range: string }[]
 }
 
-export function PricingPanel({
-  billboardContext,
-  setIsLoadingBillboard,
-  setBillboardContext,
-}: PricingPanelProps) {
-  // ✅ Subscribe directly to only the fields we need from the store
-  const activeMarketIndex = useFormStore((s) => s.activeMarketIndex)
-  const additionalMarkets = useFormStore((s) => s.additionalMarkets)
-  const targetCity = useFormStore((s) => s.fields.targetCity)
-  const state = useFormStore((s) => s.fields.state)
-  const targetArea = useFormStore((s) => s.fields.targetArea)
+export function PricingPanel() {
+  const inquiry = useFormStore((s) =>
+    s.activeMarketIndex === 0
+      ? s.primaryInquiry
+      : s.additionalMarkets[s.activeMarketIndex - 1]?.inquiry,
+  )
+  const replaceInquiry = useFormStore((s) => s.replaceInquiry)
   const [activeTab, setActiveTab] = useState<'estimate' | 'details'>('estimate')
 
   // ✅ Collapsible state for mobile - starts collapsed
   const [isCollapsed, setIsCollapsed] = useState(true)
 
-  // ✅ Use our own loading state, independent of parent
-  const [isLoadingMarket, setIsLoadingMarket] = useState(false)
-
-  // ✅ Store pricing context PER MARKET - keyed by market index
-  const [marketContexts, setMarketContexts] = useState<Record<number, string>>(
-    {},
-  )
-
-  // ✅ Track what location we last fetched for each market
-  const lastFetchedLocations = useRef<Record<number, string>>({})
-
-  // ✅ Debounce timeout ref
-  const fetchTimeoutRef = useRef<NodeJS.Timeout | null>(null)
-
-  // Calculate current location from store state
-  const getCurrentLocation = useCallback((): string => {
-    if (activeMarketIndex === 0) {
-      const city = targetCity?.trim() || ''
-      const stateVal = state?.trim() || ''
-      if (city && stateVal) return `${city}, ${stateVal}`
-      return targetArea?.trim() || ''
-    } else {
-      const market = additionalMarkets[activeMarketIndex - 1]
-      if (!market) return ''
-      const city = market.targetCity?.trim() || ''
-      const stateVal = market.state?.trim() || ''
-      if (city && stateVal) return `${city}, ${stateVal}`
-      return market.targetArea?.trim() || ''
-    }
-  }, [activeMarketIndex, additionalMarkets, state, targetArea, targetCity])
-
-  const currentLocation = getCurrentLocation()
-  const currentMarketContext = marketContexts[activeMarketIndex] || ''
-
-  // ✅ Fetch pricing - completely self-contained
-  const fetchPricingForMarket = useCallback(
-    async (location: string, marketIdx: number) => {
-      if (!location || location.length < 3) return
-
-      // Skip if already fetched this location for this market
-      if (lastFetchedLocations.current[marketIdx] === location) {
-        console.log(
-          `✅ Already fetched for Market #${marketIdx + 1}: ${location}`,
-        )
-        return
-      }
-
-      console.log(`🌐 FETCHING for Market #${marketIdx + 1}: ${location}`)
-
-      setIsLoadingMarket(true)
-      // Only set parent loading for primary market
-      if (marketIdx === 0) {
-        setIsLoadingBillboard(true)
-      }
-
+  const currentLocation = inquiry ? pricingLocation(inquiry) : ''
+  const currentMarketContext = inquiry?.context ?? ''
+  useEffect(() => {
+    if (inquiry?.status !== 'unpriced' || currentLocation.length < 3) return
+    const timer = setTimeout(async () => {
+      const pending = { ...inquiry, status: 'pending' as const }
+      replaceInquiry(inquiry, pending)
       try {
-        const transcript = `The customer is interested in billboard advertising in ${location}.`
-
+        const { id, city, state, area } = inquiry
         const response = await fetch('/api/billboard-pricing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transcript }),
+          body: JSON.stringify({
+            inquiry: { id, city, state, area },
+          }),
         })
-
-        if (response.ok) {
-          const data = await response.json()
-          if (data.context) {
-            console.log(`✅ Got data for Market #${marketIdx + 1}: ${location}`)
-
-            // Store the context for this market
-            setMarketContexts((prev) => ({
-              ...prev,
-              [marketIdx]: data.context,
-            }))
-            lastFetchedLocations.current[marketIdx] = location
-
-            // Update parent context only for primary market
-            if (marketIdx === 0) {
-              setBillboardContext(data.context)
-            }
-          } else {
-            setMarketContexts((prev) => ({ ...prev, [marketIdx]: '' }))
-          }
-        }
-      } catch (error) {
-        console.error('Fetch error:', error)
-        setMarketContexts((prev) => ({ ...prev, [marketIdx]: '' }))
-      } finally {
-        setIsLoadingMarket(false)
-        if (marketIdx === 0) {
-          setIsLoadingBillboard(false)
-        }
+        if (!response.ok) throw new Error('Pricing request failed')
+        const { context, pricing, receipt, topResult } = await response.json()
+        const available = pricing?.ranges?.length > 0
+        replaceInquiry(pending, {
+          ...pending,
+          context,
+          pricing,
+          receipt,
+          views: topResult?.avg_daily_views?.match(/[\d,]+/)?.[0],
+          status: available ? (receipt ? 'available' : 'failed') : 'no_match',
+        })
+      } catch {
+        replaceInquiry(pending, { ...pending, status: 'failed' })
       }
-    },
-    [setBillboardContext, setIsLoadingBillboard],
-  )
-
-  // ✅ Sync billboardContext from parent ONLY for primary market when we don't have our own
-  useEffect(() => {
-    if (activeMarketIndex === 0 && billboardContext && !marketContexts[0]) {
-      console.log('📥 Syncing billboardContext from parent for MKT #1')
-      // Preserve a per-market local cache while accepting the parent's initial value.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setMarketContexts((prev) => ({ ...prev, 0: billboardContext }))
-      // Also mark as fetched based on formData location
-      const loc = getCurrentLocation()
-      if (loc) {
-        lastFetchedLocations.current[0] = loc
-      }
-    }
-  }, [activeMarketIndex, billboardContext, getCurrentLocation, marketContexts])
-
-  // ✅ MAIN EFFECT: Watch for location changes and fetch
-  const additionalMarketsJson = JSON.stringify(
-    additionalMarkets.map((m) => ({
-      city: m.targetCity,
-      state: m.state,
-      area: m.targetArea,
-    })),
-  )
-
-  useEffect(() => {
-    const location = getCurrentLocation()
-
-    console.log(
-      `🔍 Effect check - Market #${activeMarketIndex + 1}, location: "${location}"`,
-    )
-
-    // Clear any pending timeout
-    if (fetchTimeoutRef.current) {
-      clearTimeout(fetchTimeoutRef.current)
-      fetchTimeoutRef.current = null
-    }
-
-    // If no location, clear context for this market
-    if (!location) {
-      // A cleared location invalidates this market's cached pricing immediately.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setMarketContexts((prev) =>
-        prev[activeMarketIndex] ? { ...prev, [activeMarketIndex]: '' } : prev,
-      )
-      delete lastFetchedLocations.current[activeMarketIndex]
-      return
-    }
-
-    // Check if we need to fetch
-    const alreadyFetched =
-      lastFetchedLocations.current[activeMarketIndex] === location
-
-    console.log(`   alreadyFetched: ${alreadyFetched}`)
-
-    if (!alreadyFetched) {
-      // Debounce the fetch
-      console.log(
-        `⏱️ Scheduling fetch for Market #${activeMarketIndex + 1}: ${location}`,
-      )
-      fetchTimeoutRef.current = setTimeout(() => {
-        fetchPricingForMarket(location, activeMarketIndex)
-      }, 800)
-    }
-
-    return () => {
-      if (fetchTimeoutRef.current) {
-        clearTimeout(fetchTimeoutRef.current)
-      }
-    }
-  }, [
-    activeMarketIndex,
-    additionalMarketsJson,
-    fetchPricingForMarket,
-    getCurrentLocation,
-  ])
+    }, 800)
+    return () => clearTimeout(timer)
+  }, [inquiry, currentLocation, replaceInquiry])
 
   // Parse functions
   const parseContextForDetails = (context: string) => {
@@ -237,90 +89,57 @@ export function PricingPanel({
   }
 
   const parsePricingData = (): PricingCard[] => {
-    const contextToUse = currentMarketContext
-    if (!contextToUse?.trim()) return []
+    const pricing = inquiry?.pricing
+    if (!pricing?.ranges.length) return []
 
     const cards: PricingCard[] = []
-
-    const avgViewsMatch = contextToUse.match(
-      /Average\s*Daily\s*Views:\s*([\d,]+)/i,
-    )
-    const fourWeekMatch = contextToUse.match(
-      /4-Week\s*Price\s*Range:\s*(\$[\d,]+\s*-\s*\$[\d,]+)/i,
-    )
-    const marketRangeMatch = contextToUse.match(/Market\s*Range:\s*([^\n.]+)/i)
-    const hasGeneralPricing = /General\s*Pricing:/i.test(contextToUse)
-
-    const marketNameMatch = contextToUse.match(
-      /Market(?:\s*Name)?:\s*([^,\n]+)/i,
-    )
-    const dbMarketName = marketNameMatch?.[1]?.trim() || ''
+    const range = pricing.ranges[0].text
+    const market = currentLocation
 
     // PRIORITY 1: BLUE - has BOTH Average Daily Views AND 4-Week Range
-    if (avgViewsMatch?.[1] && fourWeekMatch?.[1]) {
+    if (inquiry.views && pricing.source === 'four_week') {
       cards.push({
-        market: currentLocation || 'Market',
+        market,
         type: 'avg-views',
         label: 'Avg Daily Views',
-        data: [avgViewsMatch[1]],
+        data: [inquiry.views],
         subtitle: '4-Wk Range',
-        subtitleData: fourWeekMatch[1],
+        subtitleData: range,
         note: '*Rates vary by location.',
       })
     }
     // PRIORITY 2: GREEN - has 4-Week Range only (no avg views)
-    else if (fourWeekMatch?.[1]) {
+    else if (pricing.source === 'four_week') {
       cards.push({
-        market: currentLocation || 'Market',
+        market,
         type: 'four-week-only',
         label: '4-Week Range',
-        data: [fourWeekMatch[1]],
+        data: [range],
         note: '*Rates vary by location.',
       })
     }
     // PRIORITY 3: PURPLE - has Market Range
-    else if (marketRangeMatch?.[1]) {
+    else if (pricing.source === 'market') {
       cards.push({
-        market: currentLocation || 'Market',
+        market,
         type: 'market-range',
         label: 'Market Range',
-        data: [marketRangeMatch[1].trim()],
-        subtitle: dbMarketName || undefined,
+        data: [range],
+        subtitle: pricing.market?.split(',')[0].trim(),
         note: '*This is the known range for the greater market. Check map for city specifc intel.',
       })
     }
     // PRIORITY 4: BLACK - has General Pricing with market size tiers
-    else if (hasGeneralPricing) {
-      const priceRangePattern = /\$[\d,]+\s*-\s*\$[\d,]+/g
-      const generalPricingIndex = contextToUse
-        .toLowerCase()
-        .indexOf('general pricing:')
-      const textAfterGeneral = contextToUse.substring(generalPricingIndex)
-      const rangesAfterGeneral = textAfterGeneral.match(priceRangePattern)
-      const generalRanges = rangesAfterGeneral
-        ? [...new Set(rangesAfterGeneral)]
-        : []
-
-      const tierLabels = ['Small Market', 'Medium Market', 'Large Market']
-      const tiers: { label: string; range: string }[] = []
-
-      if (generalRanges.length >= 3) {
-        tiers.push({ label: tierLabels[0], range: generalRanges[0] })
-        tiers.push({ label: tierLabels[1], range: generalRanges[1] })
-        tiers.push({ label: tierLabels[2], range: generalRanges[2] })
-      } else if (generalRanges.length === 2) {
-        tiers.push({ label: tierLabels[0], range: generalRanges[0] })
-        tiers.push({ label: tierLabels[2], range: generalRanges[1] })
-      } else if (generalRanges.length === 1) {
-        tiers.push({ label: 'Price Range', range: generalRanges[0] })
-      }
-
+    else {
       cards.push({
-        market: currentLocation || 'Market',
+        market,
         type: 'general-range',
         label: 'General Range',
-        data: generalRanges.length === 0 ? ['$750 - $6,000'] : [],
-        tiers: tiers.length > 0 ? tiers : undefined,
+        data: [range],
+        tiers:
+          pricing.source === 'general'
+            ? pricing.ranges.map(({ label, text }) => ({ label, range: text }))
+            : undefined,
         note: '*No specific data. Use general range.',
       })
     }
@@ -346,7 +165,7 @@ export function PricingPanel({
     }
   }
 
-  const isLoadingData = isLoadingMarket
+  const isLoadingData = inquiry?.status === 'pending'
 
   // Get a preview of the pricing for collapsed state
   const getPricingPreview = () => {

@@ -14,6 +14,14 @@ import {
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels } from '@/lib/ai-models'
+import {
+  marketPricing,
+  marketTarget,
+  pricingLocation,
+} from '@/lib/market-pricing'
+import { signMarketReceipt } from '@/lib/market-receipt'
+
+const inquirySchema = marketTarget.optional()
 
 export const dynamic = 'force-dynamic'
 
@@ -24,6 +32,27 @@ function getOpenAIClient() {
     apiKey: serverConfig.openai.requireApiKey(),
   })
   return openaiClient
+}
+
+function lookupInput(body: { inquiry?: unknown; transcript?: unknown }) {
+  const parsed = inquirySchema.safeParse(body.inquiry)
+  if (!parsed.success || (parsed.data && !pricingLocation(parsed.data))) {
+    return NextResponse.json(
+      { error: 'Invalid market inquiry' },
+      { status: 400 },
+    )
+  }
+  const inquiry = parsed.data
+  // Never sign a result selected by a transcript unrelated to the submitted target.
+  const transcript = inquiry
+    ? `The customer is interested in billboard advertising in ${pricingLocation(inquiry)}.`
+    : body.transcript
+  if (typeof transcript !== 'string')
+    return NextResponse.json({ error: 'Invalid transcript' }, { status: 400 })
+  if (transcript.length > 100_000)
+    return NextResponse.json({ error: 'Input too large' }, { status: 400 })
+  if (!transcript.trim()) return NextResponse.json({ context: '' })
+  return { inquiry, transcript }
 }
 
 export async function POST(req: NextRequest) {
@@ -43,17 +72,9 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const { transcript } = await req.json()
-
-    if (typeof transcript !== 'string') {
-      return NextResponse.json({ error: 'Invalid transcript' }, { status: 400 })
-    }
-    if (transcript.length > 100_000) {
-      return NextResponse.json({ error: 'Input too large' }, { status: 400 })
-    }
-    if (transcript.trim().length === 0) {
-      return NextResponse.json({ context: '' })
-    }
+    const input = lookupInput(await req.json())
+    if (input instanceof NextResponse) return input
+    const { inquiry, transcript } = input
 
     console.log('🔍 Extracting location from transcript...')
 
@@ -87,17 +108,14 @@ Transcript: ${transcript}`,
       usage: locationResult.usage,
       sessionId: 'billboard-pricing:location',
     })
-    const extractedLocation = locationResult.text
-
-    if (!extractedLocation || extractedLocation.trim().length === 0) {
-      console.log('❌ No location found in transcript')
+    const extractedLocation = locationResult.text.trim()
+    if (
+      !extractedLocation ||
+      (inquiry && !/^[^,]+,\s*[A-Za-z]{2}$/.test(extractedLocation))
+    ) {
       return NextResponse.json({ context: '' })
     }
-
-    // ✅ Parse city and state from extracted location
-    const locationParts = extractedLocation.split(',').map((s) => s.trim())
-    const city = locationParts[0] || ''
-    const state = locationParts[1] || ''
+    const [city, state] = extractedLocation.split(',').map((s) => s.trim())
 
     // ⭐ Generate 512-dimension embedding using OpenAI SDK directly
     const embeddingResponse = await getOpenAIClient().embeddings.create({
@@ -115,7 +133,8 @@ Transcript: ${transcript}`,
     // ✅ STRICT HYBRID SEARCH: Require both city AND state to match
     const db = await getDb()
     const results = await db.execute(sql`
-      SELECT 
+      SELECT
+        id,
         city,
         state,
         county,
@@ -140,23 +159,19 @@ Transcript: ${transcript}`,
       LIMIT 5
     `)
 
-    console.log('📊 Query returned:', results.rows.length, 'results')
-    if (!results.rows || results.rows.length === 0) {
-      console.log('❌ No matching billboard locations found')
-      return NextResponse.json({ context: '' })
-    }
-
-    const topResult = results.rows[0] as unknown as BillboardRow
-    console.log(`✅ Found ${results.rows.length} matching locations`)
-
-    const formattedContext = formatResults(
-      results.rows as unknown as BillboardRow[],
-    )
+    const rows = results.rows as unknown as BillboardRow[]
+    const topResult = rows[0]
+    const pricing = marketPricing(extractedLocation, topResult)
+    const receipt = inquiry
+      ? await signMarketReceipt(session, inquiry, pricing)
+      : undefined
 
     return NextResponse.json({
-      context: formattedContext,
+      context: formatResults(rows),
       topResult,
       extractedLocation,
+      pricing,
+      receipt,
     })
   } catch (error) {
     if (isMissingConfig(error)) {
@@ -171,6 +186,7 @@ Transcript: ${transcript}`,
 }
 
 interface BillboardRow {
+  id: number
   city: string
   state: string
   county: string | null

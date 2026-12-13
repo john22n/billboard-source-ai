@@ -113,7 +113,7 @@ export async function deliverInitialLeadNote(options: {
     : undefined
   let persisted = false
   try {
-    await upsertNutshellLead({
+    const creation: typeof lead = {
       ...lead,
       noteDelivery,
       transcriptCapture: hasTranscript
@@ -128,7 +128,9 @@ export async function deliverInitialLeadNote(options: {
         attempts: 0,
         nextAttemptAt: new Date().toISOString(),
       },
-    })
+    }
+    // Retry only the atomic local write with the same verified lead and inquiry IDs.
+    await upsertNutshellLead(creation).catch(() => upsertNutshellLead(creation))
     persisted = true
     if (noteDelivery) {
       noteDelivery = await deliverLeadNote(
@@ -147,7 +149,12 @@ export async function deliverInitialLeadNote(options: {
     }
   } catch {
     if (noteDelivery) noteDelivery = { ...noteDelivery, state: 'unknown' }
-    console.error('Failed to persist lead/note delivery metadata')
+    console.error(
+      persisted ? 'Lead note delivery failed' : 'Lead intake capture failed',
+      {
+        nutshellLeadId: lead.nutshellLeadId,
+      },
+    )
   }
   return { noteDelivery, recoverable: persisted }
 }
