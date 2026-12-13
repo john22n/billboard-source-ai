@@ -54,6 +54,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: read
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -85,7 +86,7 @@ jobs:
           project_id: cs-poc-l0o7at4xalxqxcyxekiay2j
           workload_identity_provider: projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/providers/github-actions
           service_account: amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com
-      - name: Apply approved production schema (no data import)
+      - name: Check production backup and apply approved schema (no data import)
         run: node scripts/migrate-production-schema.mjs --github-release
         env:
           GH_TOKEN: ${{ github.token }}
