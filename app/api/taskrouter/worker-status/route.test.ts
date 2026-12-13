@@ -46,11 +46,17 @@ it('keeps a valid login usable after a failed account lookup without authorizing
       email: 'local@billboardsource.com',
       role: 'user',
       workerActivity: 'available',
+      taskRouterWorkerSid: 'WK-local',
     },
   ])
+  mocks.limit.mockClear()
   const recovered = await GET()
   expect(recovered.status).toBe(200)
-  expect(await recovered.json()).toMatchObject({ status: 'available' })
+  expect(await recovered.json()).toEqual({
+    status: 'available',
+    hasWorker: true,
+  })
+  expect(mocks.limit).toHaveBeenCalledTimes(1)
   expect(recovered.headers.get('Cache-Control')).toBe('no-store')
 
   mocks.cookies.mockResolvedValue({ get: () => undefined })
