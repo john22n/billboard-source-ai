@@ -159,7 +159,7 @@ function validateApproval(raw) {
       rollbackPlan: reference,
     })
     .strict()
-    .safeParse(JSON.parse(raw))
+    .safeParse(raw)
   assert(
     parsed.success,
     'Invalid approval: reviewed commit, approver, backup, restore evidence and rollback plan are required',
@@ -173,16 +173,12 @@ function readCliApproval() {
     args.length === 3 && args[0] === '--apply' && args[1] === '--approval',
     'No changes made. Requires --apply --approval <reviewed-approval.json>',
   )
-  return validateApproval(readFileSync(args[2], 'utf8'))
+  return validateApproval(JSON.parse(readFileSync(args[2], 'utf8')))
 }
 
 async function readGithubApproval() {
-  const candidate = await verifyProductionPromotion()
-  assert(
-    process.env.PROD_SCHEMA_APPROVAL,
-    'Production release approval is missing',
-  )
-  const approval = validateApproval(process.env.PROD_SCHEMA_APPROVAL)
+  const candidate = await verifyProductionPromotion({ requireApproval: true })
+  const approval = validateApproval(candidate.approval)
   assert.equal(
     approval.releaseCommit,
     candidate.releaseCommit,

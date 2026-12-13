@@ -61,19 +61,13 @@ function assertRequiredJobs(jobs, run) {
   }
 }
 
-/** Read-only admission check, shared by preflight and the approved runner. */
-export async function verifyProductionPromotion({
-  env = process.env,
-  event,
-  fetch = globalThis.fetch,
-} = {}) {
+function assertTrustedWorkflow(env) {
   const trusted = {
     GITHUB_ACTIONS: 'true',
     GITHUB_EVENT_NAME: 'workflow_run',
     GITHUB_REF: 'refs/heads/main',
     GITHUB_REPOSITORY: repository,
     GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/promote-production-schema.yml@refs/heads/main`,
-    PROD_MIGRATIONS_ENABLED: 'true',
   }
   for (const [key, value] of Object.entries(trusted)) {
     assert.equal(
@@ -82,7 +76,21 @@ export async function verifyProductionPromotion({
       'Requires the trusted enabled production promotion workflow',
     )
   }
+  assert(
+    ['', 'true'].includes(env.PROD_MIGRATIONS_ENABLED),
+    'Production promotion blocked: set PROD_MIGRATIONS_ENABLED to true or remove the repository variable',
+  )
   assert(env.GH_TOKEN, 'GitHub read token is required')
+}
+
+/** Read-only admission check, shared by preflight and the approved runner. */
+export async function verifyProductionPromotion({
+  env = process.env,
+  event,
+  fetch = globalThis.fetch,
+  requireApproval = false,
+} = {}) {
+  assertTrustedWorkflow(env)
   event ??= JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
   const source = event.workflow_run
   assert.equal(event.repository.id, repositoryId, 'Wrong event repository')
@@ -139,6 +147,9 @@ export async function verifyProductionPromotion({
   assert.equal(run.head_sha, source.head_sha, 'Source SHA mismatch')
 
   assertRequiredJobs(await readAttemptJobs(get, run), run)
+  const approval = requireApproval
+    ? await readDeploymentApproval(get, env)
+    : undefined
   const main = await get('/git/ref/heads/main')
   assert.equal(
     main.object.sha,
@@ -146,9 +157,42 @@ export async function verifyProductionPromotion({
     'Release is no longer current main',
   )
   return {
+    approval,
     releaseCommit: run.head_sha,
     runId: run.id,
     runAttempt: run.run_attempt,
+  }
+}
+
+async function readDeploymentApproval(get, env) {
+  // GitHub lists reviews by run, not attempt. Never reuse a previous review.
+  assert.equal(
+    env.GITHUB_RUN_ATTEMPT,
+    '1',
+    'Fresh approval requires a new promotion run',
+  )
+  assert.match(env.GITHUB_RUN_ID, /^\d+$/, 'Invalid approval run ID')
+  const reviews = await get(`/actions/runs/${env.GITHUB_RUN_ID}/approvals`)
+  const production = reviews.filter((review) =>
+    review.environments.some(
+      (environment) => environment.name === 'cloud-sql-production',
+    ),
+  )
+  assert.equal(production.length, 1, 'Expected one production approval')
+  const [review] = production
+  assert.equal(review.state, 'approved', 'Production approval required')
+  assert(
+    env.GITHUB_ACTOR &&
+      review.user.login.toLowerCase() !== env.GITHUB_ACTOR.toLowerCase(),
+    'Independent production approval required',
+  )
+  try {
+    return {
+      ...JSON.parse(review.comment),
+      approvedBy: review.user.login,
+    }
+  } catch {
+    throw new Error('Production approval comment must contain JSON evidence')
   }
 }
 
@@ -166,7 +210,16 @@ if (
       if (process.env.GITHUB_STEP_SUMMARY)
         appendFileSync(
           process.env.GITHUB_STEP_SUMMARY,
-          `## Production schema candidate\n\nRelease: ${releaseCommit}\n\n[Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId})\n\nAll required checks and dev migration succeeded. Production requires independent environment approval and exact-SHA backup, restore, and rollback evidence. Admission is checked again after approval.\n`,
+          `## Production schema candidate
+
+[Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) and dev migration succeeded. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
+
+An independent reviewer must fill in these non-sensitive references and paste the JSON as the **cloud-sql-production** approval comment. Approval applies pending migrations automatically if this commit is still current main.
+
+\`\`\`json
+{"releaseCommit":"${releaseCommit}","backupReference":"","restoreEvidence":"","rollbackPlan":""}
+\`\`\`
+`,
         )
     })
     .catch((error) => {
