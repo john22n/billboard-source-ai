@@ -68,7 +68,7 @@ vi.mock('@/components/mockup/ArtMockupWizard', () => ({
 }))
 vi.mock('@/components/sales-call', async () => ({
   LeadForm: () => <input aria-label="Lead name" defaultValue="Alpine" />,
-  PricingPanel: () => <p>Pricing</p>,
+  PricingPanel: (await import('./sales-call/PricingPanel')).PricingPanel,
   InventoryExplorerPanel: () => null,
   TranscriptView: (await import('./sales-call/TranscriptView')).TranscriptView,
 }))
@@ -107,6 +107,114 @@ import { NavDocuments } from './nav-documents'
 import { useDashboardStore } from '@/stores/dashboardStore'
 import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
+import * as toasts from '@/lib/error-handling'
+
+it('submits retained targets and receipts only, ignoring superseded lookups and clearing on local capture gaps', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const toast = vi
+    .spyOn(toasts, 'showSuccessToast')
+    .mockImplementation(() => undefined)
+  const store = useFormStore.getState()
+  store.reset()
+  store.updateFromAI({ targetCity: 'Denver', state: 'CO', ...{ budget: '$0' } })
+  useDashboardStore.getState().setActiveTab('form')
+  const root = createRoot(
+    document.body.appendChild(document.createElement('div')),
+  )
+  const quote = (receipt: string, text: string) =>
+    Response.json({
+      context: `4-Week Price Range: ${text}`,
+      pricing: {
+        source: 'four_week',
+        ranges: [{ label: '4-Week Range', text }],
+      },
+      receipt,
+    })
+  let finish!: (response: Response) => void
+  const stale = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(quote('primary', '$1 - $2'))
+    .mockReturnValueOnce(stale)
+    .mockResolvedValueOnce(quote('second', '$3 - $4'))
+    .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ leadId: 42, captureGap: true }))
+  vi.stubGlobal('fetch', fetcher)
+  const tick = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(810)
+    })
+  try {
+    await act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+    await tick()
+    await act(async () => {
+      store.addMarket()
+      store.updateMarketField(1, 'targetArea', 'Boulder')
+    })
+    await tick()
+    await act(async () => {
+      store.removeMarket(1)
+      store.addMarket()
+      store.updateMarketField(1, 'targetArea', 'Boulder')
+    })
+    await tick()
+    await act(async () => finish(quote('stale', '$9 - $10')))
+    expect(document.body.textContent).toContain('$3 - $4')
+    await act(async () => store.setActiveMarketIndex(0))
+    expect(document.body.textContent).toContain('$1 - $2')
+    const submit = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Nutshell',
+    )!
+    await act(async () => submit.click())
+    const body = (index: number) =>
+      JSON.parse(fetcher.mock.calls[index][1].body)
+    expect(body(3)).toMatchObject({
+      budget: '$0',
+      marketInquiries: [
+        {
+          id: body(0).inquiry.id,
+          primary: true,
+          city: 'Denver',
+          status: 'available',
+          receipt: 'primary',
+        },
+        {
+          id: body(2).inquiry.id,
+          primary: false,
+          area: 'Boulder',
+          receipt: 'second',
+        },
+      ],
+    })
+    expect(body(2).inquiry.id).not.toBe(body(1).inquiry.id)
+    expect(body(3).marketInquiries[0]).not.toHaveProperty('pricing')
+    await act(async () => store.updateMarketField(1, 'targetArea', 'Aspen'))
+    await act(async () => submit.click())
+    expect(body(4).marketInquiries[1]).toMatchObject({
+      area: 'Aspen',
+      status: 'unpriced',
+    })
+    expect(body(4).marketInquiries[1]).not.toHaveProperty('receipt')
+    expect(toast).toHaveBeenCalledWith(
+      expect.stringMatching(/local.*do not resubmit/i),
+    )
+    expect(useFormStore.getState().additionalMarkets).toHaveLength(0)
+    await tick()
+    expect(fetcher).toHaveBeenCalledTimes(5)
+  } finally {
+    await act(async () => root.unmount())
+    document.body.replaceChildren()
+    store.reset()
+    toast.mockRestore()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('keeps the lead and Nutshell submission beside Studio with Google Map and Inventory Explorer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
