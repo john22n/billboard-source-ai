@@ -12,6 +12,7 @@ import {
   type HydrationExclusionReason,
   type HydrationPendingReason,
 } from './hydrate'
+import { clearedEventId } from './store'
 
 type Database = Awaited<ReturnType<typeof import('@/db').getDb>>
 type InboxEntry = typeof nutshellWebhookInbox.$inferSelect
@@ -96,6 +97,25 @@ async function deliverSnapshot(
   return { status: 'processed', reason: null }
 }
 
+async function readDeliveryState(db: Database, claimed: InboxEntry) {
+  // Read the snapshot and its replacement marker in the same database snapshot.
+  const [state] = await db
+    .select({
+      notification: leadNotifications,
+      cleared: sql<boolean>`exists (
+        select 1 from ${nutshellWebhookInbox}
+        where event_id = ${clearedEventId} and lead_id = ${claimed.leadId}
+      )`,
+    })
+    .from(nutshellWebhookInbox)
+    .leftJoin(
+      leadNotifications,
+      eq(leadNotifications.id, nutshellWebhookInbox.leadId),
+    )
+    .where(eq(nutshellWebhookInbox.id, claimed.id))
+  return state
+}
+
 async function processClaimedLead(
   db: Database,
   claimed: InboxEntry,
@@ -104,57 +124,56 @@ async function processClaimedLead(
   const { leadId, attempts } = claimed
   const { config, cutoff, deadline, fetcher } = context
   const settings = config.leadNotifications
-  let [snapshot] = await db
-    .select()
-    .from(leadNotifications)
-    .where(eq(leadNotifications.id, leadId))
-  if (!snapshot) {
-    if (claimed.origin === 'discovery') {
-      const [scan] = await db
-        .select({ cutoff: leadDiscoveryState.cutoff })
-        .from(leadDiscoveryState)
-        .where(eq(leadDiscoveryState.id, 1))
-      if (!scan || scan.cutoff.getTime() !== cutoff.getTime())
-        return { status: 'pending', reason: 'discovery_cutoff_changed' }
-    }
-    const result = await hydrateLead(leadId, {
-      cutoff,
-      email: settings.integrationEmail,
-      apiKey: config.nutshell.requireApiKey(),
-      fetcher:
-        claimed.origin === 'discovery' ? recoveryFetch(db, fetcher) : fetcher,
-      signal: AbortSignal.timeout(
-        Math.max(1, Math.min(8000, deadline - Date.now())),
-      ),
-    })
-    if (result.status !== 'eligible') return result
-    // Freeze CRM identity before matching an app account. A later retry cannot
-    // replace an unmatched initial recipient with a later owner. Read back the
-    // winning snapshot after a concurrent insert; never deliver our losing one.
-    await db
-      .insert(leadNotifications)
-      .values({
-        id: leadId,
-        assigneeId: result.assigneeId,
-        assigneeEmail: result.assigneeEmail,
-        assignmentEventId: result.assignmentEventId,
-        desktopEligible:
-          claimed.origin === 'discovery'
-            ? false
-            : sql`not exists (
+  const state = await readDeliveryState(db, claimed)
+  if (state.cleared) return { status: 'processed', reason: null }
+  if (state.notification)
+    return deliverSnapshot(db, state.notification, settings, attempts)
+
+  if (claimed.origin === 'discovery') {
+    const [scan] = await db
+      .select({ cutoff: leadDiscoveryState.cutoff })
+      .from(leadDiscoveryState)
+      .where(eq(leadDiscoveryState.id, 1))
+    if (scan?.cutoff.getTime() !== cutoff.getTime())
+      return { status: 'pending', reason: 'discovery_cutoff_changed' }
+  }
+  const result = await hydrateLead(leadId, {
+    cutoff,
+    email: settings.integrationEmail,
+    apiKey: config.nutshell.requireApiKey(),
+    fetcher:
+      claimed.origin === 'discovery' ? recoveryFetch(db, fetcher) : fetcher,
+    signal: AbortSignal.timeout(
+      Math.max(1, Math.min(8000, deadline - Date.now())),
+    ),
+  })
+  if (result.status !== 'eligible') return result
+  // Freeze CRM identity before matching an app account. A later retry cannot
+  // replace an unmatched initial recipient with a later owner. Read back the
+  // winning snapshot after a concurrent insert; never deliver our losing one.
+  await db
+    .insert(leadNotifications)
+    .values({
+      id: leadId,
+      assigneeId: result.assigneeId,
+      assigneeEmail: result.assigneeEmail,
+      assignmentEventId: result.assignmentEventId,
+      desktopEligible:
+        claimed.origin === 'discovery'
+          ? false
+          : sql`not exists (
           select 1 from ${nutshellWebhookInbox} where ${nutshellWebhookInbox.eventId} = ${`recovery:v1:${leadId}`}
           and ${nutshellWebhookInbox.leadId} = ${leadId}
         )`,
-        companyName: result.companyName,
-        leadUrl: result.leadUrl,
-        leadCreatedAt: result.leadCreatedAt,
-      })
-      .onConflictDoNothing()
-    ;[snapshot] = await db
-      .select()
-      .from(leadNotifications)
-      .where(eq(leadNotifications.id, leadId))
-  }
+      companyName: result.companyName,
+      leadUrl: result.leadUrl,
+      leadCreatedAt: result.leadCreatedAt,
+    })
+    .onConflictDoNothing()
+  const [snapshot] = await db
+    .select()
+    .from(leadNotifications)
+    .where(eq(leadNotifications.id, leadId))
   if (!snapshot) return { status: 'pending', reason: null }
   return deliverSnapshot(db, snapshot, settings, attempts)
 }

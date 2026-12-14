@@ -15,6 +15,7 @@ import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createAttachmentCapture } from '@/lib/lead-attachment-capture'
+import { processEmailCapture } from '@/lib/lead-email-capture'
 import { upsertNutshellLead } from '@/lib/dal'
 import { signMarketReceipt } from '@/lib/market-receipt'
 
@@ -53,6 +54,11 @@ vi.mock('@/lib/config', () => ({
   serverConfig: {
     nutshell: { requireApiKey: () => 'test-only' },
     auth: { jwtSecret: 'test-secret-that-is-long-enough-for-hs256-signing' },
+    emailCapture: {
+      enabled: true,
+      accountId: 'synthetic-account',
+      encryptionKey: Buffer.alloc(32, 7).toString('base64'),
+    },
     transcriptCapture: {
       get enabled() {
         return background.enabled
@@ -439,6 +445,30 @@ const cronRequest = () =>
   new Request('http://localhost/api/cron/capture-transcripts', {
     headers: { authorization: 'Bearer test-cron-secret' },
   })
+
+test('capture retries still work before the Lead Intake migration is available', async () => {
+  transcriptFixture()
+  expect((await submitTranscript()).status).toBe(200)
+  background.tasks.length = 0
+  await pool.query(
+    'ALTER TABLE nutshell_leads RENAME COLUMN intake TO staged_intake',
+  )
+  try {
+    expect(await (await retryCapture(cronRequest())).json()).toMatchObject({
+      state: 'completed',
+    })
+    expect((await savedEvidence().read(42)).notes).toHaveLength(1)
+    expect(await processEmailCapture(42)).toEqual({
+      state: 'idle',
+      capturedEmails: 0,
+    })
+    expect(await processEmailCapture(42)).toEqual({ state: 'idle' })
+  } finally {
+    await pool.query(
+      'ALTER TABLE nutshell_leads RENAME COLUMN staged_intake TO intake',
+    )
+  }
+})
 
 test.each([
   'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats. Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC). Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',

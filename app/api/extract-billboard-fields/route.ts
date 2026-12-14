@@ -1,6 +1,7 @@
 // app/api/extract-billboard-fields/route.ts
 import { openai } from '@ai-sdk/openai'
-import { streamObject } from 'ai'
+import { Output, streamText } from 'ai'
+import { providerErrorDetails } from '@/lib/provider-error'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { logOpenAITokenUsage } from '@/lib/dal'
@@ -294,13 +295,19 @@ ${transcript}
 
 Extract all fields according to the schema. Be thorough but accurate.`
 
-    const result = await streamObject({
+    const result = streamText({
       model: openai(aiModels.text),
-      schema: billboardLeadSchema,
+      output: Output.object({ schema: billboardLeadSchema }),
       system: SYSTEM_PROMPT,
       prompt,
       temperature: 0,
-      onFinish: async ({ usage }) => {
+      onError: ({ error }) => {
+        console.error(
+          'Billboard extraction stream failed',
+          providerErrorDetails(error),
+        )
+      },
+      onEnd: async ({ usage }) => {
         try {
           await logOpenAITokenUsage({
             userId: session.userId,
@@ -308,15 +315,21 @@ Extract all fields according to the schema. Be thorough but accurate.`
             usage,
             sessionId: 'extract-billboard-fields',
           })
-        } catch {
-          console.error('Failed to log extraction cost')
+        } catch (error) {
+          console.error(
+            'Failed to log extraction cost',
+            providerErrorDetails(error),
+          )
         }
       },
     })
 
     return result.toTextStreamResponse()
-  } catch {
-    console.error('Billboard field extraction failed')
+  } catch (error) {
+    console.error(
+      'Billboard field extraction failed',
+      providerErrorDetails(error),
+    )
     return Response.json({ error: 'Field extraction failed' }, { status: 500 })
   }
 }

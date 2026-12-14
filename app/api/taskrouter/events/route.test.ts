@@ -4,6 +4,7 @@ const state = vi.hoisted(() => ({
   valid: true,
   status: 'wrapping',
   failUpdate: false,
+  concurrentCompletion: false,
 }))
 
 vi.mock('@/lib/twilio-webhook', () => ({
@@ -40,7 +41,12 @@ vi.mock('twilio', () => ({
             }: {
               assignmentStatus: string
             }) => {
-              if (state.failUpdate) throw new Error('Twilio unavailable')
+              if (state.concurrentCompletion) state.status = 'completed'
+              if (state.failUpdate || state.concurrentCompletion)
+                throw Object.assign(new Error('private provider details'), {
+                  status: 400,
+                  code: 20001,
+                })
               state.status = assignmentStatus
             },
           }),
@@ -63,6 +69,7 @@ describe('TaskRouter wrap-up completion', () => {
     state.valid = true
     state.status = 'wrapping'
     state.failUpdate = false
+    state.concurrentCompletion = false
   })
 
   it('completes wrap-up so the voice slot is released, including duplicate delivery', async () => {
@@ -80,10 +87,25 @@ describe('TaskRouter wrap-up completion', () => {
     expect(state.status).toBe('assigned')
   })
 
+  it('acknowledges completion by conference-end between fetch and update', async () => {
+    state.concurrentCompletion = true
+    expect((await POST(request())).status).toBe(204)
+  })
+
   it('reports a cleanup failure instead of acknowledging success', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
     state.failUpdate = true
     expect((await POST(request())).status).toBe(500)
     expect(state.status).toBe('wrapping')
+    const calls = log.mock.calls
+    log.mockRestore()
+    expect(calls[0][1]).toMatchObject({
+      eventType: 'task.wrapup',
+      taskSid: 'WTtest',
+      code: 20001,
+      status: 400,
+    })
+    expect(JSON.stringify(calls)).not.toContain('private provider details')
   })
 
   it('rejects unsigned wrap-up events without changing the task', async () => {

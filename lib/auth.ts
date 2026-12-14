@@ -178,6 +178,7 @@ export const getSession = cache(async () => {
         role: user.role,
         twilioPhoneNumber: user.twilioPhoneNumber,
         taskRouterWorkerSid: user.taskRouterWorkerSid,
+        workerActivity: user.workerActivity,
       })
       .from(user)
       .where(eq(user.id, payload.userId))
@@ -190,6 +191,7 @@ export const getSession = cache(async () => {
       role: currentUser.role || 'user',
       twilioPhoneNumber: currentUser.twilioPhoneNumber,
       taskRouterWorkerSid: currentUser.taskRouterWorkerSid,
+      workerActivity: currentUser.workerActivity,
       issuedAt: payload.iat as number,
       sessionStartedAt:
         typeof payload.sessionStartedAt === 'number'
