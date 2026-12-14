@@ -83,8 +83,6 @@ export interface ServerConfig {
   runtime: {
     nodeEnv: string
     isProduction: boolean
-    nextPhase: string | null
-    isProductionBuildPhase: boolean
     isVercel: boolean
     vercelEnv: string | null
     isProductionDeployment: boolean
@@ -294,7 +292,6 @@ function cloudSqlFederation(
 export function createServerConfig(env: EnvSource): ServerConfig {
   const nodeEnv = optionalString(env, 'NODE_ENV') ?? 'development'
   const isProduction = nodeEnv === 'production'
-  const nextPhase = optionalString(env, 'NEXT_PHASE')
   const isVercel = optionalString(env, 'VERCEL') != null
   const vercelEnv = optionalString(env, 'VERCEL_ENV')
   const isProductionDeployment = vercelEnv === 'production'
@@ -607,8 +604,6 @@ export function createServerConfig(env: EnvSource): ServerConfig {
     runtime: {
       nodeEnv,
       isProduction,
-      nextPhase,
-      isProductionBuildPhase: nextPhase === 'phase-production-build',
       isVercel,
       vercelEnv,
       isProductionDeployment,

@@ -10,13 +10,16 @@ const restoreAt = Date.parse('2026-12-30T00:00:00-07:00')
 // This decoration must never take down authentication when WebGL or its
 // remote scene is unavailable. The surrounding muted panel is the fallback.
 export class LoginScene extends Component {
-  state = { failed: false, holiday: null as boolean | null }
+  state = { enabled: false, holiday: false }
   private timer?: number
 
   componentDidMount() {
+    const gl = document.createElement('canvas').getContext('webgl2')
+    if (!gl) return
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
     const now = Date.now()
     const holiday = now >= startsAt && now < restoreAt
-    this.setState({ holiday })
+    this.setState({ enabled: true, holiday })
     if (holiday) {
       this.timer = window.setTimeout(
         () => this.setState({ holiday: false }),
@@ -30,11 +33,11 @@ export class LoginScene extends Component {
   }
 
   static getDerivedStateFromError() {
-    return { failed: true }
+    return { enabled: false }
   }
 
   render() {
-    if (this.state.failed || this.state.holiday === null) return null
+    if (!this.state.enabled) return null
 
     if (this.state.holiday) {
       return (

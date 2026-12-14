@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
-  currentUser: vi.fn(),
+  session: vi.fn(),
+  getDb: vi.fn(),
   list: vi.fn(),
   clear: vi.fn(),
 }))
-vi.mock('@/lib/dal', () => ({ getCurrentUser: mocks.currentUser }))
+vi.mock('@/lib/auth', () => ({ getSession: mocks.session }))
+vi.mock('@/db', () => ({ getDb: mocks.getDb }))
 vi.mock('@/lib/lead-notifications/store', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@/lib/lead-notifications/store')>()
@@ -23,8 +25,8 @@ afterEach(() => vi.unstubAllEnvs())
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
-  mocks.currentUser.mockResolvedValue({
-    id: 'rep-a',
+  mocks.session.mockResolvedValue({
+    userId: 'rep-a',
     email: 'sky@billboardsource.com',
   })
   mocks.list.mockResolvedValue([
@@ -49,9 +51,10 @@ it('exposes only the session recipient contract', async () => {
     serverTime: expect.any(String),
   })
   expect(mocks.list).toHaveBeenCalledWith('rep-a')
+  expect(mocks.getDb).not.toHaveBeenCalled()
 })
 it('rejects signed out reads and clears', async () => {
-  mocks.currentUser.mockResolvedValue(null)
+  mocks.session.mockResolvedValue(null)
   expect((await GET(request())).status).toBe(401)
   expect(
     (
@@ -86,8 +89,8 @@ it('advertises SSE only to an allowed preview session, regardless of URL opt-in'
       await GET(new Request('http://localhost/api/lead-notifications'))
     ).json(),
   ).toMatchObject({ transport: 'sse' })
-  mocks.currentUser.mockResolvedValue({
-    id: 'rep-b',
+  mocks.session.mockResolvedValue({
+    userId: 'rep-b',
     email: 'other@example.test',
   })
   expect(await (await GET(request())).json()).toMatchObject({
@@ -116,4 +119,5 @@ it('scopes clear to the session and returns 404 for another or missing notice', 
   expect((await POST(new Request('http://localhost'), context)).status).toBe(
     200,
   )
+  expect(mocks.getDb).not.toHaveBeenCalled()
 })

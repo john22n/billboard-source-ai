@@ -11,6 +11,10 @@ vi.mock('@splinetool/react-spline', () => ({
 it('restores the original scene on an open login page at midnight December 30 in Denver', () => {
   vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const gl: Partial<WebGL2RenderingContext> = { getExtension: () => null }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+    gl as WebGL2RenderingContext,
+  )
   const panel = document.createElement('div')
   const root = createRoot(panel)
   try {
@@ -24,6 +28,22 @@ it('restores the original scene on an open login page at midnight December 30 in
   } finally {
     act(() => root.unmount())
     vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('skips the decorative renderer when WebGL2 cannot start', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(createElement(LoginScene)))
+    expect(container.textContent).toBe('')
+  } finally {
+    act(() => root.unmount())
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }
 })

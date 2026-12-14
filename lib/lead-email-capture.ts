@@ -223,7 +223,13 @@ function dueLeadFilter(leadId: number | undefined, now: Date) {
 async function claimDueLead(leadId: number | undefined, now: Date) {
   const db = await getDb()
   const [lead] = await db
-    .select()
+    .select({
+      id: nutshellLeads.id,
+      nutshellLeadId: nutshellLeads.nutshellLeadId,
+      closedAt: nutshellLeads.closedAt,
+      emailCapture: nutshellLeads.emailCapture,
+      emailCaptureRequestId: nutshellLeads.emailCaptureRequestId,
+    })
     .from(nutshellLeads)
     .where(dueLeadFilter(leadId, now))
     .orderBy(
@@ -249,12 +255,11 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
   const expectedMatch = previous
     ? eq(nutshellLeads.emailCapture, previous)
     : isNull(nutshellLeads.emailCapture)
-  const [claimed] = await db
+  const claimed = await db
     .update(nutshellLeads)
     .set({ emailCapture: claim })
     .where(and(eq(nutshellLeads.id, lead.id), expectedMatch))
-    .returning()
-  if (!claimed) return { status: 'busy' as const }
+  if (claimed.rowCount !== 1) return { status: 'busy' as const }
   return { status: 'claimed' as const, lead, previous, claim }
 }
 
@@ -384,14 +389,13 @@ async function checkpointEmailScan(
     scan: structuredClone(scan),
     knownEmailCount: count,
   }
-  const [saved] = await db
+  const saved = await db
     .update(nutshellLeads)
     .set({ emailCapture: nextClaim })
     .where(
       and(eq(nutshellLeads.id, rowId), eq(nutshellLeads.emailCapture, claim)),
     )
-    .returning()
-  if (!saved) throw new Error('Email capture lease changed')
+  if (saved.rowCount !== 1) throw new Error('Email capture lease changed')
   Object.assign(claim, nextClaim)
 }
 

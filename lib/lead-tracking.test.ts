@@ -87,6 +87,20 @@ afterAll(async () => {
 })
 
 it.skipIf(!enabled)(
+  'processes webhook work without a backlog report and keeps scheduled counts',
+  async () => {
+    await pool.query(`INSERT INTO lead_tracking_inbox (key, lead_id, next_attempt_at)
+      VALUES ('due', 999, now()), ('later', 999, now() + interval '1 hour')`)
+    expect(await processLeadTracking()).toEqual({ processed: 1, failed: 0 })
+    expect(await processLeadTracking(true)).toEqual({
+      processed: 0,
+      failed: 0,
+      pending: 1,
+    })
+  },
+)
+
+it.skipIf(!enabled)(
   'ignores leads without a platform creation record before reading Nutshell',
   async () => {
     await pool.query(`INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)

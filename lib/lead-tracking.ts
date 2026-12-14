@@ -336,7 +336,8 @@ export async function processLeadTracking(scheduled = false) {
       failed++
     }
   }
-  if (scheduled && Date.now() < deadline) {
+  if (!scheduled) return { processed, failed }
+  if (Date.now() < deadline) {
     // Rotate stale leads regardless of open/closed status, so reopenings are found.
     const stale = await db
       .select({

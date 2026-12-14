@@ -60,25 +60,10 @@ export async function GET() {
       return Response.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const db = await getDb()
-    const currentUser = await db
-      .select({
-        workerActivity: user.workerActivity,
-        taskRouterWorkerSid: user.taskRouterWorkerSid,
-      })
-      .from(user)
-      .where(eq(user.id, session.userId))
-      .limit(1)
-      .then((rows) => rows[0])
-
-    if (!currentUser) {
-      return Response.json({ error: 'User not found' }, { status: 404 })
-    }
-
     return Response.json(
       {
-        status: currentUser.workerActivity || 'offline',
-        hasWorker: !!currentUser.taskRouterWorkerSid,
+        status: session.workerActivity || 'offline',
+        hasWorker: !!session.taskRouterWorkerSid,
       },
       {
         headers: {
@@ -115,32 +100,15 @@ export async function POST(req: Request) {
     ] as const)
     const client = twilio(accountSid, authToken)
 
-    const db = await getDb()
-    const currentUser = await db
-      .select({
-        id: user.id,
-        email: user.email,
-        taskRouterWorkerSid: user.taskRouterWorkerSid,
-        twilioPhoneNumber: user.twilioPhoneNumber,
-      })
-      .from(user)
-      .where(eq(user.id, session.userId))
-      .limit(1)
-      .then((rows) => rows[0])
-
-    if (!currentUser) {
-      return Response.json({ error: 'User not found' }, { status: 404 })
-    }
-
     const effectiveStatus = newStatus
 
-    let workerSid = currentUser.taskRouterWorkerSid
+    let workerSid = session.taskRouterWorkerSid
 
     // Recover an existing email-linked worker if the database SID is missing.
     if (!workerSid) {
       const [existingWorker] = await client.taskrouter.v1
         .workspaces(workspaceSid)
-        .workers.list({ friendlyName: currentUser.email, limit: 1 })
+        .workers.list({ friendlyName: session.email, limit: 1 })
       workerSid = existingWorker?.sid
     }
 
@@ -151,12 +119,12 @@ export async function POST(req: Request) {
       const worker = await client.taskrouter.v1
         .workspaces(workspaceSid)
         .workers.create({
-          friendlyName: currentUser.email,
+          friendlyName: session.email,
           activitySid: activitySids[effectiveStatus],
           attributes: JSON.stringify({
-            email: currentUser.email,
-            contact_uri: `client:${currentUser.email}`,
-            phoneNumber: currentUser.twilioPhoneNumber,
+            email: session.email,
+            contact_uri: `client:${session.email}`,
+            phoneNumber: session.twilioPhoneNumber,
             available: effectiveStatus === 'available',
           }),
         })
@@ -198,14 +166,14 @@ export async function POST(req: Request) {
       //   3. Preserve a custom contact_uri if one was already set (e.g. "client:mcdonald")
       //      rather than overriding with the email-based default
       const mergedAttributes: Record<string, unknown> = { ...existingAttrs }
-      mergedAttributes.email = currentUser.email
+      mergedAttributes.email = session.email
       mergedAttributes.available = effectiveStatus === 'available'
-      if (currentUser.twilioPhoneNumber) {
-        mergedAttributes.phoneNumber = currentUser.twilioPhoneNumber
+      if (session.twilioPhoneNumber) {
+        mergedAttributes.phoneNumber = session.twilioPhoneNumber
       }
       // Only set contact_uri from the email if no custom value already exists
       if (!existingAttrs.contact_uri) {
-        mergedAttributes.contact_uri = `client:${currentUser.email}`
+        mergedAttributes.contact_uri = `client:${session.email}`
       }
 
       await retryWorkerUpdate(async () => {
@@ -221,13 +189,14 @@ export async function POST(req: Request) {
     }
 
     // Update database
+    const db = await getDb()
     await db
       .update(user)
       .set({
         workerActivity: effectiveStatus,
         taskRouterWorkerSid: workerSid,
       })
-      .where(eq(user.id, currentUser.id))
+      .where(eq(user.id, session.userId))
 
     return Response.json({
       success: true,
