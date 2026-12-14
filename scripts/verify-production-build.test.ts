@@ -34,6 +34,7 @@ async function check(
   candidate = run,
   migration = job,
   main = sha,
+  evidence: (typeof job)[] = [],
 ) {
   const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
   const replies = new Map<string, unknown>([
@@ -41,7 +42,10 @@ async function check(
       `${api}/actions/workflows/promote-production-schema.yml/runs?head_sha=${sha}&per_page=1`,
       { workflow_runs: [candidate] },
     ],
-    [`${api}/actions/runs/123/attempts/2/jobs`, { jobs: [migration] }],
+    [
+      `${api}/actions/runs/123/attempts/2/jobs`,
+      { jobs: [migration, ...evidence] },
+    ],
     [`${api}/git/ref/heads/main`, { object: { sha: main } }],
   ])
   const fetch = vi.fn(async (url: unknown) =>
@@ -74,6 +78,28 @@ test('only the current migrated release builds for production', async () => {
     check({}, { ...run, head_sha: 'b'.repeat(40) }),
   ).rejects.toThrow()
   await expect(check({}, { ...run, id: 404 })).rejects.toThrow()
+})
+
+test('skipping migration requires explicit read-only proof for this attempt and commit', async () => {
+  const skipped = { ...job, conclusion: 'skipped', steps: [] }
+  const proof = {
+    ...job,
+    name: `Check production journal for ${sha}`,
+    steps: [
+      { name: 'Production journal matches release', conclusion: 'success' },
+    ],
+  }
+  expect(await check({}, run, skipped, sha, [proof])).toBe(3)
+  for (const invalid of [
+    { ...proof, run_attempt: 1 },
+    { ...proof, name: `Check production journal for ${'b'.repeat(40)}` },
+    { ...proof, conclusion: 'failure' },
+    { ...proof, steps: [{ ...proof.steps[0], conclusion: 'skipped' }] },
+  ])
+    await expect(check({}, run, skipped, sha, [invalid])).rejects.toThrow()
+  await expect(
+    check({}, run, { ...job, conclusion: 'failure' }, sha, [proof]),
+  ).rejects.toThrow()
 })
 
 test('a green workflow without a successful apply for this release cannot ship', async () => {
