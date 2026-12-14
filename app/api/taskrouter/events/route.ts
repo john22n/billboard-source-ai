@@ -14,6 +14,7 @@ import {
   recordMissedAttempt,
 } from '@/lib/call-attempt-outcomes'
 import { serverConfig } from '@/lib/config'
+import { providerErrorDetails } from '@/lib/provider-error'
 import { recordConferenceAnswer } from '@/lib/taskrouter-call-state'
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
@@ -50,8 +51,11 @@ async function resetWorkerToBack(workerSid: string, label: string) {
       .workers(workerSid)
       .update({ activitySid: activitySids.available })
     console.log(`✅ Worker ${workerSid} reset to back of queue after ${label}`)
-  } catch {
-    console.error(`❌ Failed to reset worker after ${label}`)
+  } catch (error) {
+    console.error(`❌ Failed to reset worker after ${label}`, {
+      workerSid,
+      ...providerErrorDetails(error),
+    })
   }
 }
 
@@ -103,8 +107,12 @@ async function handleReservationAccepted(
     const busyActivitySid = serverConfig.taskRouter.requireActivitySid('busy')
     await setWorkerActivity(workerSid, busyActivitySid)
     console.log(`✅ Worker ${workerSid} switched to Busy`)
-  } catch {
-    console.error('❌ Failed to switch worker to Busy')
+  } catch (error) {
+    console.error('❌ Failed to switch worker to Busy', {
+      workerSid,
+      reservationSid,
+      ...providerErrorDetails(error),
+    })
   }
 }
 
@@ -218,10 +226,17 @@ async function handleTaskRouterEvent(formData: FormData) {
       const current = await task.fetch()
       // Ignore redeliveries after another callback has completed the task.
       if (current.assignmentStatus === 'wrapping') {
-        await task.update({
-          assignmentStatus: 'completed',
-          reason: 'Call wrap-up finished; releasing voice capacity',
-        })
+        try {
+          await task.update({
+            assignmentStatus: 'completed',
+            reason: 'Call wrap-up finished; releasing voice capacity',
+          })
+        } catch (error) {
+          // Conference-end can complete the same task after our initial fetch.
+          if ((await task.fetch()).assignmentStatus !== 'completed') throw error
+          console.log('Task already completed during wrap-up', { taskSid })
+          break
+        }
         console.log(`✅ Completed wrap-up for task: ${taskSid}`)
       }
       break
@@ -245,14 +260,21 @@ export async function POST(req: Request) {
     return new Response('Forbidden', { status: 403 })
   }
 
+  let formData: FormData | undefined
   try {
-    const formData = await req.formData()
+    formData = await req.formData()
 
     await handleTaskRouterEvent(formData)
 
     return new Response(null, { status: 204 })
-  } catch {
-    console.error('❌ TaskRouter event callback failed')
+  } catch (error) {
+    console.error('❌ TaskRouter event callback failed', {
+      eventType: formData?.get('EventType'),
+      taskSid: formData?.get('TaskSid'),
+      reservationSid: formData?.get('ReservationSid'),
+      workerSid: formData?.get('WorkerSid'),
+      ...providerErrorDetails(error),
+    })
     return new Response(null, { status: 500 })
   }
 }
