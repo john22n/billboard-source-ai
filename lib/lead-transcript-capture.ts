@@ -11,12 +11,12 @@ export function scheduleTranscriptCapture(leadId: number) {
   try {
     after(async () => {
       await processTranscriptCapture(leadId).catch(() => {
-        console.error('Transcript capture pending; scheduled retry required')
+        console.error('Transcript capture pending; manual retry required')
       })
     })
   } catch {
     // Losing this fast path must not turn successful lead delivery into a retry.
-    console.error('Transcript capture deferred to scheduled retry')
+    console.error('Transcript capture could not start; manual retry required')
   }
 }
 

@@ -285,22 +285,25 @@ export async function reconcileLeadPage(page: number) {
   }
 }
 
-/** Durable leased retries. Scheduled runs also reconcile the oldest tracked state. */
-export async function processLeadTracking(scheduled = false) {
+export async function processLeadTracking() {
   if (!serverConfig.leadTracking.enabled)
     return { processed: 0, failed: 0, disabled: true }
   completeStage()
   const db = await getDb()
-  const deadline = Date.now() + 20000
+  const deadline = Date.now() + 260_000
+  await queueStaleLeads(db)
+  // Freeze eligibility so a failed request cannot consume the night in retries.
+  const cutoff = (await db.execute(sql`SELECT now()::text AS cutoff`)).rows[0]
+    .cutoff
   let processed = 0
   let failed = 0
-  for (let i = 0; i < 5 && Date.now() < deadline; i++) {
+  while (Date.now() < deadline) {
     const token = crypto.randomUUID()
     const claimed = await db.execute(sql`
       UPDATE lead_tracking_inbox SET lease_token = ${token},
         next_attempt_at = now() + interval '60 seconds', attempts = attempts + 1
       WHERE key = (SELECT key FROM lead_tracking_inbox
-        WHERE processed_at IS NULL AND next_attempt_at <= now()
+        WHERE processed_at IS NULL AND next_attempt_at <= ${cutoff}::timestamptz
         ORDER BY next_attempt_at, key FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING key, lead_id, event_id, event_at, received_at, attempts
     `)
@@ -336,53 +339,52 @@ export async function processLeadTracking(scheduled = false) {
       failed++
     }
   }
-  if (!scheduled) return { processed, failed }
-  if (Date.now() < deadline) {
-    // Rotate stale leads regardless of open/closed status, so reopenings are found.
-    const stale = await db
-      .select({
-        leadId: nutshellLeads.nutshellLeadId,
-        version: leadTrackingState.version,
-      })
-      .from(nutshellLeads)
-      .leftJoin(
-        leadTrackingState,
-        eq(leadTrackingState.leadId, nutshellLeads.nutshellLeadId),
-      )
-      .where(
-        and(
-          isNotNull(nutshellLeads.platformCreatedAt),
-          or(
-            isNull(leadTrackingState.leadId),
-            lte(leadTrackingState.syncedAt, new Date(Date.now() - 3600000)),
-          ),
-          // A failing job already has its own retry schedule. Skip it so other
-          // stale leads can enter recovery instead of being starved indefinitely.
-          sql`NOT EXISTS (SELECT 1 FROM lead_tracking_inbox i
-          WHERE i.key = 'refresh:' || ${nutshellLeads.nutshellLeadId}::text || ':' || coalesce(${leadTrackingState.version}, 'initial'))`,
-        ),
-      )
-      .orderBy(
-        asc(
-          sql`coalesce(${leadTrackingState.syncedAt}, ${nutshellLeads.platformCreatedAt})`,
-        ),
-        asc(nutshellLeads.nutshellLeadId),
-      )
-      .limit(5)
-    if (stale.length)
-      await db
-        .insert(leadTrackingInbox)
-        .values(
-          stale.map((lead) => ({
-            key: `refresh:${lead.leadId}:${lead.version ?? 'initial'}`,
-            leadId: lead.leadId,
-          })),
-        )
-        .onConflictDoNothing()
-  }
   const [pending] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(leadTrackingInbox)
     .where(isNull(leadTrackingInbox.processedAt))
   return { processed, failed, pending: pending.count }
+}
+
+async function queueStaleLeads(db: Awaited<ReturnType<typeof getDb>>) {
+  // Rotate stale leads regardless of open/closed status, so reopenings are found.
+  const stale = await db
+    .select({
+      leadId: nutshellLeads.nutshellLeadId,
+      version: leadTrackingState.version,
+    })
+    .from(nutshellLeads)
+    .leftJoin(
+      leadTrackingState,
+      eq(leadTrackingState.leadId, nutshellLeads.nutshellLeadId),
+    )
+    .where(
+      and(
+        isNotNull(nutshellLeads.platformCreatedAt),
+        or(
+          isNull(leadTrackingState.leadId),
+          lte(leadTrackingState.syncedAt, new Date(Date.now() - 3600000)),
+        ),
+        // Webhook and retry jobs already refresh the authoritative snapshot.
+        sql`NOT EXISTS (SELECT 1 FROM lead_tracking_inbox i
+          WHERE i.lead_id = ${nutshellLeads.nutshellLeadId} AND i.processed_at IS NULL)`,
+      ),
+    )
+    .orderBy(
+      asc(
+        sql`coalesce(${leadTrackingState.syncedAt}, ${nutshellLeads.platformCreatedAt})`,
+      ),
+      asc(nutshellLeads.nutshellLeadId),
+    )
+    .limit(100)
+  if (stale.length)
+    await db
+      .insert(leadTrackingInbox)
+      .values(
+        stale.map((lead) => ({
+          key: `refresh:${lead.leadId}:${lead.version ?? 'initial'}`,
+          leadId: lead.leadId,
+        })),
+      )
+      .onConflictDoNothing()
 }

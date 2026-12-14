@@ -92,7 +92,7 @@ it.skipIf(!enabled)(
     await pool.query(`INSERT INTO lead_tracking_inbox (key, lead_id, next_attempt_at)
       SELECT id::text, 999, now() FROM generate_series(1, 6) id
       UNION ALL SELECT 'later', 999, now() + interval '1 hour'`)
-    expect(await processLeadTracking(true)).toEqual({
+    expect(await processLeadTracking()).toEqual({
       processed: 6,
       failed: 0,
       pending: 1,
@@ -112,7 +112,7 @@ it.skipIf(!enabled)(
     vi.stubGlobal('fetch', fetcher)
     await refreshTrackedLead(999)
     expect(await readTrackedLead(999)).toEqual({ current: null, history: [] })
-    expect(await processLeadTracking(true)).toMatchObject({
+    expect(await processLeadTracking()).toMatchObject({
       processed: 1,
       pending: 0,
     })
@@ -145,7 +145,7 @@ it.skipIf(!enabled)(
         })
       }),
     )
-    expect(await processLeadTracking(true)).toMatchObject({
+    expect(await processLeadTracking()).toMatchObject({
       processed: 1,
       failed: 0,
     })
@@ -843,7 +843,7 @@ it.skipIf(!enabled)(
       "UPDATE lead_tracking_state SET synced_at = now() - interval '2 hours'",
     )
     unavailable = true
-    expect(await processLeadTracking(true)).toMatchObject({
+    expect(await processLeadTracking()).toMatchObject({
       processed: 1,
       failed: 5,
     })
