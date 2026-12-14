@@ -499,6 +499,158 @@ describe('TwilioProvider connection recovery', () => {
     })
     expect(fetchCredentials).toHaveBeenCalledTimes(3)
   })
+
+  it('stops retrying recovery and telemetry after /api/twilio-token returns 401', async () => {
+    const { devices, container, fetchCredentials } =
+      await renderCallingProvider()
+    fetchCredentials.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Unauthorized - Please log in' }), {
+        status: 401,
+      }),
+    )
+    sendTwilioClientTelemetry.mockClear()
+
+    await act(async () => {
+      devices[0].state = 'unregistered'
+      devices[0].emit('unregistered')
+      await vi.advanceTimersByTimeAsync(60_000)
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+
+    expect(fetchCredentials).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toBe('Calling unavailable')
+    const telemetryEvents = sendTwilioClientTelemetry.mock.calls.map(
+      ([payload]) => payload.event,
+    )
+    expect(
+      telemetryEvents.filter((event) => event === 'device-recovery-start'),
+    ).toHaveLength(1)
+    expect(telemetryEvents).not.toContain('device-recovery-failed')
+  })
+
+  it('stops retrying after /api/twilio-token returns 401 on initial mount', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.mocked(useWorkerStatus).mockReturnValue({
+      status: 'available',
+    } as ReturnType<typeof useWorkerStatus>)
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      locks: { request: vi.fn((_name, _options, owner) => owner()) },
+    })
+    const fetchCredentials = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ error: 'Unauthorized - Please log in' }),
+          { status: 401 },
+        ),
+    )
+    vi.stubGlobal('fetch', fetchCredentials)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.spyOn(console, 'info').mockImplementation(() => undefined)
+
+    function CallingStatus() {
+      const { status, twilioReady } = useTwilioContext()
+      return createElement('output', null, twilioReady ? 'Ready' : status)
+    }
+
+    renderedContainer = document.createElement('div')
+    document.body.append(renderedContainer)
+    renderedRoot = createRoot(renderedContainer)
+    await act(async () => {
+      renderedRoot?.render(
+        createElement(TwilioProvider, null, createElement(CallingStatus)),
+      )
+    })
+    sendTwilioClientTelemetry.mockClear()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+
+    expect(fetchCredentials).toHaveBeenCalledTimes(1)
+    expect(sendTwilioClientTelemetry).not.toHaveBeenCalled()
+  })
+
+  it('does not enter recovery after a terminal token expires', async () => {
+    const { devices, container, fetchCredentials } =
+      await renderCallingProvider()
+    fetchCredentials
+      .mockResolvedValueOnce(
+        createCredentialsResponse(
+          'terminal-token',
+          Math.floor(Date.now() / 1000) + 30,
+        ),
+      )
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: 'Unauthorized - Please log in' }),
+          {
+            status: 401,
+          },
+        ),
+      )
+    sendTwilioClientTelemetry.mockClear()
+
+    await act(async () => {
+      devices[0].emit('tokenWillExpire')
+    })
+    expect(container.textContent).toBe('Calling unavailable')
+
+    await act(async () => {
+      devices[0].emit(
+        'error',
+        Object.assign(new Error('Access Token expired'), { code: 20101 }),
+      )
+      devices[0].state = 'unregistered'
+      devices[0].emit('unregistered')
+      await vi.advanceTimersByTimeAsync(60_000)
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+    })
+
+    expect(fetchCredentials).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toBe('Calling unavailable')
+    expect(sendTwilioClientTelemetry).not.toHaveBeenCalled()
+  })
+
+  it('skips recovery once worker status reports an expired session', async () => {
+    const { devices, container, fetchCredentials } =
+      await renderCallingProvider()
+    vi.mocked(useWorkerStatus).mockReturnValue({
+      status: 'offline',
+      isSessionExpired: true,
+    } as ReturnType<typeof useWorkerStatus>)
+
+    function CallingStatus() {
+      const { status, twilioReady } = useTwilioContext()
+      return createElement('output', null, twilioReady ? 'Ready' : status)
+    }
+
+    await act(async () => {
+      renderedRoot?.render(
+        createElement(TwilioProvider, null, createElement(CallingStatus)),
+      )
+    })
+    sendTwilioClientTelemetry.mockClear()
+
+    await act(async () => {
+      devices[0].state = 'unregistered'
+      devices[0].emit('unregistered')
+      await vi.advanceTimersByTimeAsync(60_000)
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+    })
+
+    expect(fetchCredentials).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toBe('Calling unavailable')
+    expect(sendTwilioClientTelemetry).not.toHaveBeenCalled()
+  })
 })
 
 describe('canShowIncomingNotification', () => {
