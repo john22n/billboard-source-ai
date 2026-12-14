@@ -72,6 +72,7 @@ interface TwilioRuntime {
   deviceRecovery: Promise<boolean> | null
   recoveryNotBefore?: number
   connectionError?: boolean
+  sessionExpired?: boolean
   tabOwnership: TwilioTabOwnership | null
   hasDeviceOwnership: boolean
   tabId: string
@@ -263,6 +264,7 @@ function reportTwilioClientEvent(
   event: TwilioClientEventName,
   options: { call?: Call; error?: unknown; reason?: string } = {},
 ) {
+  if (runtime.sessionExpired) return
   sendTwilioClientTelemetry({
     event,
     occurredAt: new Date().toISOString(),
@@ -819,6 +821,13 @@ function handleDeviceUnregistered(
   device: Device,
 ) {
   if (!isCurrentDevice(runtime, device)) return
+  if (runtime.sessionExpired) {
+    update({
+      twilioReady: false,
+      status: 'Calling unavailable',
+    })
+    return
+  }
 
   // The SDK reconnects its transport and re-registers itself. Give it time
   // before replacing an idle device; never register concurrently with it.
@@ -848,10 +857,13 @@ function bindDeviceEvents(
   device.on('error', (error: Error & { code?: number }) => {
     if (!isCurrentDevice(runtime, device)) return
     if (error.code === ACCESS_TOKEN_INVALID_ERROR_CODE) {
-      void refreshTwilioToken(runtime, update, device)
+      if (!runtime.sessionExpired) {
+        void refreshTwilioToken(runtime, update, device)
+      }
       return
     }
     console.error('Twilio device error:', error)
+    if (runtime.sessionExpired) return
     reportTwilioClientEvent(runtime, 'device-error', { error })
     const connectionError = error.code === 31005 || error.code === 31009
     if (connectionError && !runtime.connectionError) {
@@ -865,6 +877,7 @@ function bindDeviceEvents(
     })
   })
   device.on('tokenWillExpire', () => {
+    if (runtime.sessionExpired) return
     void refreshTwilioToken(runtime, update, device)
   })
   device.audio?.on('deviceChange', () => {
@@ -872,19 +885,37 @@ function bindDeviceEvents(
   })
 }
 
+function isSessionAuthError(error: unknown) {
+  return (
+    error instanceof LoginSessionEndingError ||
+    (error instanceof CredentialRequestError && error.status === 401)
+  )
+}
+
 async function fetchTwilioCredentials(
+  runtime: TwilioRuntime,
   update: UpdateState,
-  canUpdate = () => true,
 ): Promise<TwilioCredentials | null> {
   try {
     return await requestTwilioCredentials()
   } catch (error) {
+    const sessionExpired = isSessionAuthError(error)
+    if (sessionExpired) runtime.sessionExpired = true
     const message = getErrorMessage(error)
-    if (canUpdate()) {
-      update({
-        status: `Token error: ${message}`,
-        deviceError: `Failed to get access token: ${message}`,
-      })
+    if (!runtime.loggedOut) {
+      update(
+        sessionExpired
+          ? {
+              twilioReady: false,
+              status: 'Calling unavailable',
+              deviceError:
+                'Your login session expired. Sign in again to restore calling.',
+            }
+          : {
+              status: `Token error: ${message}`,
+              deviceError: `Failed to get access token: ${message}`,
+            },
+      )
     }
     return null
   }
@@ -903,12 +934,31 @@ class LoginSessionEndingError extends Error {}
 
 async function requestTwilioCredentials(): Promise<TwilioCredentials> {
   const response = await fetch('/api/twilio-token', { cache: 'no-store' })
-  const data = (await response.json()) as Partial<TwilioCredentials> & {
-    error?: string
+  let data: Partial<TwilioCredentials> & { error?: string } = {}
+  try {
+    data = (await response.json()) as Partial<TwilioCredentials> & {
+      error?: string
+    }
+  } catch {
+    if (!response.ok) {
+      throw new CredentialRequestError(
+        response.status === 401
+          ? 'Unauthorized'
+          : `Token request failed (${response.status})`,
+        response.status,
+      )
+    }
+    throw new CredentialRequestError(
+      'Invalid access token response',
+      response.status,
+    )
   }
   const credentialError = getCredentialError(data)
   if (credentialError) {
     throw new CredentialRequestError(credentialError, response.status)
+  }
+  if (response.status === 401) {
+    throw new CredentialRequestError('Unauthorized', 401)
   }
   if (!data.identity) {
     throw new CredentialRequestError(
@@ -979,6 +1029,7 @@ function reportTokenRefreshError(
   device: Device,
 ) {
   console.error('Failed to refresh Twilio access token:', error)
+  if (isSessionAuthError(error)) runtime.sessionExpired = true
   if (!isCurrentDevice(runtime, device)) return
   if (error instanceof LoginSessionEndingError) {
     update({
@@ -1070,7 +1121,7 @@ function exposeDeviceForDebugging(runtime: TwilioRuntime) {
 }
 
 function getInitializationStatus(runtime: TwilioRuntime) {
-  if (runtime.loggedOut) return 'blocked'
+  if (runtime.loggedOut || runtime.sessionExpired) return 'blocked'
   if (!runtime.hasDeviceOwnership) return 'blocked'
   if (runtime.initializing) return 'blocked'
   if (isDeviceRegistered(runtime)) return 'ready'
@@ -1095,11 +1146,13 @@ function discardDevice(runtime: TwilioRuntime, device: Device) {
 async function startTwilioDevice(runtime: TwilioRuntime, update: UpdateState) {
   if (!runtime.hasDeviceOwnership) return false
   prepareCurrentDevice(runtime)
-  const credentials = await fetchTwilioCredentials(
-    update,
-    () => !runtime.loggedOut,
-  )
-  if (!credentials || runtime.loggedOut || !runtime.hasDeviceOwnership) {
+  const credentials = await fetchTwilioCredentials(runtime, update)
+  if (
+    !credentials ||
+    runtime.loggedOut ||
+    runtime.sessionExpired ||
+    !runtime.hasDeviceOwnership
+  ) {
     return false
   }
   update({ userEmail: credentials.identity })
@@ -1157,6 +1210,7 @@ function canReplaceTwilioDevice(runtime: TwilioRuntime) {
   return (
     runtime.hasDeviceOwnership &&
     !runtime.loggedOut &&
+    !runtime.sessionExpired &&
     !runtime.activeCall &&
     !runtime.acceptingCall &&
     !runtime.incomingCall
@@ -1209,6 +1263,7 @@ export async function recoverTwilioDevice(
     try {
       const recovered = await startDevice(runtime, update)
       if (!recovered) {
+        if (runtime.sessionExpired) return false
         reportTwilioClientEvent(runtime, 'device-recovery-failed', {
           reason,
         })
@@ -1462,7 +1517,7 @@ function createContextValue(
 
 function useTwilioController(): TwilioContextType {
   const [state, update] = useReducer(updateTwilioState, initialState)
-  const { status: workerStatus } = useWorkerStatus()
+  const { status: workerStatus, isSessionExpired } = useWorkerStatus()
   const runtimeRef = useRef<TwilioRuntime>(createRuntime(workerStatus))
   // The runtime has stable identity and is deliberately kept outside React state.
   // eslint-disable-next-line react-hooks/refs
@@ -1470,7 +1525,8 @@ function useTwilioController(): TwilioContextType {
 
   useEffect(() => {
     runtime.workerStatus = workerStatus
-  }, [runtime, workerStatus])
+    if (isSessionExpired) runtime.sessionExpired = true
+  }, [isSessionExpired, runtime, workerStatus])
 
   useTwilioLifecycle(runtime, update)
 
