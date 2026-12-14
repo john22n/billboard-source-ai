@@ -8,6 +8,11 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import { GET as cleanup } from '@/app/api/cron/clear-openai-logs/route'
 import { nutshellLeads } from '@/db/schema'
+import {
+  recordMissedAttempt,
+  recordRejectedAttempt,
+} from './call-attempt-outcomes'
+import { serverConfig } from './config'
 import { createServerConfig } from './config-core'
 import { processLeadNotifications } from './lead-notifications/processor'
 
@@ -86,6 +91,56 @@ afterAll(async () => {
   if (started)
     execFileSync('pg_ctl', ['-D', directory, '-m', 'immediate', '-w', 'stop'])
 })
+
+it.runIf(enabled)(
+  'counts rejects and missed calls using UTC across PostgreSQL session zones',
+  async () => {
+    const client = await pool.connect()
+    const production = serverConfig.runtime.isProductionDeployment
+    serverConfig.runtime.isProductionDeployment = true
+    dbMocks.getDb.mockResolvedValue(drizzle(client))
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-05T18:00:00Z')) // Noon Central
+    try {
+      await client.query('BEGIN')
+      await client.query(`SET LOCAL TIME ZONE 'Asia/Tokyo'`)
+      await client.query(`INSERT INTO "User" (id, email, taskrouter_worker_sid)
+        VALUES ('rep', 'rep@example.test', 'worker')`)
+      const reject = () => recordRejectedAttempt({ userId: 'rep' })
+      const missed = () =>
+        recordMissedAttempt({ workerSid: 'worker', reservationSid: 'attempt' })
+      const totals = async () =>
+        (
+          await client.query(
+            `SELECT calls_rejected, calls_missed FROM "User" WHERE id='rep'`,
+          )
+        ).rows[0]
+      await reject()
+      await reject()
+      await missed()
+      expect(await totals()).toEqual({ calls_rejected: 1, calls_missed: 0 })
+
+      await client.query(`SET LOCAL TIME ZONE 'America/Chicago'`)
+      await client.query(
+        `UPDATE "User" SET last_reject_at = (now() AT TIME ZONE 'UTC') - interval '4 seconds' WHERE id='rep'`,
+      )
+      await missed()
+      await reject()
+      expect(await totals()).toEqual({ calls_rejected: 2, calls_missed: 0 })
+      await client.query(
+        `UPDATE "User" SET last_reject_at = (now() AT TIME ZONE 'UTC') - interval '16 seconds' WHERE id='rep'`,
+      )
+      await missed()
+      expect(await totals()).toEqual({ calls_rejected: 2, calls_missed: 1 })
+    } finally {
+      vi.useRealTimers()
+      serverConfig.runtime.isProductionDeployment = production
+      dbMocks.getDb.mockResolvedValue(database)
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  },
+)
 
 it.runIf(enabled)(
   'daily cleanup removes only week-old clears and prevents late redelivery',

@@ -281,6 +281,39 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'finishes capture runs even when the application clock trails PostgreSQL',
+  async () => {
+    const capture = await importer()
+    const request = {
+      leadId: 101,
+      emails: [{ ...scope.emails[0], decision: 'rejected' as const }],
+    }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2000-01-01T00:00:00Z'))
+    try {
+      await expect(capture.capture(request)).resolves.toMatchObject({
+        state: 'completed',
+      })
+      await pool.query(`ALTER TABLE lead_capture_runs ADD CONSTRAINT block_manifest
+        CHECK (manifest = '[]'::jsonb) NOT VALID`)
+      await expect(capture.capture(request)).rejects.toThrow('Capture failed')
+      const { rows } =
+        await pool.query(`SELECT state, ended_at >= started_at AS ordered
+        FROM lead_capture_runs ORDER BY state`)
+      expect(rows).toEqual([
+        { state: 'completed', ordered: true },
+        { state: 'failed', ordered: true },
+      ])
+    } finally {
+      vi.useRealTimers()
+      await pool.query(
+        'ALTER TABLE lead_capture_runs DROP CONSTRAINT IF EXISTS block_manifest',
+      )
+    }
+  },
+)
+
+it.skipIf(!enabled)(
   'records reviewed rejected and uncertain associations without requesting their contents, and denies out-of-scope access',
   async () => {
     const existing = await existingDocument()
