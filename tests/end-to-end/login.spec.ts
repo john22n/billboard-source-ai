@@ -8,6 +8,7 @@ for (const path of ['/', '/login']) {
   test(`login remains usable when the decorative scene fails on ${path}`, async ({
     page,
   }) => {
+    await page.clock.setFixedTime(new Date('2026-12-30T07:00:00Z'))
     await page.route('https://prod.spline.design/**', (route) => route.abort())
     // Spline rethrows asynchronous load failures during render. Wait for React
     // to handle that failure before checking that the form survived it.
