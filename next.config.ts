@@ -9,7 +9,7 @@ const contentSecurityPolicy = [
   "connect-src 'self' https: wss:",
   "media-src 'self' blob: https:",
   "worker-src 'self' blob:",
-  "frame-src 'self' https://geopoepoe.com",
+  "frame-src 'self' https://geopoepoe.com https://app.spline.design/file/40bf5dc4-4f1b-4c1f-8be7-fd672c3bf83f",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
