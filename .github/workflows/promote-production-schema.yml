@@ -41,9 +41,49 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  journal:
+    name: Check production journal for ${{ needs.candidate.outputs.release-sha }}
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      pending: ${{ steps.check.outputs.pending }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.candidate.outputs.release-sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: cs-poc-l0o7at4xalxqxcyxekiay2j
+          workload_identity_provider: projects/789243463553/locations/global/workloadIdentityPools/github-billboard-reader/providers/github-actions
+          service_account: billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com
+      - id: check
+        run: node scripts/migrate-production-schema.mjs --check-journal
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Production journal matches release
+        if: steps.check.outputs.pending == 'false'
+        run: echo 'No production migrations pending. Code promotion still requires approval.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Require a definitive journal result
+        if: steps.check.outputs.pending != 'true' && steps.check.outputs.pending != 'false'
+        run: exit 1
+
   promote:
     name: Approve schema for ${{ needs.candidate.outputs.release-sha }}
-    needs: candidate
+    needs: [candidate, journal]
+    if: needs.journal.outputs.pending == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: cloud-sql-production

@@ -22,13 +22,29 @@ After merge to `main`, release the schema and code separately. Keep **Auto-assig
 
 To avoid shared GitHub API rate limits, set `MIGRATION_READ_TOKEN` as a sensitive **Production** variable in Vercel. Use a fine-grained token for this repository only, with read-only Actions and Contents access. Without it the build uses public GitHub reads and blocks on any verification error.
 
-1. Approve **Promote production schema** in GitHub and wait for success, even if there is no pending SQL. Leave `PROD_MIGRATIONS_ENABLED` unset or set it to `true`. Setting it to `false` blocks new migrations and therefore new production builds. It does not stop an already-running migration.
-2. A production build started before migration success stops before Next.js builds. In Vercel, **Redeploy** the matching `main` commit after approval and migration success. The build checks the latest schema workflow attempt, its exact release job and apply step, and current `main`. If public GitHub API reads fail or hit a rate limit, retry after access recovers. Preview and staging builds do not need a production migration.
+1. Wait for **Promote production schema** in GitHub. It compares the full production journal with the release's ordered migration hashes and timestamps. An exact match skips database approval and all writes. A matching prefix with missing migrations requires approval, even for a code-only PR. A missing, divergent or unreadable journal blocks the release. Leave `PROD_MIGRATIONS_ENABLED` unset or set it to `true`. Setting it to `false` blocks new schema checks and production builds. It does not stop an already-running migration.
+2. If Vercel started the build before the workflow succeeded, **Redeploy** the matching `main` commit. The build requires the latest attempt to show either a successful apply or an explicit **Production journal matches release** result for current `main`. A skipped job alone cannot release code. Preview and staging builds do not need a production migration.
 3. Verify the staged production build still matches current `main`, then select **Promote** in Vercel to approve traffic. The check runs at build time, not when clicking Promote. Do not promote old builds or use a prebuilt upload to bypass it.
 
 On the release PR and again on `main`, **Verify staged release** compares the complete Git tree with the staging tip. It requires successful dev identity, migration and Vercel jobs on the same staging push attempt, plus a successful staging deployment from Vercel. A Preview status or skipped migration cannot qualify. The production candidate must still be current `main` and pass this check, quality, browser, security and disposable migration checks on the same CI attempt. The workflow uses the CI run's `head_sha`, not the promotion workflow's `GITHUB_SHA`.
 
 Production approval waits in its own workflow and concurrency group, leaving main CI and its existing dev serialization independent. After environment approval, admission is checked again from trusted workflow code before checking out the candidate. The runner validates exact-SHA approval and clean checkout before Google authentication, then repeats admission before database access. Advancing main while approval waits makes the old request ineligible; use the newer successful main run. GitHub concurrency is not a FIFO queue and may replace pending requests. A running migration is never canceled by a newer request and finishes under its transaction and advisory lock; the main-ref check is an admission check, not an atomic lock on branch updates.
+
+#### One-time read-only setup before enabling this workflow
+
+The journal check runs without environment approval. Give it a separate identity. Missing access blocks all new releases. Do not relax the migration account's trust policy.
+
+1. Create `billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com`. Grant only Cloud SQL Client and Cloud SQL Instance User scoped to `billboard-source-db-prod`. Register it there as a Cloud SQL IAM service account user.
+2. Create a separate `github-billboard-reader` workload identity pool with provider `github-actions`. Use the issuer, audience, mappings and conditions below, replacing only the environment subject with `repo:john22n/billboard-source-ai:ref:refs/heads/main`. Grant `roles/iam.workloadIdentityUser` on the reader alone to `principalSet://iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-reader/attribute.repository_id/1016437788`.
+3. In `billboard_prod`, have an authorized administrator grant the following privileges. Verify the reader cannot access application tables, write journal rows, create objects or assume the migration role.
+
+```sql
+GRANT CONNECT ON DATABASE billboard_prod TO "billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam";
+GRANT USAGE ON SCHEMA drizzle TO "billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam";
+GRANT SELECT (id, hash, created_at) ON drizzle.__drizzle_migrations TO "billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam";
+```
+
+#### Approval and migration account setup
 
 Before the first promotion, an administrator must:
 
@@ -58,7 +74,7 @@ Before the first promotion, an administrator must:
 
 Only `john22n` (GitHub account ID `15069297`) can approve, including their own releases. Review the candidate SHA, pending SQL and recovery plan. In **Review deployments**, select `cloud-sql-production` and click **Approve and deploy**. Comments are optional and never supply migration inputs.
 
-Before opening a database connection, CI checks Cloud SQL for a successful backup of `billboard-source-db-prod` completed within the last 24 hours. The job logs its ID and completion time. If the lookup fails or no backup qualifies, fix access or wait for a successful backup before retrying. Backup status does not verify a restore. Keep a tested recovery plan.
+Before opening the approved write connection, CI checks Cloud SQL for a successful backup of `billboard-source-db-prod` completed within the last 24 hours. The job logs its ID and completion time. If the lookup fails or no backup qualifies, fix access or wait for a successful backup before retrying. Backup status does not verify a restore. Keep a tested recovery plan.
 
 To retry a failed preflight, choose **Re-run failed jobs** in **Promote production schema** and approve the new deployment. GitHub reports reviews by run, so the runner also checks that the current attempt's exact job waited for the production environment and is now running. A previous job's deployment cannot qualify. If main advanced or CI was superseded, use the latest successful main CI run instead. Inspect the live journal before retrying an ambiguous commit. Runs created before this workflow change still use their original rules.
 

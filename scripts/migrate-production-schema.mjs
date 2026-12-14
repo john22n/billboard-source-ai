@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -11,12 +11,13 @@ import { z } from 'zod'
 import { verifyProductionPromotion } from './verify-production-promotion.mjs'
 
 const owner = 'amp-billboard-db-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
+const reader = 'billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const runtime = 'vercel-billboard-prod@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const instance =
   'cs-poc-l0o7at4xalxqxcyxekiay2j:us-central1:billboard-source-db-prod'
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url))
 
-async function assertProductionIdentity(client) {
+async function assertProductionIdentity(client, expected) {
   const {
     rows: [identity],
   } = await client.query(
@@ -24,8 +25,8 @@ async function assertProductionIdentity(client) {
   )
   assert(
     identity.database === 'billboard_prod' &&
-      identity.username === owner &&
-      identity.login === owner,
+      identity.username === expected &&
+      identity.login === expected,
     'Wrong production database or migration identity',
   )
 }
@@ -57,6 +58,19 @@ async function readVerifiedHistory(client, migrations) {
   return applied
 }
 
+export async function productionMigrationPending(client) {
+  await assertProductionIdentity(client, reader)
+  const migrations = readMigrationFiles({ migrationsFolder })
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+  try {
+    await client.query("SET LOCAL statement_timeout='30s'")
+    const applied = await readVerifiedHistory(client, migrations)
+    return applied.length < migrations.length
+  } finally {
+    await client.query('ROLLBACK')
+  }
+}
+
 async function applyPendingMigrations(client, pending) {
   for (const migration of pending) {
     for (const sql of migration.sql) await client.query(sql)
@@ -69,7 +83,7 @@ async function applyPendingMigrations(client, pending) {
 
 /** Dedicated, idle connection only. The CLI pins the Cloud SQL transport. */
 export async function migrateProductionSchema(client) {
-  await assertProductionIdentity(client)
+  await assertProductionIdentity(client, owner)
   const migrations = readMigrationFiles({ migrationsFolder })
   let committing = false
   await client.query('BEGIN')
@@ -221,7 +235,7 @@ async function approveRollout(githubRelease) {
   assertCheckout()
 }
 
-async function productionAuth(githubRelease) {
+async function productionAuth(githubRelease, user) {
   const { ExternalAccountClient } = await import('google-auth-library')
   const config = JSON.parse(
     readFileSync(
@@ -233,15 +247,17 @@ async function productionAuth(githubRelease) {
   )
   assert.equal(config.type, 'external_account')
   if (githubRelease) {
+    const pool =
+      user === reader ? 'github-billboard-reader' : 'github-billboard-prod'
     assert.equal(
       config.audience,
-      '//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/github-billboard-prod/providers/github-actions',
+      `//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/${pool}/providers/github-actions`,
     )
   } else {
     config.audience =
       '//iam.googleapis.com/projects/789243463553/locations/global/workloadIdentityPools/amp-billboard-prod/providers/amp-oidc'
   }
-  config.service_account_impersonation_url = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${owner}.gserviceaccount.com:generateAccessToken`
+  config.service_account_impersonation_url = `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${user}.gserviceaccount.com:generateAccessToken`
   config.scopes = [
     'https://www.googleapis.com/auth/sqlservice.admin',
     'https://www.googleapis.com/auth/sqlservice.login',
@@ -277,6 +293,20 @@ export async function verifyProductionBackup(auth, now = Date.now()) {
 
 async function main() {
   const args = process.argv.slice(2)
+  if (isDeepStrictEqual(args, ['--check-journal'])) {
+    const { releaseCommit } = await verifyProductionPromotion()
+    assert.equal(
+      execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+      releaseCommit,
+    )
+    const pending = await withProductionClient(
+      await productionAuth(true, reader),
+      reader,
+      productionMigrationPending,
+    )
+    appendFileSync(process.env.GITHUB_OUTPUT, `pending=${pending}\n`)
+    return
+  }
   const verifyOnly = isDeepStrictEqual(args, [
     '--github-release',
     '--verify-only',
@@ -287,15 +317,20 @@ async function main() {
   ].some((mode) => isDeepStrictEqual(args, mode))
   await approveRollout(githubRelease)
   if (verifyOnly) return
-  const auth = await productionAuth(githubRelease)
+  const auth = await productionAuth(githubRelease, owner)
   if (githubRelease) {
     const { id, endTime } = await verifyProductionBackup(auth)
     console.log(`Verified production backup ${id} completed at ${endTime}`)
   }
-  await runMigration(auth)
+  const result = await withProductionClient(
+    auth,
+    owner,
+    migrateProductionSchema,
+  )
+  console.log(JSON.stringify({ outcome: 'committed', ...result }))
 }
 
-async function runMigration(auth) {
+async function withProductionClient(auth, user, operation) {
   const { Connector, AuthTypes, IpAddressTypes } =
     await import('@google-cloud/cloud-sql-connector')
   const { Client } = await import('pg')
@@ -312,14 +347,13 @@ async function runMigration(auth) {
     client = new Client({
       ...transport,
       database: 'billboard_prod',
-      user: owner,
+      user,
       ssl: false,
       connectionTimeoutMillis: 15000,
       application_name: 'billboard-production-schema-migration',
     })
     await client.connect()
-    const result = await migrateProductionSchema(client)
-    console.log(JSON.stringify({ outcome: 'committed', ...result }))
+    return await operation(client)
   } finally {
     try {
       if (client) await client.end()

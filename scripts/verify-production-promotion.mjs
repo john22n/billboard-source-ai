@@ -226,7 +226,7 @@ if (
 
 [Verified CI run, attempt ${runAttempt}](https://github.com/${repository}/actions/runs/${runId}) matched the release to the tested staging deployment and database migration. [Review the SQL](https://github.com/${repository}/tree/${releaseCommit}/drizzle).
 
-In **Review deployments**, select **cloud-sql-production** and click **Approve and deploy**. Comments are optional. Each retry needs a new approval. The runner checks for a successful production backup from the last 24 hours before applying migrations to current main.
+Only if the production journal has pending migrations, select **cloud-sql-production** in **Review deployments** and click **Approve and deploy**. Each migration retry needs a new approval. The runner checks for a successful production backup from the last 24 hours before applying migrations to current main. Vercel code promotion remains separate.
 `,
         )
     })

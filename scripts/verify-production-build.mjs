@@ -49,15 +49,21 @@ export async function verifyProductionBuild({
   const migration = jobs.find((job) => job.name === `Approve schema for ${sha}`)
   assert(migration, `Missing production schema job for ${sha}`)
   assert.equal(migration.run_attempt, run.run_attempt)
-  assert.equal(migration.conclusion, 'success')
+  const skipped = migration.conclusion === 'skipped'
+  const evidence = skipped
+    ? jobs.find((job) => job.name === `Check production journal for ${sha}`)
+    : migration
+  const requiredStep = skipped
+    ? 'Production journal matches release'
+    : 'Check production backup and apply approved schema (no data import)'
+  assert(evidence, `Missing production journal check for ${sha}`)
+  assert.equal(evidence.run_attempt, run.run_attempt)
+  assert.equal(evidence.conclusion, 'success')
   assert(
-    migration.steps.some(
-      (step) =>
-        step.name ===
-          'Check production backup and apply approved schema (no data import)' &&
-        step.conclusion === 'success',
+    evidence.steps.some(
+      (step) => step.name === requiredStep && step.conclusion === 'success',
     ),
-    `No successful production schema apply for ${sha}`,
+    `Missing schema evidence for ${sha}: ${requiredStep}`,
   )
   const main = await get('/git/ref/heads/main')
   assert.equal(main.object.sha, sha, 'Release is no longer current main')
