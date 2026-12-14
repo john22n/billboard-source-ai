@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, vi } from 'vitest'
+import { verifyProductionBuild } from './verify-production-build.mjs'
 
 const sha = 'a'.repeat(40)
 const env = {
@@ -34,8 +35,6 @@ async function check(
   migration = job,
   main = sha,
 ) {
-  const path = './verify-production-build.mjs'
-  const { verifyProductionBuild } = await import(path)
   const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
   const replies = new Map<string, unknown>([
     [
@@ -45,12 +44,15 @@ async function check(
     [`${api}/actions/runs/123/attempts/2/jobs`, { jobs: [migration] }],
     [`${api}/git/ref/heads/main`, { object: { sha: main } }],
   ])
-  const fetch = vi.fn(async (url: string) =>
-    replies.has(url)
-      ? Response.json(replies.get(url))
+  const fetch = vi.fn(async (url: unknown) =>
+    replies.has(String(url))
+      ? Response.json(replies.get(String(url)))
       : new Response(null, { status: 403 }),
   )
-  await verifyProductionBuild({ env: { ...env, ...overrides }, fetch })
+  await verifyProductionBuild({
+    env: { NODE_ENV: 'test', ...env, ...overrides },
+    fetch,
+  })
   return fetch.mock.calls.length
 }
 

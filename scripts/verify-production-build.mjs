@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
+
+export async function verifyProductionBuild({
+  env = process.env,
+  fetch = globalThis.fetch,
+} = {}) {
+  if (['preview', 'staging', 'development'].includes(env.VERCEL_ENV)) return
+  assert.equal(env.VERCEL_ENV, 'production', 'Unknown Vercel environment')
+  assert.equal(env.VERCEL_GIT_COMMIT_REF, 'main', 'Production requires main')
+  const sha = env.VERCEL_GIT_COMMIT_SHA
+  assert.match(sha, /^[0-9a-f]{40}$/, 'Missing production commit')
+
+  const signal = AbortSignal.timeout(30_000)
+  const token = env.MIGRATION_READ_TOKEN
+  async function get(path) {
+    const response = await fetch(api + path, {
+      signal,
+      redirect: 'error',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    assert(
+      response.ok,
+      `Cannot verify migration: GitHub HTTP ${response.status}`,
+    )
+    return response.json()
+  }
+
+  const {
+    workflow_runs: [run],
+  } = await get(
+    `/actions/workflows/promote-production-schema.yml/runs?head_sha=${sha}&per_page=1`,
+  )
+  const retry = `Redeploy ${sha} after Promote production schema succeeds`
+  assert(run, retry)
+  assert.equal(run.event, 'workflow_run')
+  assert.equal(run.head_branch, 'main')
+  assert.equal(run.head_sha, sha)
+  assert.equal(run.status, 'completed', retry)
+  assert.equal(run.conclusion, 'success', retry)
+
+  // A workflow can be green with a skipped job, or target a different upstream SHA.
+  const { jobs } = await get(
+    `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
+  )
+  const migration = jobs.find((job) => job.name === `Approve schema for ${sha}`)
+  assert(migration, `Missing production schema job for ${sha}`)
+  assert.equal(migration.run_attempt, run.run_attempt)
+  assert.equal(migration.conclusion, 'success')
+  assert(
+    migration.steps.some(
+      (step) =>
+        step.name ===
+          'Check production backup and apply approved schema (no data import)' &&
+        step.conclusion === 'success',
+    ),
+    `No successful production schema apply for ${sha}`,
+  )
+  const main = await get('/git/ref/heads/main')
+  assert.equal(main.object.sha, sha, 'Release is no longer current main')
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  await verifyProductionBuild()
+}
