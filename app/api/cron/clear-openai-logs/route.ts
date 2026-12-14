@@ -5,6 +5,7 @@ import {
   serverConfig,
 } from '@/lib/config'
 import { clearExpiredReportedIssues, clearMonthlyOpenAILogs } from '@/lib/dal'
+import { deleteExpiredNotifications } from '@/lib/lead-notifications/store'
 import { clearExpiredRateLimits } from '@/lib/rate-limit'
 
 export async function GET(request: NextRequest) {
@@ -23,18 +24,24 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  const [deletedCount, deletedRateLimitBuckets, deletedReportedIssues] =
-    await Promise.all([
-      clearMonthlyOpenAILogs(),
-      clearExpiredRateLimits(),
-      clearExpiredReportedIssues(),
-    ])
+  const [
+    deletedCount,
+    deletedRateLimitBuckets,
+    deletedReportedIssues,
+    deletedNotifications,
+  ] = await Promise.all([
+    clearMonthlyOpenAILogs(),
+    clearExpiredRateLimits(),
+    clearExpiredReportedIssues(),
+    deleteExpiredNotifications(),
+  ])
 
   return NextResponse.json({
     success: true,
     deletedCount,
     deletedRateLimitBuckets,
     deletedReportedIssues,
+    deletedNotifications,
     clearedBefore: new Date(
       new Date().getFullYear(),
       new Date().getMonth(),

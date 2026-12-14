@@ -1,11 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { NextRequest } from 'next/server'
 import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { GET as cleanup } from '@/app/api/cron/clear-openai-logs/route'
 import { nutshellLeads } from '@/db/schema'
+import { createServerConfig } from './config-core'
+import { processLeadNotifications } from './lead-notifications/processor'
 
 const dbMocks = vi.hoisted(() => ({
   getDb: vi.fn(),
@@ -82,6 +86,62 @@ afterAll(async () => {
   if (started)
     execFileSync('pg_ctl', ['-D', directory, '-m', 'immediate', '-w', 'stop'])
 })
+
+it.runIf(enabled)(
+  'daily cleanup removes only week-old clears and prevents late redelivery',
+  async () => {
+    vi.stubEnv('CRON_SECRET', 'local-test')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'))
+    try {
+      await pool.query(`INSERT INTO lead_notifications
+      (id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at,created_at,cleared_at)
+      SELECT id,'301-users','test@example.test','101-events','Example','https://example.test',
+        '2026-11-01','2026-11-01',cleared::timestamptz FROM (VALUES
+        ('1-leads','2026-12-05T23:59:59.999Z'),('2-leads','2026-12-06T00:00:00Z'),
+        ('3-leads','2026-12-12T00:00:00Z'),('4-leads',NULL)) AS fixtures(id,cleared)`)
+      const run = () =>
+        cleanup(
+          new NextRequest('https://example.test/api/cron/clear-openai-logs', {
+            headers: { authorization: 'Bearer local-test' },
+          }),
+        )
+      expect(await (await run()).json()).toMatchObject({
+        deletedNotifications: 1,
+      })
+      expect(await (await run()).json()).toMatchObject({
+        deletedNotifications: 0,
+      })
+      expect(
+        (await pool.query('SELECT id FROM lead_notifications ORDER BY id'))
+          .rows,
+      ).toEqual([{ id: '2-leads' }, { id: '3-leads' }, { id: '4-leads' }])
+
+      await pool.query(
+        `INSERT INTO nutshell_webhook_inbox (event_id,lead_id) VALUES ('999-events','1-leads')`,
+      )
+      const fetcher = vi.fn<typeof fetch>()
+      const config = createServerConfig({
+        NUTSHELL_NOTIFICATIONS_ENABLED: 'true',
+        LEAD_NOTIFICATIONS_LAUNCH_CUTOFF: '2026-10-01T00:00:00Z',
+        LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST: 'test@example.test',
+        NUTSHELL_API_KEY: 'local-test',
+      })
+      await processLeadNotifications({ config, fetcher })
+      expect(fetcher).not.toHaveBeenCalled()
+      expect(
+        (
+          await pool.query(
+            `SELECT status FROM nutshell_webhook_inbox WHERE event_id='999-events'`,
+          )
+        ).rows,
+      ).toEqual([{ status: 'processed' }])
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllEnvs()
+    }
+  },
+)
 
 it.runIf(enabled)(
   'preserves production admin totals independently of tracing stage and keeps evidence server-only',

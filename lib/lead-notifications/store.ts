@@ -1,8 +1,29 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { and, asc, eq, isNull, sql } from 'drizzle-orm'
 import { getDb } from '@/db'
-import { leadNotifications, user } from '@/db/schema'
+import { leadNotifications, nutshellWebhookInbox, user } from '@/db/schema'
 import { serverConfig } from '@/lib/config'
+
+export const clearedEventId = 'cleared:v1'
+
+export async function deleteExpiredNotifications() {
+  const db = await getDb()
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+  // Keep only a lead ID for replay protection, atomically with the deletion.
+  const result = await db.execute(sql`
+    WITH expired AS (
+      DELETE FROM ${leadNotifications}
+      WHERE cleared_at < ${cutoff.toISOString()}::timestamptz
+      RETURNING id
+    ), remembered AS (
+      INSERT INTO ${nutshellWebhookInbox} (event_id, lead_id, origin, status)
+      SELECT ${clearedEventId}, id, 'cleanup', 'processed' FROM expired
+      ON CONFLICT (event_id, lead_id) DO NOTHING
+    )
+    SELECT count(*)::int AS deleted FROM expired
+  `)
+  return result.rows[0].deleted
+}
 
 export const leadIdPattern = /^[1-9]\d{0,19}-leads$/
 
