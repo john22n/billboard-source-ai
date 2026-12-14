@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   startAuthentication,
@@ -17,15 +17,28 @@ import {
   getErrorMessage,
 } from '@/lib/error-handling'
 
-type LoginStep = 'email' | 'passkey' | 'password'
+const stepDescription = {
+  email: 'Enter your email below to login',
+  passkey: 'Authenticating with passkey...',
+  password: 'Enter your password to continue',
+}
+
+const subscribe = () => () => {}
 
 export function LoginForm({ className }: { className?: string }) {
   const router = useRouter()
-  const [step, setStep] = useState<LoginStep>('email')
+  // A native submit before hydration would reload the page and lose the email.
+  const ready = useSyncExternalStore(
+    subscribe,
+    () => true,
+    () => false,
+  )
+  const [step, setStep] = useState<keyof typeof stepDescription>('email')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const emailDisabled = !ready || isLoading
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -161,9 +174,7 @@ export function LoginForm({ className }: { className?: string }) {
       <div className="flex flex-col items-center gap-2 text-center">
         <h1 className="text-2xl font-bold">Login to your account</h1>
         <p className="text-muted-foreground text-sm text-balance">
-          {step === 'email' && 'Enter your email below to login'}
-          {step === 'passkey' && 'Authenticating with passkey...'}
-          {step === 'password' && 'Enter your password to continue'}
+          {stepDescription[step]}
         </p>
       </div>
 
@@ -179,7 +190,7 @@ export function LoginForm({ className }: { className?: string }) {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="m@example.com"
               required
-              disabled={isLoading}
+              disabled={emailDisabled}
               aria-describedby="login-email-error"
               aria-invalid={Boolean(error)}
               className="bg-white"
@@ -194,7 +205,7 @@ export function LoginForm({ className }: { className?: string }) {
               </p>
             )}
           </div>
-          <Button type="submit" className="w-full" disabled={isLoading}>
+          <Button type="submit" className="w-full" disabled={emailDisabled}>
             {isLoading ? 'Checking...' : 'Continue'}
           </Button>
         </form>
