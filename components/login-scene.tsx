@@ -1,9 +1,7 @@
 'use client'
 
-import dynamic from 'next/dynamic'
 import { Component } from 'react'
-
-const Spline = dynamic(() => import('@splinetool/react-spline'), { ssr: false })
+import Spline from '@splinetool/react-spline'
 
 // This decoration must never take down authentication when WebGL or its
 // remote scene is unavailable. The surrounding muted panel is the fallback.
