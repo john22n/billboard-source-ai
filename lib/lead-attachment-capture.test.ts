@@ -115,7 +115,7 @@ afterAll(async () => {
   vi.unstubAllGlobals()
   await pool?.end()
   if (started)
-    execFileSync('pg_ctl', ['-D', directory, '-m', 'fast', '-w', 'stop'], {
+    execFileSync('pg_ctl', ['-D', directory, '-m', 'smart', '-w', 'stop'], {
       stdio: 'pipe',
     })
 })
