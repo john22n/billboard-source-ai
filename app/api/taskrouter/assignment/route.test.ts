@@ -105,6 +105,8 @@ describe('account-controlled simultaneous dialing', () => {
       const xml = await (
         await dial(new Request(url, { method: 'POST' }))
       ).text()
+      expect(xml).toContain('record="record-from-answer"')
+      expect(xml).not.toContain('/api/recordings/call')
       expect(xml).toContain('<Identity>custom-identity</Identity>')
       expect(xml).toContain('method="POST">+13035550123</Number>')
       expect(xml).toContain('/api/taskrouter/cell-screen?')
@@ -142,7 +144,11 @@ describe('account-controlled simultaneous dialing', () => {
     expect(result).toMatchObject({
       instruction: 'conference',
       to: 'client:custom-identity',
+      record: 'record-from-answer',
     })
+    expect(result.recording_status_callback).not.toBe(
+      'https://app.example/api/recordings/call',
+    )
     expect(JSON.parse(mocks.update.mock.calls[0][0].attributes)).toMatchObject({
       call_offer: { mode: 'conference', status: 'ringing', channel: null },
     })

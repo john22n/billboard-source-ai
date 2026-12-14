@@ -230,8 +230,6 @@ export async function POST(req: Request) {
       post_work_activity_sid: availableActivitySid,
       timeout: 15,
       record: 'record-from-answer',
-      recording_status_callback: `${appUrl}/api/recordings/call`,
-      recording_status_callback_method: 'POST',
       conference_status_callback: callCompleteUrl.toString(),
       conference_status_callback_event: 'start, end, join, leave',
       end_conference_on_exit: true,
