@@ -48,6 +48,13 @@ const REJECT_MISSED_WINDOW_SECONDS = 15
 // Debounce duplicate browser Reject clicks for the same attempt.
 const REJECT_DEBOUNCE_SECONDS = 3
 
+// last_reject_at stores UTC without a time zone, regardless of the session zone.
+const utcNow = sql`(now() AT TIME ZONE 'UTC')`
+
+function outsideRejectWindow(seconds: number) {
+  return sql`(${user.lastRejectAt} IS NULL OR ${user.lastRejectAt} < ${utcNow} - ${seconds} * interval '1 second')`
+}
+
 /**
  * Only production traffic counts toward admin Call Attempt Totals.
  * Local, preview, staging and simulated traffic must never be recorded.
@@ -135,9 +142,7 @@ export async function recordMissedAttempt(input: {
         and(
           eq(user.taskRouterWorkerSid, input.workerSid),
           sql`${user.lastAttemptSid} IS DISTINCT FROM ${input.reservationSid}`,
-          sql`(${user.lastRejectAt} IS NULL OR ${user.lastRejectAt} < now() - interval '${sql.raw(
-            String(REJECT_MISSED_WINDOW_SECONDS),
-          )} seconds')`,
+          outsideRejectWindow(REJECT_MISSED_WINDOW_SECONDS),
         ),
       )
   } catch (err) {
@@ -164,14 +169,12 @@ export async function recordRejectedAttempt(input: {
       .update(user)
       .set({
         callsRejected: sql`${user.callsRejected} + 1`,
-        lastRejectAt: new Date(),
+        lastRejectAt: utcNow,
       })
       .where(
         and(
           eq(user.id, input.userId),
-          sql`(${user.lastRejectAt} IS NULL OR ${user.lastRejectAt} < now() - interval '${sql.raw(
-            String(REJECT_DEBOUNCE_SECONDS),
-          )} seconds')`,
+          outsideRejectWindow(REJECT_DEBOUNCE_SECONDS),
         ),
       )
   } catch (err) {
