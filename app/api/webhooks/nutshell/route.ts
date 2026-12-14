@@ -136,30 +136,7 @@ function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
   return rows
 }
 
-function scheduleWebhookWork(
-  rows: LeadReference[],
-  platformChanges: LeadReference[],
-  emailLeadIds: number[],
-) {
-  if (platformChanges.length)
-    after(async () => {
-      try {
-        const { processLeadTracking } = await import('@/lib/lead-tracking')
-        await processLeadTracking()
-      } catch {
-        console.error('Lead tracking processing unavailable')
-      }
-    })
-  if (emailLeadIds.length && serverConfig.emailCapture.enabled)
-    after(async () => {
-      try {
-        const { processEmailCaptureBatch } =
-          await import('@/lib/lead-email-capture')
-        await processEmailCaptureBatch(emailLeadIds)
-      } catch {
-        console.error('Lead email capture unavailable')
-      }
-    })
+function scheduleNotifications(rows: LeadReference[]) {
   if (rows.length && serverConfig.leadNotifications.enabled)
     after(async () => {
       try {
@@ -235,7 +212,7 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    // Persist every eligible request, including overflow beyond the fast path.
+    // Nightly capture reads these requests even if the lead is on cooldown.
     // Do not touch capture leases, checkpoints, or failure backoff here.
     if (emailLeadIds.length)
       await db
@@ -247,19 +224,19 @@ async function acceptReferences(
             isNotNull(nutshellLeads.platformCreatedAt),
           ),
         )
-    scheduleWebhookWork(rows, platformChanges, emailLeadIds.slice(0, 5))
+    scheduleNotifications(rows)
     console.info('Nutshell webhook accepted', {
       notificationsAccepted: inserted.length,
       trackingAccepted: tracked.length,
       emailCaptureRequested: emailLeadIds.length,
-      emailCaptureScheduled: Math.min(emailLeadIds.length, 5),
+      emailCaptureScheduled: emailLeadIds.length,
     })
     return Response.json(
       {
         accepted: inserted.length,
         ...(changes.length ? { trackingAccepted: tracked.length } : {}),
         ...(emailLeadIds.length
-          ? { emailCaptureScheduled: Math.min(emailLeadIds.length, 5) }
+          ? { emailCaptureScheduled: emailLeadIds.length }
           : {}),
       },
       { status: 202 },

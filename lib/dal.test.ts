@@ -35,11 +35,10 @@ it('propagates database lookup failures from getUserByEmail instead of returning
   await expect(getUserByEmail('rep@billboardsource.com')).rejects.toBe(failure)
 })
 
-it('adds only tracing recovery jobs to the production schedule', () => {
+it('runs tracking and email nightly, notifications every minute and no transcript sweep', () => {
   expect(deployment.crons).toEqual([
-    { path: '/api/cron/capture-transcripts', schedule: '* * * * *' },
-    { path: '/api/cron/capture-emails', schedule: '*/5 * * * *' },
-    { path: '/api/cron/process-lead-tracking', schedule: '* * * * *' },
+    { path: '/api/cron/capture-emails', schedule: '55 5 * * *' },
+    { path: '/api/cron/process-lead-tracking', schedule: '45 5 * * *' },
     { path: '/api/cron/process-lead-notifications', schedule: '* * * * *' },
     { path: '/api/cron/clear-openai-logs', schedule: '0 0 * * *' },
     { path: '/api/cron/set-workers-offline', schedule: '0 0,1 * * *' },

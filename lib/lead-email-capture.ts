@@ -603,44 +603,45 @@ export async function processEmailCapture(
 }
 
 /** One shared deadline across the batch, including in-flight provider requests. */
-export async function processEmailCaptureBatch(leadIds?: number[]) {
+export async function processEmailCaptureBatch() {
   if (!serverConfig.emailCapture.enabled) return { state: 'disabled' }
-  const signal = AbortSignal.timeout(45_000)
+  const signal = AbortSignal.timeout(270_000)
+  const batchSize = 1000
   const db = await getDb()
-  const due = leadIds
-    ? leadIds.slice(0, 25)
-    : (
-        await db
-          .select({ id: nutshellLeads.nutshellLeadId })
-          .from(nutshellLeads)
-          .where(dueLeadFilter(undefined, new Date()))
-          .orderBy(
-            asc(
-              sql`CASE WHEN ${nutshellLeads.emailCaptureRequestId} IS NOT NULL THEN 0 ELSE 1 END`,
-            ),
-            asc(
-              sql`coalesce(${nutshellLeads.emailCapture}->>'nextAttemptAt', '')`,
-            ),
-            asc(nutshellLeads.id),
-          )
-          .limit(25)
-      ).map((row) => row.id)
+  const due = (
+    await db
+      .select({ id: nutshellLeads.nutshellLeadId })
+      .from(nutshellLeads)
+      .where(dueLeadFilter(undefined, new Date()))
+      .orderBy(
+        asc(
+          sql`CASE WHEN ${nutshellLeads.emailCaptureRequestId} IS NOT NULL THEN 0 ELSE 1 END`,
+        ),
+        asc(sql`coalesce(${nutshellLeads.emailCapture}->>'nextAttemptAt', '')`),
+        asc(nutshellLeads.id),
+      )
+      .limit(batchSize + 1)
+  ).map((row) => row.id)
   if (!due.length) return { state: 'idle' }
   let processed = 0
   let failed = 0
   let partial = 0
-  for (const id of due) {
+  for (const id of due.slice(0, batchSize)) {
     if (signal.aborted) break
     try {
-      const result = await processEmailCapture(id, signal)
-      if (result.state === 'partial' || result.state === 'busy') partial++
+      const result = await processEmailCapture(
+        id,
+        AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+      )
+      if (['partial', 'busy'].includes(result.state)) partial++
     } catch {
       failed++
     }
     processed++
   }
+  const completed = processed - failed - partial
   return {
-    state: signal.aborted || failed || partial ? 'partial' : 'completed',
+    state: completed === due.length ? 'completed' : 'partial',
     processed,
     failed,
     partial,

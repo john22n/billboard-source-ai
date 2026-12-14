@@ -89,7 +89,7 @@ it('durably accepts lead changes for tracking independently of notifications', a
   const response = await POST(changed)
   expect(response.status).toBe(202)
   expect(await response.json()).toMatchObject({ trackingAccepted: 1 })
-  expect(mocks.after).toHaveBeenCalledOnce()
+  expect(mocks.after).not.toHaveBeenCalled()
 })
 
 it('keeps valid web-lead create notifications durable when a batch also contains an oversized non-create lead ID', async () => {
@@ -154,7 +154,7 @@ it('schedules platform email capture from lead updates independently of outcome 
     accepted: 0,
     emailCaptureScheduled: 1,
   })
-  expect(mocks.after).toHaveBeenCalledOnce()
+  expect(mocks.after).not.toHaveBeenCalled()
 
   vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'false')
   mocks.after.mockClear()
