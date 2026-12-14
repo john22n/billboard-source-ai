@@ -87,13 +87,13 @@ afterAll(async () => {
 })
 
 it.skipIf(!enabled)(
-  'processes webhook work without a backlog report and keeps scheduled counts',
+  'drains more than five due events nightly and leaves future work pending',
   async () => {
     await pool.query(`INSERT INTO lead_tracking_inbox (key, lead_id, next_attempt_at)
-      VALUES ('due', 999, now()), ('later', 999, now() + interval '1 hour')`)
-    expect(await processLeadTracking()).toEqual({ processed: 1, failed: 0 })
+      SELECT id::text, 999, now() FROM generate_series(1, 6) id
+      UNION ALL SELECT 'later', 999, now() + interval '1 hour'`)
     expect(await processLeadTracking(true)).toEqual({
-      processed: 0,
+      processed: 6,
       failed: 0,
       pending: 1,
     })
@@ -145,10 +145,6 @@ it.skipIf(!enabled)(
         })
       }),
     )
-    expect(await processLeadTracking(true)).toMatchObject({
-      processed: 0,
-      pending: 1,
-    })
     expect(await processLeadTracking(true)).toMatchObject({
       processed: 1,
       failed: 0,
@@ -780,8 +776,8 @@ it.skipIf(!enabled)(
     })
     expect((await processCron(new Request(retry().url))).status).toBe(401)
     expect((await (await history()).json()).history).toHaveLength(1)
-    // Flush the webhook's post-response work, not a scheduled recovery call.
-    for (const task of tasks) await task()
+    expect(tasks).toHaveLength(0)
+    await processCron(retry())
     const result = await (await history()).json()
     expect(result.current.snapshot).toMatchObject({
       isComplete: true,
@@ -816,7 +812,7 @@ it.skipIf(!enabled)(
     await pool.query(
       'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) SELECT id, now() FROM generate_series(601,606) id',
     )
-    // Disposable fixture: six equally old leads exceed one five-lead recovery batch.
+    // The sixth lead must still refresh on the same night.
     await pool.query(
       'TRUNCATE lead_tracking_history, lead_tracking_inbox, lead_tracking_state',
     )
@@ -847,12 +843,10 @@ it.skipIf(!enabled)(
       "UPDATE lead_tracking_state SET synced_at = now() - interval '2 hours'",
     )
     unavailable = true
-    await processLeadTracking(true)
     expect(await processLeadTracking(true)).toMatchObject({
-      processed: 0,
+      processed: 1,
       failed: 5,
     })
-    await processLeadTracking(true)
     expect((await readTrackedLead(606)).current?.snapshot.status).toBe('won')
     expect((await readTrackedLead(601)).current?.snapshot.status).toBe('open')
   },
