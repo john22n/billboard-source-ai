@@ -129,7 +129,7 @@ afterEach(() => {
 afterAll(async () => {
   await pool?.end()
   if (started)
-    execFileSync('pg_ctl', ['-D', directory, '-m', 'fast', '-w', 'stop'], {
+    execFileSync('pg_ctl', ['-D', directory, '-m', 'smart', '-w', 'stop'], {
       stdio: 'pipe',
     })
   if (directory) rmSync(directory, { recursive: true, force: true })
@@ -255,7 +255,8 @@ test('skips non-platform leads, respects feature flag, and enforces cron auth', 
   ).toBe(503)
 })
 
-test('captures full platform email exchanges from webhook post-response work, isolates uncertain emails, and deduplicates', async () => {
+test('defers webhook email exchanges until nightly capture, isolates uncertain emails, and deduplicates', async () => {
+  const { GET } = await import(cronEntry)
   const { processEmailCapture } = await import(workerEntry)
   const { POST } = await import('../app/api/webhooks/nutshell/route')
   await pool.query(
@@ -337,7 +338,12 @@ test('captures full platform email exchanges from webhook post-response work, is
   expect(await response.json()).toMatchObject({ emailCaptureScheduled: 1 })
   expect(timelinePagesRequested).toBe(0)
   expect(fetchedEmailUrls).toEqual([])
-  for (const task of state.tasks) await task()
+  expect(state.tasks).toHaveLength(0)
+  await GET(
+    new Request('https://example.test/cron', {
+      headers: { authorization: 'Bearer test-cron-secret' },
+    }),
+  )
   expect(timelinePagesRequested).toBe(2)
   expect(fetchedEmailUrls).toEqual([
     'https://app.nutshell.com/rest/emails/7001-emails',
@@ -799,20 +805,16 @@ test.each([
         ],
       )
     expect((await POST(emailWebhook(requested, 9511))).status).toBe(202)
-    // Recovery must also honor a durably accepted event if post-response work is lost.
-    if (recover) {
-      expect(
-        await (
-          await GET(
-            new Request('https://example.test/cron', {
-              headers: { authorization: 'Bearer test-cron-secret' },
-            }),
-          )
-        ).json(),
-      ).toMatchObject({ processed: 6, failed: 0 })
-    } else {
-      for (const task of state.tasks) await task()
-    }
+    expect(state.tasks).toHaveLength(0)
+    expect(
+      await (
+        await GET(
+          new Request('https://example.test/cron', {
+            headers: { authorization: 'Bearer test-cron-secret' },
+          }),
+        )
+      ).json(),
+    ).toMatchObject({ processed: requested.length, failed: 0 })
     const reader = createAttachmentCapture({
       pool,
       accountId: 'synthetic-account',

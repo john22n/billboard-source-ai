@@ -1,17 +1,14 @@
 {
   "buildCommand": "node scripts/verify-production-build.mjs && pnpm exec next build --webpack",
+  "ignoreCommand": "sh scripts/ignore-preview.sh",
   "crons": [
     {
-      "path": "/api/cron/capture-transcripts",
-      "schedule": "* * * * *"
-    },
-    {
       "path": "/api/cron/capture-emails",
-      "schedule": "*/5 * * * *"
+      "schedule": "55 5 * * *"
     },
     {
       "path": "/api/cron/process-lead-tracking",
-      "schedule": "* * * * *"
+      "schedule": "45 5 * * *"
     },
     {
       "path": "/api/cron/process-lead-notifications",

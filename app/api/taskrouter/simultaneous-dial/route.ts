@@ -87,10 +87,6 @@ export async function POST(req: Request) {
     cellScreenUrl.searchParams.set('reservationSid', reservationSid)
     serverConfig.app.addVercelBypassToken(cellScreenUrl)
 
-    // ── recording status callback — tagged as a call recording ───────────────
-    const recordingCallbackUrl = new URL(`${appUrl}/api/recordings/call`)
-    serverConfig.app.addVercelBypassToken(recordingCallbackUrl)
-
     const escapeXml = (s: string): string =>
       s
         .replace(/&/g, '&amp;')
@@ -103,10 +99,8 @@ export async function POST(req: Request) {
   <Dial callerId="${escapeXml(callerId)}"
       timeout="15"
       record="record-from-answer"
-        recordingStatusCallback="${escapeXml(recordingCallbackUrl.toString())}"
-        recordingStatusCallbackMethod="POST"
-        action="${escapeXml(dialCompleteUrl.toString())}"
-        method="POST">
+      action="${escapeXml(dialCompleteUrl.toString())}"
+      method="POST">
     <Client statusCallback="${escapeXml(clientStatusUrl.toString())}"
             statusCallbackEvent="initiated ringing answered completed"
             statusCallbackMethod="POST">
