@@ -19,7 +19,6 @@ supportedArchitectures:
     - arm64
 
 allowBuilds:
-  '@vaadin/vaadin-usage-statistics': false
   bcrypt: true
   esbuild: true
   protobufjs: false
