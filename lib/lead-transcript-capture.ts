@@ -30,7 +30,12 @@ export async function processTranscriptCapture(leadId?: number) {
   const db = await getDb()
   const now = new Date()
   const [lead] = await db
-    .select()
+    .select({
+      id: nutshellLeads.id,
+      nutshellLeadId: nutshellLeads.nutshellLeadId,
+      noteDelivery: nutshellLeads.noteDelivery,
+      transcriptCapture: nutshellLeads.transcriptCapture,
+    })
     .from(nutshellLeads)
     .where(
       and(
@@ -62,7 +67,7 @@ export async function processTranscriptCapture(leadId?: number) {
     attempts: lead.transcriptCapture.attempts + 1,
     nextAttemptAt: new Date(now.getTime() + 120_000).toISOString(),
   }
-  const [claimed] = await db
+  const claimed = await db
     .update(nutshellLeads)
     .set({ transcriptCapture: claim })
     .where(
@@ -72,8 +77,7 @@ export async function processTranscriptCapture(leadId?: number) {
         eq(nutshellLeads.noteDelivery, lead.noteDelivery),
       ),
     )
-    .returning()
-  if (!claimed) return { state: 'busy' }
+  if (claimed.rowCount !== 1) return { state: 'busy' }
   let run: { id: string; state: string } | undefined
   try {
     run = await capture.capture({

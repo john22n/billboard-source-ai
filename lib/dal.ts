@@ -1,7 +1,5 @@
 import { getDb } from '@/db'
 import type { LeadIntake, MarketInquiry } from './lead-intake'
-import { getSession } from './auth'
-import { serverConfig } from './config'
 import {
   and,
   desc,
@@ -31,31 +29,6 @@ import {
   REALTIME_TRANSCRIPTION_MODEL,
   type TokenUsageLike,
 } from '@/lib/openai-pricing'
-
-export const getCurrentUser = cache(async () => {
-  const session = await getSession()
-  if (!session) return null
-
-  // skip database query during prerendering if we dont have a session
-  // hack until we have PPR http://nextjs.org/docs/app/buidling-your-application/rendering/parital-prerendering
-  if (
-    typeof window == 'undefined' &&
-    serverConfig.runtime.isProductionBuildPhase
-  )
-    return null
-
-  try {
-    const db = await getDb()
-    const result = await db
-      .select()
-      .from(user)
-      .where(eq(user.id, session.userId))
-    return result[0] || null
-  } catch {
-    console.error('Error getting user by ID')
-    return null
-  }
-})
 
 export const getUserByEmail = cache(async (email: string) => {
   const db = await getDb()

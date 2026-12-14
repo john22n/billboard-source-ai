@@ -1,4 +1,4 @@
-import { getCurrentUser } from '@/lib/dal'
+import { getSession } from '@/lib/auth'
 import { serverConfig } from '@/lib/config'
 import { clearNotification, isLeadId } from '@/lib/lead-notifications/store'
 
@@ -7,14 +7,14 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ) {
   const headers = { 'Cache-Control': 'private, no-store' }
-  const user = await getCurrentUser()
-  if (!user)
-    return Response.json({ error: 'Unauthorized' }, { status: 401, headers })
-  const { id } = await context.params
-  if (!serverConfig.leadNotifications.inboxEnabled || !isLeadId(id))
-    return Response.json({ error: 'Not found' }, { status: 404, headers })
   try {
-    if (!(await clearNotification(id, user.id)))
+    const session = await getSession()
+    if (!session)
+      return Response.json({ error: 'Unauthorized' }, { status: 401, headers })
+    const { id } = await context.params
+    if (!serverConfig.leadNotifications.inboxEnabled || !isLeadId(id))
+      return Response.json({ error: 'Not found' }, { status: 404, headers })
+    if (!(await clearNotification(id, session.userId)))
       return Response.json({ error: 'Not found' }, { status: 404, headers })
     return Response.json({ success: true }, { headers })
   } catch {
