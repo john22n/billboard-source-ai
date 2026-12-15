@@ -6,9 +6,12 @@ case "$VERCEL_GIT_COMMIT_REF" in
 esac
 [ -n "$VERCEL_GIT_PREVIOUS_SHA" ] || exit 1
 
-# Compare the entire push with the branch's last successful deployment.
-# Missing history in a shallow clone must trigger a build too.
+# Exclude only known tooling. New build inputs and missing history must build.
 git diff --quiet --no-renames "$VERCEL_GIT_PREVIOUS_SHA" HEAD -- . \
   ':(exclude,glob)*.md' ':(exclude)docs/' ':(exclude).github/' \
+  ':(exclude).husky/' ':(exclude).fallowrc.json' ':(exclude).lintstagedrc' \
+  ':(exclude)justfile' ':(exclude)mise.toml' ':(exclude)scripts/open-pr.sh' \
+  ':(exclude)scripts/release.mjs' ':(exclude)scripts/verify-staging.mjs' \
+  ':(exclude)scripts/verify-production-promotion.mjs' \
   ':(exclude)tests/end-to-end/' ':(exclude,glob)**/*.test.ts' \
   ':(exclude,glob)**/*.test.tsx' || exit 1
