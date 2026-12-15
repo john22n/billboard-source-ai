@@ -12,6 +12,7 @@ git diff --quiet --no-renames "$VERCEL_GIT_PREVIOUS_SHA" HEAD -- . \
   ':(exclude).husky/' ':(exclude).fallowrc.json' ':(exclude).lintstagedrc' \
   ':(exclude)justfile' ':(exclude)mise.toml' ':(exclude)scripts/open-pr.sh' \
   ':(exclude)scripts/release.mjs' ':(exclude)scripts/verify-staging.mjs' \
+  ':(exclude)scripts/release-policy.mjs' \
   ':(exclude)scripts/verify-production-promotion.mjs' \
   ':(exclude)tests/end-to-end/' ':(exclude,glob)**/*.test.ts' \
   ':(exclude,glob)**/*.test.tsx' || exit 1

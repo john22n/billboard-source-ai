@@ -13,7 +13,11 @@ import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ownerId } from './release-policy.mjs'
-import { verifyProductionBuild } from './verify-production-build.mjs'
+import {
+  mainCiPath,
+  matchesCiAttempt,
+  verifyProductionBuild,
+} from './verify-production-build.mjs'
 
 const repo = 'john22n/billboard-source-ai'
 const projectId = 'prj_Kf3gkhf6EnJKEkC4WnJZfe723dVk'
@@ -34,9 +38,11 @@ function github(path) {
 }
 
 function latest(workflow, sha) {
-  return github(
-    `/actions/workflows/${workflow}.yml/runs?head_sha=${sha}&per_page=1`,
-  ).workflow_runs[0]
+  const path =
+    workflow === 'ci-cd'
+      ? mainCiPath(sha)
+      : `/actions/workflows/${workflow}.yml/runs?head_sha=${sha}&per_page=1`
+  return github(path).workflow_runs[0]
 }
 
 function status(sha) {
@@ -50,21 +56,21 @@ function status(sha) {
 
 async function findSchemaRun(sha) {
   let run = latest('promote-production-schema', sha)
-  if (run) return run
-
   const ci = latest('ci-cd', sha)
   assert(ci, 'Main CI has not started yet. Retry after the push is visible.')
   watch(ci)
+  if (matchesCiAttempt(run, ci)) return run
+
   // GitHub queues workflow_run asynchronously after CI completes.
   console.log('Checking for the production schema workflow…')
   run = latest('promote-production-schema', sha)
-  for (let retry = 0; !run && retry < 12; retry++) {
+  for (let retry = 0; !matchesCiAttempt(run, ci) && retry < 12; retry++) {
     await delay(5_000)
     run = latest('promote-production-schema', sha)
   }
   assert(
-    run,
-    `Schema workflow has not started for ${sha}. Check GitHub Actions and retry.`,
+    matchesCiAttempt(run, ci),
+    `Schema workflow has not started for ${sha}, CI ${ci.id} attempt ${ci.run_attempt}. Check GitHub Actions and retry.`,
   )
   return run
 }

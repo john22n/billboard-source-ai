@@ -4,6 +4,34 @@ import { fileURLToPath } from 'node:url'
 
 const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
 
+export function mainCiPath(sha) {
+  return `/actions/workflows/ci-cd.yml/runs?branch=main&event=push&head_sha=${sha}&per_page=1`
+}
+
+// GitHub exposes the upstream attempt via the schema workflow's run-name.
+export function matchesCiAttempt(schema, ci) {
+  return (
+    schema?.display_title ===
+    `Production schema for CI ${ci.id} attempt ${ci.run_attempt}`
+  )
+}
+
+async function verifyMainCi(get, sha, schema) {
+  const {
+    workflow_runs: [ci],
+  } = await get(mainCiPath(sha))
+  assert(ci, 'Missing main CI run')
+  assert.deepEqual(
+    [ci.event, ci.head_branch, ci.head_sha, ci.status, ci.conclusion],
+    ['push', 'main', sha, 'completed', 'success'],
+    'Current main CI must finish successfully',
+  )
+  assert(
+    matchesCiAttempt(schema, ci),
+    'Schema does not match the latest main CI attempt',
+  )
+}
+
 export async function verifyProductionBuild({
   env = process.env,
   fetch = globalThis.fetch,
@@ -80,6 +108,7 @@ export async function verifyProductionBuild({
     ),
     `Missing schema evidence for ${sha}: ${requiredStep}`,
   )
+  await verifyMainCi(get, sha, run)
   const main = await get('/git/ref/heads/main')
   assert.equal(main.object.sha, sha, 'Release is no longer current main')
   return `${run.id}:${run.run_attempt}`
