@@ -11,8 +11,9 @@ import { expect, test } from 'vitest'
 
 const sha = 'a'.repeat(40)
 const projectId = 'prj_Kf3gkhf6EnJKEkC4WnJZfe723dVk'
+const staged = { id: 'dpl_fixture', url: 'https://fixture.vercel.app' }
 
-function run(command: string, overrides = {}) {
+function run(command: string, overrides = {}, stageFirst = false) {
   const root = resolve('.amp/in/orb-backup')
   mkdirSync(root, { recursive: true })
   const dir = mkdtempSync(`${root}/release-test-`)
@@ -29,8 +30,9 @@ function run(command: string, overrides = {}) {
     stub(
       'gh',
       `case "$*" in
+      'api user') echo "{\\"id\\":$OWNER}";;
       *git/ref/heads/main*) echo '{"object":{"sha":"${sha}"}}';;
-      *promote-production-schema.yml*) echo "{\\"workflow_runs\\":[{\\"id\\":123,\\"run_attempt\\":1,\\"event\\":\\"workflow_run\\",\\"head_branch\\":\\"main\\",\\"head_sha\\":\\"${sha}\\",\\"status\\":\\"completed\\",\\"conclusion\\":\\"$RESULT\\"}]}";;
+      *promote-production-schema.yml*) echo "{\\"workflow_runs\\":[{\\"id\\":$RUN_ID,\\"run_attempt\\":1,\\"event\\":\\"workflow_run\\",\\"head_branch\\":\\"main\\",\\"head_sha\\":\\"${sha}\\",\\"status\\":\\"completed\\",\\"conclusion\\":\\"$RESULT\\"}]}";;
       *attempts/1/jobs*) echo '{"jobs":[{"name":"Approve schema for ${sha}","run_attempt":1,"conclusion":"success","steps":[{"name":"Check production backup and apply approved schema (no data import)","conclusion":"success"}]}]}';;
       *) exit 2;; esac`,
     )
@@ -40,34 +42,44 @@ function run(command: string, overrides = {}) {
     )
     stub(
       'vercel',
-      `case "$1" in deploy) echo https://fixture.vercel.app;; api) echo "$DEPLOYMENT";; *) exit 2;; esac`,
+      `case "$1" in deploy) echo "$OUTPUT";; api) echo "$DEPLOYMENT";; *) exit 2;; esac`,
     )
-    const result = spawnSync(
-      process.execPath,
-      [
-        'scripts/release.mjs',
-        command,
-        ...(command === 'promote-prod' ? ['dpl_fixture'] : []),
-      ],
-      {
-        encoding: 'utf8',
-        env: {
-          NODE_ENV: 'test',
-          PATH: `${dir}:${process.env.PATH}`,
-          LOG: log,
-          RESULT: 'success',
-          HEAD_SHA: sha,
-          DEPLOYMENT: JSON.stringify({
-            id: 'dpl_fixture',
-            projectId,
-            readyState: 'READY',
-            target: 'production',
-            meta: { githubCommitSha: sha, githubCommitRef: 'main' },
-          }),
-          ...overrides,
+    const invoke = (action: string, options: object) =>
+      spawnSync(
+        process.execPath,
+        [
+          'scripts/release.mjs',
+          action,
+          ...(action === 'promote-prod' ? ['dpl_fixture'] : []),
+        ],
+        {
+          encoding: 'utf8',
+          env: {
+            NODE_ENV: 'test',
+            HOME: dir,
+            OWNER: '15069297',
+            OUTPUT: JSON.stringify(staged),
+            PATH: `${dir}:${process.env.PATH}`,
+            LOG: log,
+            RESULT: 'success',
+            RUN_ID: '123',
+            HEAD_SHA: sha,
+            DEPLOYMENT: JSON.stringify({
+              id: 'dpl_fixture',
+              projectId,
+              readyState: 'READY',
+              target: 'production',
+              meta: { githubCommitSha: sha, githubCommitRef: 'main' },
+            }),
+            ...options,
+          },
         },
-      },
-    )
+      )
+    if (stageFirst) {
+      const build = invoke('build-prod', {})
+      expect(build.status, build.stderr).toBe(0)
+    }
+    const result = invoke(command, overrides)
     return { ...result, calls: readFileSync(log, 'utf8') }
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -79,6 +91,8 @@ test('local production builds stage the verified checkout without changing traff
   expect(result.status, result.stderr).toBe(0)
   expect(result.calls).toContain('git clone')
   expect(result.calls).toContain('vercel deploy --prod --skip-domain')
+  expect(result.calls).toContain('--json')
+  expect(result.stdout).toContain('just promote-prod dpl_fixture')
   expect(result.calls).not.toContain('vercel promote')
   for (const options of [{ RESULT: 'failure' }, { HEAD_SHA: 'b'.repeat(40) }]) {
     const blocked = run('build-prod', options)
@@ -87,23 +101,59 @@ test('local production builds stage the verified checkout without changing traff
   }
 })
 
+test('noninteractive Vercel output identifies the staged deployment by ID', () => {
+  const result = run('build-prod', {
+    OUTPUT: JSON.stringify({ status: 'ok', deployment: staged }),
+  })
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).toContain('vercel api /v13/deployments/dpl_fixture')
+  expect(result.stdout).toContain(staged.url)
+  expect(run('build-prod', { OUTPUT: '{}' }).status).not.toBe(0)
+})
+
+test('matching Vercel labels alone cannot authorize an unrelated upload', () => {
+  const result = run('promote-prod')
+  expect(result.stderr).toMatch(/receipt/i)
+  expect(result.calls).not.toContain('vercel promote')
+  const stale = run('promote-prod', { RUN_ID: '124' }, true)
+  expect(stale.stderr).toMatch(/receipt|superseded/i)
+  expect(stale.calls).not.toContain('vercel promote')
+})
+
+test('only the owner can approve a recorded build, and approval still requires a terminal', () => {
+  const denied = run('promote-prod', { OWNER: '1234' }, true)
+  expect(denied.stderr).toMatch(/owner/i)
+  expect(denied.calls).not.toContain('vercel promote')
+  const allowed = run('promote-prod', {}, true)
+  expect(allowed.stderr).toContain('interactive terminal')
+  expect(allowed.calls).not.toContain('vercel promote')
+  const release = run('release')
+  expect(release.stderr).toContain('interactive terminal')
+  expect(release.calls).not.toContain('vercel deploy')
+})
+
 test('local promotion rejects a different project, stale commit, preview or unfinished build before approval', () => {
   for (const override of [
+    { id: 'dpl_other' },
     { projectId: 'other' },
     { meta: { githubCommitSha: 'b'.repeat(40), githubCommitRef: 'main' } },
     { target: 'preview' },
     { readyState: 'BUILDING' },
   ]) {
-    const result = run('promote-prod', {
-      DEPLOYMENT: JSON.stringify({
-        id: 'dpl_fixture',
-        projectId,
-        readyState: 'READY',
-        target: 'production',
-        meta: { githubCommitSha: sha, githubCommitRef: 'main' },
-        ...override,
-      }),
-    })
+    const result = run(
+      'promote-prod',
+      {
+        DEPLOYMENT: JSON.stringify({
+          id: 'dpl_fixture',
+          projectId,
+          readyState: 'READY',
+          target: 'production',
+          meta: { githubCommitSha: sha, githubCommitRef: 'main' },
+          ...override,
+        }),
+      },
+      true,
+    )
     expect(result.stderr).toContain('Deployment does not match')
     expect(result.calls).not.toContain('vercel promote')
   }
