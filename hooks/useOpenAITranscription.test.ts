@@ -19,7 +19,7 @@ afterEach(() => {
   channels.length = 0
 })
 
-it('keeps overlapping speakers separate and orders late completions by speech start', async () => {
+async function startCall() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal(
     'RTCPeerConnection',
@@ -70,9 +70,26 @@ it('keeps overlapping speakers separate and orders late completions by speech st
       }),
     )
   }
+  await act(async () => root.render(createElement(Harness)))
+  await act(async () => hook.startTranscription(call))
+  return {
+    get hook() {
+      return hook
+    },
+    emit,
+    container,
+    stop: () =>
+      act(async () => {
+        await hook.stopTranscription()
+        root.unmount()
+      }),
+  }
+}
+
+it('keeps overlapping speakers separate and orders late completions by speech start', async () => {
+  const session = await startCall()
+  const { emit, container } = session
   try {
-    await act(async () => root.render(createElement(Harness)))
-    await act(async () => hook.startTranscription(call))
     vi.spyOn(Date, 'now').mockReturnValue(1000)
     await emit(0, 'input_audio_buffer.speech_started', 'first')
     await emit(
@@ -89,8 +106,8 @@ it('keeps overlapping speakers separate and orders late completions by speech st
       'second',
       { delta: 'Which city?' },
     )
-    expect(hook.interimTranscript).toBe('Which city?')
-    expect(hook.interimSpeaker).toBe('agent')
+    expect(session.hook.interimTranscript).toBe('Which city?')
+    expect(session.hook.interimSpeaker).toBe('agent')
     expect(container.textContent).toContain('I need ')
     expect(container.textContent).toContain('Which city?')
     expect(container.textContent).toContain('Sales Rep')
@@ -101,8 +118,8 @@ it('keeps overlapping speakers separate and orders late completions by speech st
       'second',
       { transcript: 'Which city?' },
     )
-    expect(hook.interimTranscript).toBe('I need ')
-    expect(hook.interimSpeaker).toBe('caller')
+    expect(session.hook.interimTranscript).toBe('I need ')
+    expect(session.hook.interimSpeaker).toBe('caller')
     expect(container.textContent?.match(/Which city\?/g)).toHaveLength(1)
     expect(container.textContent).toContain('I need ')
     await emit(
@@ -112,7 +129,7 @@ it('keeps overlapping speakers separate and orders late completions by speech st
       { transcript: 'I need a billboard.' },
     )
     expect(
-      hook.transcripts.map(({ text, speaker, timestamp }) => ({
+      session.hook.transcripts.map(({ text, speaker, timestamp }) => ({
         text,
         speaker,
         timestamp,
@@ -127,18 +144,48 @@ it('keeps overlapping speakers separate and orders late completions by speech st
       'first',
       { transcript: 'I need a billboard.' },
     )
-    expect(hook.transcripts).toHaveLength(2)
+    expect(session.hook.transcripts).toHaveLength(2)
+  } finally {
+    await session.stop()
+  }
+})
+
+it('keeps the glossary out of both sessions, live text and completed speech', async () => {
+  const session = await startCall()
+  const { emit, container } = session
+  const glossary =
+    'Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.'
+  const delta = 'conversation.item.input_audio_transcription.delta'
+  const completed = 'conversation.item.input_audio_transcription.completed'
+  try {
+    await emit(0, delta, 'echo', { delta: 'Billboard Source' })
+    expect(session.hook.interimTranscript).toBe('Billboard Source')
+    await emit(0, delta, 'echo', {
+      delta: glossary.slice('Billboard Source'.length),
+    })
+    expect(session.hook.partialTranscripts).toEqual([])
+    expect(session.hook.interimTranscript).toBe('')
+    await emit(0, completed, 'echo', { transcript: glossary })
+    await emit(0, completed, 'name', { transcript: 'Billboard Source' })
+    await emit(1, delta, 'mixed', { delta: `Yes. ${glossary}` })
+    expect(session.hook.interimTranscript).toBe('Yes.')
+    expect(container.textContent).not.toContain('Nutshell')
+    await emit(1, completed, 'mixed', {
+      transcript: `Yes. ${glossary} Which city?`,
+    })
+    expect(session.hook.partialTranscripts).toEqual([])
+    expect(session.hook.transcripts).toMatchObject([
+      { speaker: 'caller', text: 'Billboard Source' },
+      { speaker: 'agent', text: 'Yes. Which city?' },
+    ])
     channels.forEach((channel) => {
       channel.onopen?.()
       const { transcription } = JSON.parse(channel.send.mock.calls[0][0])
         .session.audio.input
       expect(transcription.model).toBe('gpt-4o-transcribe')
-      expect(transcription.prompt).toContain('Terms include Billboard Source')
+      expect(transcription).not.toHaveProperty('prompt')
     })
   } finally {
-    await act(async () => {
-      await hook.stopTranscription()
-      root.unmount()
-    })
+    await session.stop()
   }
 })
