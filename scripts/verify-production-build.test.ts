@@ -60,10 +60,18 @@ async function check(
   return fetch.mock.calls.length
 }
 
-test('Vercel must pass the gate before starting Next', () => {
-  expect(JSON.parse(readFileSync('vercel.json', 'utf8')).buildCommand).toBe(
+test('only main waits for GitHub to start Vercel and the build still checks the gate', () => {
+  const config = JSON.parse(readFileSync('vercel.json', 'utf8'))
+  expect(config.git?.deploymentEnabled).toEqual({ main: false })
+  expect(config.buildCommand).toBe(
     'node scripts/verify-production-build.mjs && pnpm exec next build --webpack',
   )
+})
+
+test('an outdated schema completion cannot start another production build', async () => {
+  expect(await check({ SCHEMA_RUN: '123:2' })).toBe(3)
+  await expect(check({ SCHEMA_RUN: '123:1' })).rejects.toThrow(/superseded/)
+  await expect(check({ SCHEMA_RUN: '122:2' })).rejects.toThrow(/superseded/)
 })
 
 test('only the current migrated release builds for production', async () => {
