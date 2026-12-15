@@ -1,4 +1,6 @@
-import { callGlossary, callTranscriptionOptions } from './call-transcription'
+const legacyGlossary =
+  'Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.'
+const legacyPrompt = `A sales call about billboard advertising. Terms include ${legacyGlossary}`
 
 const normalizeWords = (text: string) =>
   text
@@ -9,9 +11,9 @@ const normalizeWords = (text: string) =>
 // Only match entire known echoes. A company name alone can be genuine speech.
 const boilerplate = new Set(
   [
-    callTranscriptionOptions.prompt,
-    ...callTranscriptionOptions.prompt.split('. '),
-    callGlossary,
+    legacyPrompt,
+    ...legacyPrompt.split('. '),
+    legacyGlossary,
     'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats.',
     'Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC).',
     'Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',
