@@ -4,6 +4,7 @@ import { useRef, useState, useCallback } from 'react'
 import { Call } from '@twilio/voice-sdk'
 import type { TranscriptItem } from '@/types/sales-call'
 import { callTranscriptionOptions } from '@/lib/call-transcription'
+import { cleanTranscript } from '@/lib/transcript-cleanup'
 
 interface UseOpenAITranscriptionOptions {
   onStatusChange?: (status: string) => void
@@ -82,12 +83,25 @@ export function useOpenAITranscription(
   const transcriptionGeneration = useRef(0)
 
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([])
-  const [partials, setPartials] = useState<TranscriptItem[]>([])
+  const [rawPartials, setPartials] = useState<TranscriptItem[]>([])
+  // Append deltas to the original text: later words may change a tentative match.
+  const partials = rawPartials.flatMap((item) => {
+    const text = cleanTranscript(item.text)
+    return text.trim() ? [{ ...item, text }] : []
+  })
   // History and extraction still use the latest partial as an activity signal.
   // The transcript view receives every pending utterance in speech-start order.
   const interim = partials.at(-1)
   const interimTranscript = interim?.text ?? ''
   const interimSpeaker = interim?.speaker ?? null
+
+  const addTranscript = useCallback((item: TranscriptItem) => {
+    const text = cleanTranscript(item.text)
+    if (!text.trim()) return
+    setTranscripts((prev) =>
+      [...prev, { ...item, text }].sort((a, b) => a.timestamp - b.timestamp),
+    )
+  }, [])
 
   const reportStatus = useCallback(
     (status: string) => {
@@ -182,20 +196,15 @@ export function useOpenAITranscription(
               'conversation.item.input_audio_transcription.completed'
             ) {
               completed.add(id)
-              const newTranscript: TranscriptItem = {
+              startedAt.delete(id)
+              setPartials((prev) => prev.filter((item) => item.id !== id))
+              addTranscript({
                 id,
                 text: message.transcript,
                 isFinal: true,
                 timestamp,
                 speaker,
-              }
-              startedAt.delete(id)
-              setTranscripts((prev) =>
-                [...prev, newTranscript].sort(
-                  (a, b) => a.timestamp - b.timestamp,
-                ),
-              )
-              setPartials((prev) => prev.filter((item) => item.id !== id))
+              })
             }
 
             if (message.type === 'error') {
@@ -240,7 +249,7 @@ export function useOpenAITranscription(
         return null
       }
     },
-    [],
+    [addTranscript],
   )
 
   const createTrackedTranscriptionSession = useCallback(
@@ -372,13 +381,9 @@ export function useOpenAITranscription(
     setPartials([])
   }, [])
 
-  const addTranscript = useCallback((transcript: TranscriptItem) => {
-    setTranscripts((prev) => [...prev, transcript])
-  }, [])
-
   return {
     transcripts,
-    partialTranscripts: [...partials].sort((a, b) => a.timestamp - b.timestamp),
+    partialTranscripts: partials.sort((a, b) => a.timestamp - b.timestamp),
     interimTranscript,
     interimSpeaker,
     startTranscription,
