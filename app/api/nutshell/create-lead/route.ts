@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import { callTranscriptionOptions } from '@/lib/call-transcription'
+import {
+  callGlossary,
+  callTranscriptionOptions,
+} from '@/lib/call-transcription'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
@@ -406,11 +409,13 @@ const normalizeWords = (text: string) =>
     .trim()
 
 const prompt = callTranscriptionOptions.prompt
+const glossary = normalizeWords(callGlossary)
 // Match known boilerplate, not advertising vocabulary that callers may use.
 const transcriptBoilerplate = new Set(
   [
     prompt,
     ...prompt.split('. '),
+    callGlossary,
     'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats.',
     'Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC).',
     'Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',
@@ -418,19 +423,29 @@ const transcriptBoilerplate = new Set(
   ].map(normalizeWords),
 )
 
+function keepSpokenSentences(line: string, label: string, speech: string) {
+  const sentences = speech.split(/(?<=[.!?])\s+/u)
+  const kept = sentences.filter(
+    (sentence) => !transcriptBoilerplate.has(normalizeWords(sentence)),
+  )
+  if (kept.length === sentences.length) return [line]
+  return kept.length ? [label + kept.join(' ')] : []
+}
+
 function omitTranscriptBoilerplate(transcript: string) {
+  let glossarySpeaker: string | undefined
   return transcript
     .split('\n')
     .flatMap((line) => {
       const label = line.match(/^\s*(?:Sales Rep|Caller):\s*/i)?.[0] ?? ''
+      const speaker = label.trim().toLowerCase()
       const speech = line.slice(label.length)
-      if (transcriptBoilerplate.has(normalizeWords(speech))) return []
-      const sentences = speech.split(/(?<=[.!?])\s+/u)
-      const kept = sentences.filter(
-        (sentence) => !transcriptBoilerplate.has(normalizeWords(sentence)),
-      )
-      if (kept.length === sentences.length) return [line]
-      return kept.length ? [label + kept.join(' ')] : []
+      const words = normalizeWords(speech)
+      const followsGlossary = speaker && speaker === glossarySpeaker
+      glossarySpeaker = words === glossary ? speaker : undefined
+      if (followsGlossary && words === 'billboard source') return []
+      if (transcriptBoilerplate.has(words)) return []
+      return keepSpokenSentences(line, label, speech)
     })
     .join('\n')
     .trim()
