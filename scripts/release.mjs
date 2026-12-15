@@ -11,6 +11,7 @@ import {
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { ownerId } from './release-policy.mjs'
 import { verifyProductionBuild } from './verify-production-build.mjs'
 
@@ -47,19 +48,30 @@ function status(sha) {
   }
 }
 
-function waitForSchema(sha, action) {
-  if (!['release', 'migrate-prod'].includes(action)) return
-  const schema = latest('promote-production-schema', sha)
-  if (!schema) {
-    const ci = latest('ci-cd', sha)
-    assert(ci, 'Main CI has not started yet. Retry after the push is visible.')
-    watch(ci)
+async function findSchemaRun(sha) {
+  let run = latest('promote-production-schema', sha)
+  if (run) return run
+
+  const ci = latest('ci-cd', sha)
+  assert(ci, 'Main CI has not started yet. Retry after the push is visible.')
+  watch(ci)
+  // GitHub queues workflow_run asynchronously after CI completes.
+  console.log('Checking for the production schema workflow…')
+  run = latest('promote-production-schema', sha)
+  for (let retry = 0; !run && retry < 12; retry++) {
+    await delay(5_000)
+    run = latest('promote-production-schema', sha)
   }
-  const run = schema ?? latest('promote-production-schema', sha)
   assert(
     run,
-    'Schema workflow has not started yet. Retry after GitHub queues it.',
+    `Schema workflow has not started for ${sha}. Check GitHub Actions and retry.`,
   )
+  return run
+}
+
+async function waitForSchema(sha, action) {
+  if (!['release', 'migrate-prod'].includes(action)) return
+  const run = await findSchemaRun(sha)
   console.log('Approve pending SQL only if GitHub requests it:', run.html_url)
   watch(run)
   return `${run.id}:${run.run_attempt}`
@@ -203,7 +215,7 @@ async function main(action, id) {
   const sha = github('/git/ref/heads/main').object.sha
   console.log('Main:', sha)
   if (action === 'status') return status(sha)
-  const attempt = await verify(sha, waitForSchema(sha, action))
+  const attempt = await verify(sha, await waitForSchema(sha, action))
   if (['check-prod', 'migrate-prod'].includes(action)) return
   if (action === 'promote-prod') return promote(id, sha, attempt)
   await release(action, sha, attempt)
