@@ -27,11 +27,25 @@ function run(command: string, overrides = {}, stageFirst = false) {
     )
   }
   try {
+    // Exercise the CLI's full retry budget without waiting a minute in CI.
+    writeFileSync(
+      `${dir}/clock.mjs`,
+      `import timers from 'node:timers/promises'
+       import { syncBuiltinESMExports } from 'node:module'
+       timers.setTimeout = async ms => console.log('wait', ms)
+       syncBuiltinESMExports()`,
+    )
     stub(
       'gh',
-      `case "$*" in
+      `if [ "$EMPTY_READS" -gt 0 ] && echo "$*" | grep -q promote-production-schema.yml &&
+          [ "$(grep -c promote-production-schema.yml "$LOG")" -le "$EMPTY_READS" ]; then
+        echo '{"workflow_runs":[]}'
+        exit 0
+      fi
+      case "$*" in
       'api user') echo "{\\"id\\":$OWNER}";;
       *git/ref/heads/main*) echo '{"object":{"sha":"${sha}"}}';;
+      *ci-cd.yml*) echo "{\\"workflow_runs\\":[{\\"status\\":\\"completed\\",\\"conclusion\\":\\"$CI_RESULT\\",\\"html_url\\":\\"ci-url\\"}]}";;
       *promote-production-schema.yml*) echo "{\\"workflow_runs\\":[{\\"id\\":$RUN_ID,\\"run_attempt\\":1,\\"event\\":\\"workflow_run\\",\\"head_branch\\":\\"main\\",\\"head_sha\\":\\"${sha}\\",\\"status\\":\\"completed\\",\\"conclusion\\":\\"$RESULT\\"}]}";;
       *attempts/1/jobs*) echo '{"jobs":[{"name":"Approve schema for ${sha}","run_attempt":1,"conclusion":"success","steps":[{"name":"Check production backup and apply approved schema (no data import)","conclusion":"success"}]}]}';;
       *) exit 2;; esac`,
@@ -48,14 +62,19 @@ function run(command: string, overrides = {}, stageFirst = false) {
       spawnSync(
         process.execPath,
         [
+          '--import',
+          `${dir}/clock.mjs`,
           'scripts/release.mjs',
           action,
           ...(action === 'promote-prod' ? ['dpl_fixture'] : []),
         ],
         {
           encoding: 'utf8',
+          timeout: 10000,
           env: {
             NODE_ENV: 'test',
+            EMPTY_READS: '0',
+            CI_RESULT: 'success',
             HOME: dir,
             OWNER: '15069297',
             OUTPUT: JSON.stringify(staged),
@@ -85,6 +104,30 @@ function run(command: string, overrides = {}, stageFirst = false) {
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+test('release waits through delayed schema scheduling before requesting approval', () => {
+  const result = run('release', { EMPTY_READS: '3' })
+  expect(result.stderr).toContain('interactive terminal')
+  expect(result.stdout).toContain(`Production schema verified for ${sha}`)
+  expect(result.calls).not.toContain('vercel')
+})
+
+test('migrate-prod accepts the final retry but stops if GitHub never queues the run', () => {
+  const last = run('migrate-prod', { EMPTY_READS: '13' })
+  expect(last.status, last.stderr).toBe(0)
+  expect(last.stdout.match(/wait 5000/g)).toHaveLength(12)
+  const missing = run('migrate-prod', { EMPTY_READS: '14' })
+  expect(missing.status).toBe(1)
+  expect(missing.stderr).toContain('Schema workflow has not started')
+  expect(missing.calls).not.toContain('vercel')
+})
+
+test('failed main CI stops release without polling for schema approval', () => {
+  const failed = run('release', { EMPTY_READS: '1', CI_RESULT: 'failure' })
+  expect(failed.stderr).toContain('Check ci-url')
+  expect(failed.calls.match(/promote-production-schema.yml/g)).toHaveLength(1)
+  expect(failed.calls).not.toContain('vercel')
+})
 
 test('local production builds stage the verified checkout without changing traffic', () => {
   const result = run('build-prod')
