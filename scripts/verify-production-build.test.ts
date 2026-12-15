@@ -1,0 +1,117 @@
+import { readFileSync } from 'node:fs'
+import { expect, test, vi } from 'vitest'
+import { verifyProductionBuild } from './verify-production-build.mjs'
+
+const sha = 'a'.repeat(40)
+const env = {
+  VERCEL_ENV: 'production',
+  VERCEL_GIT_COMMIT_REF: 'main',
+  VERCEL_GIT_COMMIT_SHA: sha,
+}
+const run = {
+  id: 123,
+  run_attempt: 2,
+  event: 'workflow_run',
+  head_branch: 'main',
+  head_sha: sha,
+  status: 'completed',
+  conclusion: 'success',
+}
+const job = {
+  name: `Approve schema for ${sha}`,
+  conclusion: 'success',
+  run_attempt: 2,
+  steps: [
+    {
+      name: 'Check production backup and apply approved schema (no data import)',
+      conclusion: 'success',
+    },
+  ],
+}
+
+async function check(
+  overrides = {},
+  candidate = run,
+  migration = job,
+  main = sha,
+  evidence: (typeof job)[] = [],
+) {
+  const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
+  const replies = new Map<string, unknown>([
+    [
+      `${api}/actions/workflows/promote-production-schema.yml/runs?head_sha=${sha}&per_page=1`,
+      { workflow_runs: [candidate] },
+    ],
+    [
+      `${api}/actions/runs/123/attempts/2/jobs`,
+      { jobs: [migration, ...evidence] },
+    ],
+    [`${api}/git/ref/heads/main`, { object: { sha: main } }],
+  ])
+  const fetch = vi.fn(async (url: unknown) =>
+    replies.has(String(url))
+      ? Response.json(replies.get(String(url)))
+      : new Response(null, { status: 403 }),
+  )
+  await verifyProductionBuild({
+    env: { NODE_ENV: 'test', ...env, ...overrides },
+    fetch,
+  })
+  return fetch.mock.calls.length
+}
+
+test('Vercel must pass the gate before starting Next', () => {
+  expect(JSON.parse(readFileSync('vercel.json', 'utf8')).buildCommand).toBe(
+    'node scripts/verify-production-build.mjs && pnpm exec next build --webpack',
+  )
+})
+
+test('only the current migrated release builds for production', async () => {
+  expect(await check()).toBe(3)
+  expect(await check({ VERCEL_ENV: 'preview' })).toBe(0)
+  expect(await check({ VERCEL_ENV: 'staging' })).toBe(0)
+  await expect(check({ VERCEL_ENV: '' })).rejects.toThrow()
+  await expect(check({ VERCEL_GIT_COMMIT_REF: 'staging' })).rejects.toThrow()
+  await expect(check({ VERCEL_GIT_COMMIT_SHA: '' })).rejects.toThrow()
+  await expect(check({}, run, job, 'b'.repeat(40))).rejects.toThrow()
+  await expect(
+    check({}, { ...run, head_sha: 'b'.repeat(40) }),
+  ).rejects.toThrow()
+  await expect(check({}, { ...run, id: 404 })).rejects.toThrow()
+})
+
+test('skipping migration requires explicit read-only proof for this attempt and commit', async () => {
+  const skipped = { ...job, conclusion: 'skipped', steps: [] }
+  const proof = {
+    ...job,
+    name: `Check production journal for ${sha}`,
+    steps: [
+      { name: 'Production journal matches release', conclusion: 'success' },
+    ],
+  }
+  expect(await check({}, run, skipped, sha, [proof])).toBe(3)
+  for (const invalid of [
+    { ...proof, run_attempt: 1 },
+    { ...proof, name: `Check production journal for ${'b'.repeat(40)}` },
+    { ...proof, conclusion: 'failure' },
+    { ...proof, steps: [{ ...proof.steps[0], conclusion: 'skipped' }] },
+  ])
+    await expect(check({}, run, skipped, sha, [invalid])).rejects.toThrow()
+  await expect(
+    check({}, run, { ...job, conclusion: 'failure' }, sha, [proof]),
+  ).rejects.toThrow()
+})
+
+test('a green workflow without a successful apply for this release cannot ship', async () => {
+  for (const conclusion of ['waiting', 'failure', 'cancelled', 'skipped']) {
+    await expect(check({}, { ...run, conclusion })).rejects.toThrow()
+    await expect(check({}, run, { ...job, conclusion })).rejects.toThrow()
+    await expect(
+      check({}, run, { ...job, steps: [{ ...job.steps[0], conclusion }] }),
+    ).rejects.toThrow()
+  }
+  await expect(check({}, run, { ...job, run_attempt: 1 })).rejects.toThrow()
+  await expect(
+    check({}, run, { ...job, name: `Approve schema for ${'b'.repeat(40)}` }),
+  ).rejects.toThrow()
+})
