@@ -46,7 +46,15 @@ export async function verifyProductionBuild({
   const { jobs } = await get(
     `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
   )
-  const migration = jobs.find((job) => job.name === `Approve schema for ${sha}`)
+  // GitHub can skip a job before expanding its needs-based display name.
+  const migration =
+    jobs.find((job) => job.name === `Approve schema for ${sha}`) ??
+    jobs.find(
+      (job) =>
+        job.conclusion === 'skipped' &&
+        job.name ===
+          'Approve schema for ${{ needs.candidate.outputs.release-sha }}',
+    )
   assert(migration, `Missing production schema job for ${sha}`)
   assert.equal(migration.run_attempt, run.run_attempt)
   const skipped = migration.conclusion === 'skipped'
