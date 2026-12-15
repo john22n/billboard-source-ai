@@ -200,7 +200,7 @@ The GitHub Actions workflow in `.github/workflows/ci-cd.yml`:
 - audits dependencies for critical vulnerabilities; and
 - publishes an SPDX SBOM.
 
-Vercel's native Git integration owns deployments: pull requests receive preview deployments and pushes to `main` produce production deployments. GitHub Actions does not require Vercel credentials and does not build or deploy the application.
+Vercel builds previews and staging from Git. For production, run `just release` locally after merging to `main`. It waits for GitHub's schema check, stages a build without switching traffic, and asks separately before promotion. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and retries.
 
 ## Admin voicemail AI logs
 
