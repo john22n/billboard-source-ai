@@ -557,6 +557,19 @@ test('omits prompt echoes while preserving spoken billboard terms in the Nutshel
   expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
 })
 
+test('removes a bare glossary and its repeated prefix without losing a standalone company name', async () => {
+  const source = transcriptFixture()
+  const spoken = 'Sales Rep: Who did you call?\nCaller: Billboard Source'
+  await submitTranscript(
+    [
+      spoken,
+      'Caller: Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.',
+      'Caller: Billboard Source',
+    ].join('\n'),
+  )
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
 test.each([false, true])(
   'automatically retains the full verified transcript note (sync inserted first: %s)',
   async (syncFirst) => {
