@@ -32,5 +32,5 @@ function cleanLine(line: string) {
 }
 
 export function cleanTranscript(transcript: string) {
-  return transcript.split('\n').flatMap(cleanLine).join('\n').trim()
+  return transcript.split('\n').flatMap(cleanLine).join('\n')
 }
