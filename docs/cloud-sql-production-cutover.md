@@ -10,12 +10,12 @@ against production as part of this change. Its disposable regression suite runs 
 
 ### GitHub schema promotion by approval
 
-Feature pushes open a PR to `staging`. After merge, staging CI rehearses the migrations, applies them to `billboard_dev`, and checks the Vercel staging deployment for the same commit. A successful staging run opens or reuses a PR to `main`. Review the deployed app before merging. Use a merge commit and keep the `staging` branch. No job merges a PR automatically.
+Run `just pr` from a feature branch to push it and open or reuse a PR to `staging` as your GitHub user. After merge, staging CI rehearses the migrations, applies them to `billboard_dev`, and checks the Vercel staging deployment for the same commit. Run `just release-pr` to verify remote staging and open or reuse a PR to `main`. Review the deployed app before merging. Use a merge commit and keep the `staging` branch. No job merges a PR automatically.
 
 Before the first staging merge:
 
 1. In [Vercel Environments](https://vercel.com/billboardsource-ai/billboard-source-ai/settings/environments), set **staging → Branch Tracking** to exactly `staging`. Keep production on `main`. Never configure staging with `billboard_prod` or production credentials.
-2. In [GitHub Actions settings](https://github.com/john22n/billboard-source-ai/settings/actions), allow Actions to create pull requests. If GitHub asks for permission to run checks on a bot-created PR, approve the checks. Require PRs and the four CI checks on both branches. Also require **Verify staged release** on `main` to block bypasses before Vercel deploys. Keep `main` as the default branch.
+2. Require PRs and the four CI checks on both branches. Keep **Verify staged release** required on `main`: release PRs skip the duplicate quality, Playwright and migration rehearsal jobs. This check requires all four checks to have passed on the same staging push attempt for the identical Git tree. Security still runs on every PR because advisories can change. Keep `main` as the default branch.
 3. Configure the [dev environment and Google identity](cloud-sql-dev-migrations.md#github-actions-dev-migrations-disabled-until-provisioned) for staging. Do not extend production access to staging. Rerun all staging jobs after fixing missing permissions, not just the failed job.
 
 After merge to `main`, release the schema and code separately. Keep **Auto-assign Custom Production Domains** off in Vercel. The old app keeps serving users during migration, so migrations must work with that version.

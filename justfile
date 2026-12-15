@@ -1,6 +1,27 @@
 default:
     @just --list
 
+# Run the same quality checks as CI.
+check:
+    pnpm lint
+    pnpm typecheck
+    pnpm exec vitest run
+    pnpm check:ui
+
+test:
+    pnpm exec vitest run
+
+e2e:
+    pnpm test:e2e --fail-on-flaky-tests
+
+# Push the current feature branch and open or reuse its staging PR.
+pr:
+    @bash scripts/open-pr.sh staging
+
+# Verify remote staging and open or reuse its release PR without pushing.
+release-pr:
+    @bash scripts/open-pr.sh main
+
 # Show GitHub staging and main revisions, CI and production schema status.
 status:
     @node scripts/release.mjs status

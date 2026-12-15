@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [staging, main]
   push:
-    branches: [staging, main, integration/lead-notifications]
+    branches: [staging, main]
 
 permissions:
   contents: read
@@ -21,6 +21,8 @@ env:
 jobs:
   migration-test:
     name: Rehearse migrations on disposable PostgreSQL
+    # On release PRs the required staged-release job verifies the same tree and checks.
+    if: &run-tests github.base_ref != 'main' || github.head_ref != 'staging' || github.event.pull_request.head.repo.id != github.event.repository.id
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -174,13 +176,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  release-pr:
-    needs: staging-deployment
-    permissions:
-      contents: read
-      pull-requests: write
-    uses: ./.github/workflows/open-pull-request.yml
-
   staged-release:
     name: Verify staged release
     if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
@@ -212,6 +207,7 @@ jobs:
 
   quality:
     name: Lint, typecheck, and test
+    if: *run-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -242,6 +238,7 @@ jobs:
 
   e2e:
     name: Playwright browser tests
+    if: *run-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -286,6 +283,7 @@ jobs:
           retention-days: 7
 
   security:
+    # Advisories can change even when the release tree is identical.
     name: Dependency security
     runs-on: ubuntu-24.04
     timeout-minutes: 10
