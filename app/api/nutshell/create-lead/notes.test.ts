@@ -542,20 +542,31 @@ test('preserves real speech beside boilerplate and legitimate advertising discus
   )
 })
 
-test('omits prompt echoes while preserving spoken billboard terms in the Nutshell note', async () => {
-  const source = transcriptFixture()
-  const glossary =
-    'terms include Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED'
-  const spoken = 'Caller: What is the CPM for a digital billboard?'
-  await submitTranscript(
-    [
-      `Sales Rep: A sales call about billboard advertising. ${glossary}`,
-      spoken,
-      `Sales Rep: ${glossary}.`,
-    ].join('\n'),
-  )
-  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
-})
+const glossary =
+  'Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.'
+
+test.each([
+  {
+    transcript: `Sales Rep: A sales call about billboard advertising. Terms include ${glossary}\nCaller: What is the CPM for a digital billboard?\nSales Rep: Terms include ${glossary}`,
+    spoken: 'Caller: What is the CPM for a digital billboard?',
+  },
+  {
+    transcript: `Sales Rep: Who did you call?\nCaller: Billboard Source\nCaller: ${glossary}\nCaller: Billboard Source`,
+    spoken:
+      'Sales Rep: Who did you call?\nCaller: Billboard Source\nCaller: Billboard Source',
+  },
+  {
+    transcript: `Sales Rep: Yes. ${glossary}\nCaller: Billboard Source`,
+    spoken: 'Sales Rep: Yes.\nCaller: Billboard Source',
+  },
+])(
+  'removes prompt echoes from the note but preserves $spoken',
+  async ({ transcript, spoken }) => {
+    const source = transcriptFixture()
+    await submitTranscript(transcript)
+    expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+  },
+)
 
 test.each([false, true])(
   'automatically retains the full verified transcript note (sync inserted first: %s)',
