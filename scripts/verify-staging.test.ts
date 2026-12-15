@@ -12,6 +12,7 @@ function fixture() {
     event: 'push',
     head_branch: 'staging',
     head_sha: sha,
+    status: 'completed',
     conclusion: 'success',
     head_repository: { id: 1016437788 },
   }
@@ -19,8 +20,13 @@ function fixture() {
     'Verify Cloud SQL dev identity (read-only)',
     'Migrate Cloud SQL dev only',
     'Verify Vercel staging',
+    'Lint, typecheck, and test',
+    'Playwright browser tests',
+    'Rehearse migrations on disposable PostgreSQL',
+    'Dependency security',
   ].map((name) => ({
     name,
+    status: 'completed',
     conclusion: 'success',
     head_sha: sha,
     run_attempt: 1,
@@ -59,6 +65,31 @@ test('a merge commit must match the tree that passed staging CI and real dev mig
   expect(() => verifyRelease(f.get, main)).toThrow(/Migrate Cloud SQL dev/)
   f.jobs[1].conclusion = 'success'
   f.run.head_branch = 'main'
+  expect(() => verifyRelease(f.get, main)).toThrow()
+})
+
+test('release PRs can reuse only complete checks from the same staging push attempt', async () => {
+  const { verifyRelease } = await import(entry)
+  const f = fixture()
+  for (const job of f.jobs.slice(3)) {
+    for (const change of [
+      { conclusion: 'skipped' },
+      { conclusion: 'failure' },
+      { head_sha: main },
+      { run_attempt: 2 },
+      { status: 'in_progress' },
+      { name: 'unrelated' },
+    ]) {
+      const original = { ...job }
+      Object.assign(job, change)
+      expect(() => verifyRelease(f.get, main)).toThrow()
+      Object.assign(job, original)
+    }
+  }
+  f.jobs.push(f.jobs[3])
+  expect(() => verifyRelease(f.get, main)).toThrow()
+  f.jobs.pop()
+  f.run.status = 'in_progress'
   expect(() => verifyRelease(f.get, main)).toThrow()
 })
 

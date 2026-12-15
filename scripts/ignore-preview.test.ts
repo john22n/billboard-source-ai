@@ -4,6 +4,28 @@ import { dirname, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import deployment from '../vercel.json'
 
+test('Vercel keeps the Git history and preview command but excludes local secrets', () => {
+  const ignored = execFileSync(
+    'git',
+    [
+      '-c',
+      `core.excludesFile=${resolve('.vercelignore')}`,
+      'check-ignore',
+      '--no-index',
+      '.git/HEAD',
+      '.git/objects/pack/history.pack',
+      'scripts/ignore-preview.sh',
+      '.env.local',
+      '.github/workflows/ci-cd.yml',
+    ],
+    { encoding: 'utf8' },
+  )
+  expect(ignored.trim().split('\n')).toEqual([
+    '.env.local',
+    '.github/workflows/ci-cd.yml',
+  ])
+})
+
 test('only skips repeat previews with no deployable changes since the last successful build', () => {
   const scratch = resolve('.amp/in/orb-backup')
   mkdirSync(scratch, { recursive: true })
@@ -54,6 +76,13 @@ test('only skips repeat previews with no deployable changes since the last succe
     commit('docs/setup.md')
     commit('lib/example.test.ts')
     commit('.github/workflows/check.yml')
+    commit('justfile')
+    commit('mise.toml')
+    commit('.fallowrc.json')
+    commit('.husky/pre-commit')
+    commit('scripts/open-pr.sh')
+    commit('scripts/verify-staging.mjs')
+    commit('scripts/release-policy.mjs')
     expect(decision(base)).toBe(0)
     expect(decision(base, 'staging')).toBe(1)
     expect(decision(base, 'main')).toBe(1)
@@ -64,8 +93,18 @@ test('only skips repeat previews with no deployable changes since the last succe
     commit('README.md')
     expect(decision(base)).toBe(1)
     expect(decision(app)).toBe(0)
-    commit('vercel.json')
-    expect(decision(app)).toBe(1)
+    for (const input of [
+      'vercel.json',
+      '.vercelignore',
+      'scripts/ignore-preview.sh',
+      'scripts/verify-production-build.mjs',
+      'pnpm-lock.yaml',
+      'new-runtime/entry.ts',
+    ]) {
+      const before = git('rev-parse', 'HEAD')
+      commit(input)
+      expect(decision(before), input).toBe(1)
+    }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

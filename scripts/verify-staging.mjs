@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { requiredCiJobs } from './release-policy.mjs'
 
 const vercelBot = 35613825
 
@@ -44,11 +45,13 @@ export function verifyRelease(get, release) {
   assert.equal(run.event, 'push')
   assert.equal(run.head_branch, 'staging')
   assert.equal(run.head_sha, sha)
+  assert.equal(run.status, 'completed')
   assert.equal(run.conclusion, 'success', 'Staging CI must finish successfully')
   const { jobs } = get(
     `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   )
   for (const name of [
+    ...requiredCiJobs,
     'Verify Cloud SQL dev identity (read-only)',
     'Migrate Cloud SQL dev only',
     'Verify Vercel staging',
@@ -58,6 +61,7 @@ export function verifyRelease(get, release) {
     const [job] = matches
     assert.equal(job.head_sha, sha)
     assert.equal(job.run_attempt, run.run_attempt)
+    assert.equal(job.status, 'completed')
     assert.equal(job.conclusion, 'success', `${name} must succeed`)
   }
   verifyDeployment(get, sha)

@@ -4,6 +4,34 @@ import { fileURLToPath } from 'node:url'
 
 const api = 'https://api.github.com/repos/john22n/billboard-source-ai'
 
+export function mainCiPath(sha) {
+  return `/actions/workflows/ci-cd.yml/runs?branch=main&event=push&head_sha=${sha}&per_page=1`
+}
+
+// GitHub exposes the upstream attempt via the schema workflow's run-name.
+export function matchesCiAttempt(schema, ci) {
+  return (
+    schema?.display_title ===
+    `Production schema for CI ${ci.id} attempt ${ci.run_attempt}`
+  )
+}
+
+async function verifyMainCi(get, sha, schema) {
+  const {
+    workflow_runs: [ci],
+  } = await get(mainCiPath(sha))
+  assert(ci, 'Missing main CI run')
+  assert.deepEqual(
+    [ci.event, ci.head_branch, ci.head_sha, ci.status, ci.conclusion],
+    ['push', 'main', sha, 'completed', 'success'],
+    'Current main CI must finish successfully',
+  )
+  assert(
+    matchesCiAttempt(schema, ci),
+    'Schema does not match the latest main CI attempt',
+  )
+}
+
 export async function verifyProductionBuild({
   env = process.env,
   fetch = globalThis.fetch,
@@ -39,6 +67,13 @@ export async function verifyProductionBuild({
   assert.equal(run.event, 'workflow_run')
   assert.equal(run.head_branch, 'main')
   assert.equal(run.head_sha, sha)
+  if (env.SCHEMA_RUN) {
+    assert.equal(
+      env.SCHEMA_RUN,
+      `${run.id}:${run.run_attempt}`,
+      'Schema run superseded',
+    )
+  }
   assert.equal(run.status, 'completed', retry)
   assert.equal(run.conclusion, 'success', retry)
 
@@ -46,7 +81,15 @@ export async function verifyProductionBuild({
   const { jobs } = await get(
     `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
   )
-  const migration = jobs.find((job) => job.name === `Approve schema for ${sha}`)
+  // GitHub can skip a job before expanding its needs-based display name.
+  const migration =
+    jobs.find((job) => job.name === `Approve schema for ${sha}`) ??
+    jobs.find(
+      (job) =>
+        job.conclusion === 'skipped' &&
+        job.name ===
+          'Approve schema for ${{ needs.candidate.outputs.release-sha }}',
+    )
   assert(migration, `Missing production schema job for ${sha}`)
   assert.equal(migration.run_attempt, run.run_attempt)
   const skipped = migration.conclusion === 'skipped'
@@ -65,8 +108,10 @@ export async function verifyProductionBuild({
     ),
     `Missing schema evidence for ${sha}: ${requiredStep}`,
   )
+  await verifyMainCi(get, sha, run)
   const main = await get('/git/ref/heads/main')
   assert.equal(main.object.sha, sha, 'Release is no longer current main')
+  return `${run.id}:${run.run_attempt}`
 }
 
 if (

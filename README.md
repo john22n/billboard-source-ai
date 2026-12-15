@@ -192,15 +192,18 @@ privileges on future objects. It never connects to the shared dev or production 
 
 ## CI/CD
 
+Run `just pr` on a feature branch to push and open or reuse a PR to `staging` with your GitHub account. After staging passes, run `just release-pr` to open or reuse the PR to `main`. Neither command merges a PR. Use `just check`, `just test`, or `just e2e` for local checks.
+
 The GitHub Actions workflow in `.github/workflows/ci-cd.yml`:
 
-- lints, type-checks, and tests every pull request targeting `main`;
+- runs full checks on PRs to `staging` and pushes to `staging` and `main`;
+- requires **Verify staged release** on a `staging` to `main` PR instead of repeating quality, browser and migration tests. It blocks the release if the merge tree differs or staging evidence is missing;
 - runs the login and Creative Studio Playwright tests in a separate job, using Chromium and disposable local PostgreSQL;
 - retains Playwright reports, failure screenshots, and retry traces for seven days;
 - audits dependencies for critical vulnerabilities; and
 - publishes an SPDX SBOM.
 
-Vercel's native Git integration owns deployments: pull requests receive preview deployments and pushes to `main` produce production deployments. GitHub Actions does not require Vercel credentials and does not build or deploy the application.
+Vercel builds previews and staging from Git. For production, run `just release` locally after merging to `main`. It waits for GitHub's schema check, stages a build without switching traffic, and asks separately before promotion. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and retries.
 
 ## Admin voicemail AI logs
 
