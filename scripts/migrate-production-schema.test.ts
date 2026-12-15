@@ -100,6 +100,48 @@ afterAll(async () => {
 })
 
 test.skipIf(!enabled)(
+  'only an exact live journal match skips approval',
+  async () => {
+    const { productionMigrationPending, migrateProductionSchema } =
+      await import(entry)
+    const user = 'billboard-schema-reader@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
+    await admin.query(`CREATE ROLE "${user}" LOGIN;
+    GRANT USAGE ON SCHEMA drizzle TO "${user}";
+    GRANT SELECT (id,hash,created_at) ON drizzle.__drizzle_migrations TO "${user}"`)
+    const reader = new Client({
+      host: '127.0.0.1',
+      port: 54342,
+      database: 'billboard_prod',
+      user,
+    })
+    await reader.connect()
+    try {
+      await expect(productionMigrationPending(client)).rejects.toThrow(
+        /identity/,
+      )
+      expect(await productionMigrationPending(reader)).toBe(true)
+      await migrateProductionSchema(client)
+      expect(await productionMigrationPending(reader)).toBe(false)
+      await client.query(
+        `UPDATE drizzle.__drizzle_migrations SET hash='wrong' WHERE id=1`,
+      )
+      await expect(productionMigrationPending(reader)).rejects.toThrow(
+        /history/,
+      )
+      await client.query(
+        `REVOKE SELECT (hash) ON drizzle.__drizzle_migrations FROM "${user}"`,
+      )
+      await expect(productionMigrationPending(reader)).rejects.toThrow(
+        /permission denied/,
+      )
+    } finally {
+      await reader.end()
+    }
+  },
+  30000,
+)
+
+test.skipIf(!enabled)(
   'upgrades verified leads from 0026 without inventing intake or resetting capture',
   async () => {
     for (const migration of migrations.slice(15, 27)) {
