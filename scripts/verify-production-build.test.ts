@@ -90,6 +90,15 @@ test('skipping migration requires explicit read-only proof for this attempt and 
     ],
   }
   expect(await check({}, run, skipped, sha, [proof])).toBe(3)
+  const unresolved = {
+    ...skipped,
+    name: 'Approve schema for ${{ needs.candidate.outputs.release-sha }}',
+  }
+  expect(await check({}, run, unresolved, sha, [proof])).toBe(3)
+  await expect(check({}, run, unresolved)).rejects.toThrow()
+  await expect(
+    check({}, run, { ...job, name: unresolved.name }, sha, [proof]),
+  ).rejects.toThrow()
   for (const invalid of [
     { ...proof, run_attempt: 1 },
     { ...proof, name: `Check production journal for ${'b'.repeat(40)}` },
