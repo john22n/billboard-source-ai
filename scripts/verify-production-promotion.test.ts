@@ -289,6 +289,7 @@ test('approved workflow_run CLI validates the reviewer and checkout without requ
   symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'dir')
   for (const file of [
     'migrate-production-schema.mjs',
+    'release-policy.mjs',
     'verify-production-promotion.mjs',
   ]) {
     copyFileSync(join('scripts', file), join(cwd, 'scripts', file))

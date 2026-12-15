@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
+import { ownerId } from './release-policy.mjs'
 import { verifyProductionBuild } from './verify-production-build.mjs'
 
 const repo = 'john22n/billboard-source-ai'
 const projectId = 'prj_Kf3gkhf6EnJKEkC4WnJZfe723dVk'
 const teamId = 'team_FBugBR74EEZc5vg6n78fLVSo'
+const receipts = resolve(homedir(), '.local/state/billboard-source-ai/receipts')
 
 function output(command, args, cwd, env) {
   return execFileSync(command, args, {
@@ -77,7 +87,7 @@ function watch(run) {
 }
 
 async function verify(sha, attempt) {
-  await verifyProductionBuild({
+  const verified = await verifyProductionBuild({
     env: {
       VERCEL_ENV: 'production',
       VERCEL_GIT_COMMIT_REF: 'main',
@@ -87,6 +97,7 @@ async function verify(sha, attempt) {
     fetch: async (url) => Response.json(JSON.parse(output('gh', ['api', url]))),
   })
   console.log('Production schema verified for', sha)
+  return verified
 }
 
 function vercel(args, cwd) {
@@ -97,25 +108,31 @@ function vercel(args, cwd) {
   })
 }
 
-function deployment(id, sha) {
-  assert.match(id, /^(dpl_[a-zA-Z0-9]+|[a-zA-Z0-9-]+\.vercel\.app)$/)
+function requireOwner() {
+  const user = JSON.parse(output('gh', ['api', 'user']))
+  assert.equal(user.id, ownerId, 'Sign in with the repository owner account')
+}
+
+function verifyDeployment(id, sha) {
+  assert.match(id, /^dpl_[a-zA-Z0-9]+$/)
   const result = JSON.parse(vercel(['api', `/v13/deployments/${id}`, '--raw']))
   assert.deepEqual(
     [
+      result.id,
       result.projectId,
       result.target,
       result.readyState,
       result.meta?.githubCommitSha,
       result.meta?.githubCommitRef,
     ],
-    [projectId, 'production', 'READY', sha, 'main'],
+    [id, projectId, 'production', 'READY', sha, 'main'],
     `Deployment does not match ready production build for ${sha}`,
   )
-  assert.match(result.id, /^dpl_[a-zA-Z0-9]+$/)
-  return result.id
 }
 
-function build(sha) {
+function build(sha, attempt) {
+  requireOwner()
+  mkdirSync(receipts, { recursive: true, mode: 0o700 })
   const root = resolve('.amp/in/orb-backup')
   mkdirSync(root, { recursive: true })
   const cwd = mkdtempSync(`${root}/production-`)
@@ -133,21 +150,33 @@ function build(sha) {
       sha,
       'Main advanced during checkout',
     )
-    const url = vercel(
-      [
-        'deploy',
-        '--prod',
-        '--skip-domain',
-        '--yes',
-        '--meta',
-        'githubCommitRef=main',
-        '--meta',
-        `githubCommitSha=${sha}`,
-      ],
-      cwd,
+    const response = JSON.parse(
+      vercel(
+        [
+          'deploy',
+          '--prod',
+          '--skip-domain',
+          '--yes',
+          '--json',
+          '--build-env',
+          `SCHEMA_RUN=${attempt}`,
+          '--meta',
+          'githubCommitRef=main',
+          '--meta',
+          `githubCommitSha=${sha}`,
+        ],
+        cwd,
+      ),
+    )
+    const { id, url } = response.deployment ?? response
+    verifyDeployment(id, sha)
+    // Only this clean checkout can issue a receipt. Vercel metadata alone is caller-supplied.
+    writeFileSync(
+      resolve(receipts, id),
+      JSON.stringify({ id, projectId, sha, attempt }),
+      { mode: 0o600 },
     )
     console.log('Staged:', url)
-    const id = deployment(new URL(url).hostname, sha)
     console.log(`To promote later: just promote-prod ${id}`)
     return id
   } finally {
@@ -174,25 +203,37 @@ async function main(action, id) {
   const sha = github('/git/ref/heads/main').object.sha
   console.log('Main:', sha)
   if (action === 'status') return status(sha)
-  const attempt = waitForSchema(sha, action)
-  await verify(sha, attempt)
+  const attempt = await verify(sha, waitForSchema(sha, action))
   if (['check-prod', 'migrate-prod'].includes(action)) return
   if (action === 'promote-prod') return promote(id, sha, attempt)
-  assert(['build-prod', 'release'].includes(action))
-  await release(sha, attempt)
+  await release(action, sha, attempt)
 }
 
-async function release(sha, attempt) {
-  if (!attempt) return build(sha)
+async function release(action, sha, attempt) {
+  if (action === 'build-prod') return build(sha, attempt)
+  assert.equal(action, 'release')
   if (!(await confirm(`Build ${sha} without changing traffic?`))) return
   await verify(sha, attempt)
-  await promote(build(sha), sha, attempt)
+  await promote(build(sha, attempt), sha, attempt)
 }
 
 async function promote(id, sha, attempt) {
+  requireOwner()
   assert.match(id, /^dpl_[a-zA-Z0-9]+$/)
-  assert.equal(deployment(id, sha), id)
+  const path = resolve(receipts, id)
+  assert(
+    existsSync(path),
+    'Missing local build receipt. Stage with just build-prod on this machine.',
+  )
+  assert.deepEqual(
+    JSON.parse(readFileSync(path, 'utf8')),
+    { id, projectId, sha, attempt },
+    'Build receipt does not match this release. Run just build-prod again.',
+  )
+  verifyDeployment(id, sha)
   if (!(await confirm(`Promote ${id} (${sha}) to live production?`))) return
+  requireOwner()
+  verifyDeployment(id, sha)
   await verify(sha, attempt)
   console.log(vercel(['promote', id, '--yes']))
 }

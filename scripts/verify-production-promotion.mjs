@@ -2,17 +2,11 @@ import assert from 'node:assert/strict'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ownerId, requiredCiJobs } from './release-policy.mjs'
 
 const repository = 'john22n/billboard-source-ai'
 const repositoryId = 1016437788
-const ownerId = 15069297
-const requiredJobs = [
-  'Lint, typecheck, and test',
-  'Playwright browser tests',
-  'Dependency security',
-  'Rehearse migrations on disposable PostgreSQL',
-  'Verify staged release',
-]
+const requiredJobs = [...requiredCiJobs, 'Verify staged release']
 
 async function readAttemptJobs(get, run) {
   const jobs = []

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { requiredCiJobs } from './release-policy.mjs'
 
 const vercelBot = 35613825
 
@@ -50,10 +51,7 @@ export function verifyRelease(get, release) {
     `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
   )
   for (const name of [
-    'Lint, typecheck, and test',
-    'Playwright browser tests',
-    'Rehearse migrations on disposable PostgreSQL',
-    'Dependency security',
+    ...requiredCiJobs,
     'Verify Cloud SQL dev identity (read-only)',
     'Migrate Cloud SQL dev only',
     'Verify Vercel staging',

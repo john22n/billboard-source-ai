@@ -82,6 +82,7 @@ export async function verifyProductionBuild({
   )
   const main = await get('/git/ref/heads/main')
   assert.equal(main.object.sha, sha, 'Release is no longer current main')
+  return `${run.id}:${run.run_attempt}`
 }
 
 if (
