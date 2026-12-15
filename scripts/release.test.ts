@@ -1,0 +1,255 @@
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { resolve } from 'node:path'
+import { expect, test } from 'vitest'
+
+const sha = 'a'.repeat(40)
+const projectId = 'prj_Kf3gkhf6EnJKEkC4WnJZfe723dVk'
+const staged = { id: 'dpl_fixture', url: 'https://fixture.vercel.app' }
+
+function run(command: string, overrides = {}, stageFirst = false) {
+  const root = resolve('.amp/in/orb-backup')
+  mkdirSync(root, { recursive: true })
+  const dir = mkdtempSync(`${root}/release-test-`)
+  const log = `${dir}/calls`
+  writeFileSync(log, '')
+  function stub(name: string, script: string) {
+    writeFileSync(
+      `${dir}/${name}`,
+      `#!/bin/sh\necho "${name} $*" >> "$LOG"\n${script}`,
+      { mode: 0o755 },
+    )
+  }
+  try {
+    // Exercise the CLI's full retry budget without waiting a minute in CI.
+    writeFileSync(
+      `${dir}/clock.mjs`,
+      `import timers from 'node:timers/promises'
+       import { syncBuiltinESMExports } from 'node:module'
+       import { PassThrough } from 'node:stream'
+       timers.setTimeout = async ms => console.log('wait', ms)
+       syncBuiltinESMExports()
+       if (process.env.ANSWERS) {
+         const input = new PassThrough()
+         input.isTTY = true
+         Object.defineProperty(process, 'stdin', { value: input })
+         const answers = process.env.ANSWERS.split(',')
+         const write = process.stdout.write.bind(process.stdout)
+         process.stdout.write = (text, ...args) => {
+           if (String(text).endsWith('[y/N] ')) {
+             if (!answers.length) throw Error('Unexpected prompt')
+             if (text.startsWith('Promote ') && process.env.RERUN) process.env.CI_ATTEMPT = '3'
+             queueMicrotask(() => input.write(answers.shift() + '\\n'))
+           }
+           return write(text, ...args)
+         }
+       }`,
+    )
+    stub(
+      'gh',
+      `if [ "$EMPTY_READS" -gt 0 ] && echo "$*" | grep -q promote-production-schema.yml &&
+          [ "$(grep -c promote-production-schema.yml "$LOG")" -le "$EMPTY_READS" ]; then
+        echo '{"workflow_runs":[]}'
+        exit 0
+      fi
+      case "$*" in
+      'api user') echo "{\\"id\\":$OWNER}";;
+      *git/ref/heads/main*) echo '{"object":{"sha":"${sha}"}}';;
+      *ci-cd.yml*) printf '{"workflow_runs":[{"id":456,"run_attempt":%s,"event":"push","head_branch":"main","head_sha":"${sha}","status":"completed","conclusion":"%s","html_url":"ci-url"}]}' "$CI_ATTEMPT" "$CI_RESULT";;
+      *promote-production-schema.yml*)
+        attempt=2
+        if [ "$(grep -c promote-production-schema.yml "$LOG")" -le "$STALE_READS" ]; then
+          attempt=1
+          RESULT=failure
+          RUN_ID=122
+        fi
+        printf '{"workflow_runs":[{"id":%s,"run_attempt":1,"display_title":"Production schema for CI 456 attempt %s","event":"workflow_run","head_branch":"main","head_sha":"${sha}","status":"completed","conclusion":"%s"}]}' "$RUN_ID" "$attempt" "$RESULT";;
+      *attempts/1/jobs*) echo '{"jobs":[{"name":"Approve schema for ${sha}","run_attempt":1,"conclusion":"success","steps":[{"name":"Check production backup and apply approved schema (no data import)","conclusion":"success"}]}]}';;
+      *) exit 2;; esac`,
+    )
+    stub(
+      'git',
+      `case "$1" in clone) exit 0;; rev-parse) echo "$HEAD_SHA";; *) exit 2;; esac`,
+    )
+    stub(
+      'vercel',
+      `case "$1" in deploy) echo "$OUTPUT";; api) echo "$DEPLOYMENT";; promote) echo promoted;; *) exit 2;; esac`,
+    )
+    const invoke = (action: string, options: object) =>
+      spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `${dir}/clock.mjs`,
+          'scripts/release.mjs',
+          action,
+          ...(action === 'promote-prod' ? ['dpl_fixture'] : []),
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 10000,
+          env: {
+            NODE_ENV: 'test',
+            EMPTY_READS: '0',
+            STALE_READS: '0',
+            CI_ATTEMPT: '2',
+            CI_RESULT: 'success',
+            HOME: dir,
+            OWNER: '15069297',
+            OUTPUT: JSON.stringify(staged),
+            PATH: `${dir}:${process.env.PATH}`,
+            LOG: log,
+            RESULT: 'success',
+            RUN_ID: '123',
+            HEAD_SHA: sha,
+            DEPLOYMENT: JSON.stringify({
+              id: 'dpl_fixture',
+              projectId,
+              readyState: 'READY',
+              target: 'production',
+              meta: { githubCommitSha: sha, githubCommitRef: 'main' },
+            }),
+            ...options,
+          },
+        },
+      )
+    if (stageFirst) {
+      const build = invoke('build-prod', {})
+      expect(build.status, build.stderr).toBe(0)
+    }
+    const result = invoke(command, overrides)
+    return { ...result, calls: readFileSync(log, 'utf8') }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('release waits through delayed schema scheduling before requesting approval', () => {
+  const result = run('release', { EMPTY_READS: '3' })
+  expect(result.stderr).toContain('interactive terminal')
+  expect(result.stdout).toContain(`Production schema verified for ${sha}`)
+  expect(result.calls).not.toContain('vercel')
+})
+
+test('migrate-prod accepts the final retry but stops if GitHub never queues the run', () => {
+  const last = run('migrate-prod', { EMPTY_READS: '13' })
+  expect(last.status, last.stderr).toBe(0)
+  expect(last.stdout.match(/wait 5000/g)).toHaveLength(12)
+  const missing = run('migrate-prod', { EMPTY_READS: '14' })
+  expect(missing.status).toBe(1)
+  expect(missing.stderr).toContain('Schema workflow has not started')
+  expect(missing.calls).not.toContain('vercel')
+})
+
+test('failed main CI stops release without polling for schema approval', () => {
+  const failed = run('release', { EMPTY_READS: '1', CI_RESULT: 'failure' })
+  expect(failed.stderr).toContain('Check ci-url')
+  expect(failed.calls.match(/promote-production-schema.yml/g)).toHaveLength(1)
+  expect(failed.calls).not.toContain('vercel')
+})
+
+test('release waits for the new schema workflow instead of reporting an earlier failure', () => {
+  const result = run('migrate-prod', { STALE_READS: '3' })
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('wait 5000')
+  expect(result.calls).toContain('/runs/123/attempts/1/jobs')
+})
+
+test('interactive release switches traffic only after separate promotion consent', () => {
+  const declined = run('release', { ANSWERS: 'yes,no' })
+  expect(declined.status, declined.stderr).toBe(0)
+  expect(declined.calls).toContain('vercel deploy --prod --skip-domain')
+  expect(declined.stdout).toContain('Promote dpl_fixture')
+  expect(declined.calls).not.toContain('vercel promote')
+  const approved = run('release', { ANSWERS: 'yes,y' })
+  expect(approved.status, approved.stderr).toBe(0)
+  expect(
+    approved.calls.match(/vercel promote dpl_fixture --yes/g),
+  ).toHaveLength(1)
+})
+
+test('a same-commit CI rerun during the promotion prompt invalidates approval', () => {
+  const result = run('release', { ANSWERS: 'y,y', RERUN: '1' })
+  expect(result.stdout).toContain('Promote dpl_fixture')
+  expect(result.stderr).toMatch(/CI/)
+  expect(result.calls).not.toContain('vercel promote')
+})
+
+test('local production builds stage the verified checkout without changing traffic', () => {
+  const result = run('build-prod')
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).toContain('git clone')
+  expect(result.calls).toContain('vercel deploy --prod --skip-domain')
+  expect(result.calls).toContain('--json')
+  expect(result.stdout).toContain('just promote-prod dpl_fixture')
+  expect(result.calls).not.toContain('vercel promote')
+  for (const options of [{ RESULT: 'failure' }, { HEAD_SHA: 'b'.repeat(40) }]) {
+    const blocked = run('build-prod', options)
+    expect(blocked.status).not.toBe(0)
+    expect(blocked.calls).not.toContain('vercel deploy')
+  }
+})
+
+test('noninteractive Vercel output identifies the staged deployment by ID', () => {
+  const result = run('build-prod', {
+    OUTPUT: JSON.stringify({ status: 'ok', deployment: staged }),
+  })
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).toContain('vercel api /v13/deployments/dpl_fixture')
+  expect(result.stdout).toContain(staged.url)
+  expect(run('build-prod', { OUTPUT: '{}' }).status).not.toBe(0)
+})
+
+test('matching Vercel labels alone cannot authorize an unrelated upload', () => {
+  const result = run('promote-prod')
+  expect(result.stderr).toMatch(/receipt/i)
+  expect(result.calls).not.toContain('vercel promote')
+  const stale = run('promote-prod', { RUN_ID: '124' }, true)
+  expect(stale.stderr).toMatch(/receipt|superseded/i)
+  expect(stale.calls).not.toContain('vercel promote')
+})
+
+test('only the owner can approve a recorded build, and approval still requires a terminal', () => {
+  const denied = run('promote-prod', { OWNER: '1234' }, true)
+  expect(denied.stderr).toMatch(/owner/i)
+  expect(denied.calls).not.toContain('vercel promote')
+  const allowed = run('promote-prod', {}, true)
+  expect(allowed.stderr).toContain('interactive terminal')
+  expect(allowed.calls).not.toContain('vercel promote')
+  const release = run('release')
+  expect(release.stderr).toContain('interactive terminal')
+  expect(release.calls).not.toContain('vercel deploy')
+})
+
+test('local promotion rejects a different project, stale commit, preview or unfinished build before approval', () => {
+  for (const override of [
+    { id: 'dpl_other' },
+    { projectId: 'other' },
+    { meta: { githubCommitSha: 'b'.repeat(40), githubCommitRef: 'main' } },
+    { target: 'preview' },
+    { readyState: 'BUILDING' },
+  ]) {
+    const result = run(
+      'promote-prod',
+      {
+        DEPLOYMENT: JSON.stringify({
+          id: 'dpl_fixture',
+          projectId,
+          readyState: 'READY',
+          target: 'production',
+          meta: { githubCommitSha: sha, githubCommitRef: 'main' },
+          ...override,
+        }),
+      },
+      true,
+    )
+    expect(result.stderr).toContain('Deployment does not match')
+    expect(result.calls).not.toContain('vercel promote')
+  }
+})
