@@ -39,6 +39,13 @@ export async function verifyProductionBuild({
   assert.equal(run.event, 'workflow_run')
   assert.equal(run.head_branch, 'main')
   assert.equal(run.head_sha, sha)
+  if (env.SCHEMA_RUN) {
+    assert.equal(
+      env.SCHEMA_RUN,
+      `${run.id}:${run.run_attempt}`,
+      'Schema run superseded',
+    )
+  }
   assert.equal(run.status, 'completed', retry)
   assert.equal(run.conclusion, 'success', retry)
 

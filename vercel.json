@@ -1,4 +1,7 @@
 {
+  "git": {
+    "deploymentEnabled": { "main": false }
+  },
   "buildCommand": "node scripts/verify-production-build.mjs && pnpm exec next build --webpack",
   "ignoreCommand": "sh scripts/ignore-preview.sh",
   "crons": [
