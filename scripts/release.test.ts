@@ -32,8 +32,24 @@ function run(command: string, overrides = {}, stageFirst = false) {
       `${dir}/clock.mjs`,
       `import timers from 'node:timers/promises'
        import { syncBuiltinESMExports } from 'node:module'
+       import { PassThrough } from 'node:stream'
        timers.setTimeout = async ms => console.log('wait', ms)
-       syncBuiltinESMExports()`,
+       syncBuiltinESMExports()
+       if (process.env.ANSWERS) {
+         const input = new PassThrough()
+         input.isTTY = true
+         Object.defineProperty(process, 'stdin', { value: input })
+         const answers = process.env.ANSWERS.split(',')
+         const write = process.stdout.write.bind(process.stdout)
+         process.stdout.write = (text, ...args) => {
+           if (String(text).endsWith('[y/N] ')) {
+             if (!answers.length) throw Error('Unexpected prompt')
+             if (text.startsWith('Promote ') && process.env.RERUN) process.env.CI_ATTEMPT = '3'
+             queueMicrotask(() => input.write(answers.shift() + '\\n'))
+           }
+           return write(text, ...args)
+         }
+       }`,
     )
     stub(
       'gh',
@@ -45,8 +61,15 @@ function run(command: string, overrides = {}, stageFirst = false) {
       case "$*" in
       'api user') echo "{\\"id\\":$OWNER}";;
       *git/ref/heads/main*) echo '{"object":{"sha":"${sha}"}}';;
-      *ci-cd.yml*) echo "{\\"workflow_runs\\":[{\\"status\\":\\"completed\\",\\"conclusion\\":\\"$CI_RESULT\\",\\"html_url\\":\\"ci-url\\"}]}";;
-      *promote-production-schema.yml*) echo "{\\"workflow_runs\\":[{\\"id\\":$RUN_ID,\\"run_attempt\\":1,\\"event\\":\\"workflow_run\\",\\"head_branch\\":\\"main\\",\\"head_sha\\":\\"${sha}\\",\\"status\\":\\"completed\\",\\"conclusion\\":\\"$RESULT\\"}]}";;
+      *ci-cd.yml*) printf '{"workflow_runs":[{"id":456,"run_attempt":%s,"event":"push","head_branch":"main","head_sha":"${sha}","status":"completed","conclusion":"%s","html_url":"ci-url"}]}' "$CI_ATTEMPT" "$CI_RESULT";;
+      *promote-production-schema.yml*)
+        attempt=2
+        if [ "$(grep -c promote-production-schema.yml "$LOG")" -le "$STALE_READS" ]; then
+          attempt=1
+          RESULT=failure
+          RUN_ID=122
+        fi
+        printf '{"workflow_runs":[{"id":%s,"run_attempt":1,"display_title":"Production schema for CI 456 attempt %s","event":"workflow_run","head_branch":"main","head_sha":"${sha}","status":"completed","conclusion":"%s"}]}' "$RUN_ID" "$attempt" "$RESULT";;
       *attempts/1/jobs*) echo '{"jobs":[{"name":"Approve schema for ${sha}","run_attempt":1,"conclusion":"success","steps":[{"name":"Check production backup and apply approved schema (no data import)","conclusion":"success"}]}]}';;
       *) exit 2;; esac`,
     )
@@ -56,7 +79,7 @@ function run(command: string, overrides = {}, stageFirst = false) {
     )
     stub(
       'vercel',
-      `case "$1" in deploy) echo "$OUTPUT";; api) echo "$DEPLOYMENT";; *) exit 2;; esac`,
+      `case "$1" in deploy) echo "$OUTPUT";; api) echo "$DEPLOYMENT";; promote) echo promoted;; *) exit 2;; esac`,
     )
     const invoke = (action: string, options: object) =>
       spawnSync(
@@ -74,6 +97,8 @@ function run(command: string, overrides = {}, stageFirst = false) {
           env: {
             NODE_ENV: 'test',
             EMPTY_READS: '0',
+            STALE_READS: '0',
+            CI_ATTEMPT: '2',
             CI_RESULT: 'success',
             HOME: dir,
             OWNER: '15069297',
@@ -127,6 +152,33 @@ test('failed main CI stops release without polling for schema approval', () => {
   expect(failed.stderr).toContain('Check ci-url')
   expect(failed.calls.match(/promote-production-schema.yml/g)).toHaveLength(1)
   expect(failed.calls).not.toContain('vercel')
+})
+
+test('release waits for the new schema workflow instead of reporting an earlier failure', () => {
+  const result = run('migrate-prod', { STALE_READS: '3' })
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('wait 5000')
+  expect(result.calls).toContain('/runs/123/attempts/1/jobs')
+})
+
+test('interactive release switches traffic only after separate promotion consent', () => {
+  const declined = run('release', { ANSWERS: 'yes,no' })
+  expect(declined.status, declined.stderr).toBe(0)
+  expect(declined.calls).toContain('vercel deploy --prod --skip-domain')
+  expect(declined.stdout).toContain('Promote dpl_fixture')
+  expect(declined.calls).not.toContain('vercel promote')
+  const approved = run('release', { ANSWERS: 'yes,y' })
+  expect(approved.status, approved.stderr).toBe(0)
+  expect(
+    approved.calls.match(/vercel promote dpl_fixture --yes/g),
+  ).toHaveLength(1)
+})
+
+test('a same-commit CI rerun during the promotion prompt invalidates approval', () => {
+  const result = run('release', { ANSWERS: 'y,y', RERUN: '1' })
+  expect(result.stdout).toContain('Promote dpl_fixture')
+  expect(result.stderr).toMatch(/CI/)
+  expect(result.calls).not.toContain('vercel promote')
 })
 
 test('local production builds stage the verified checkout without changing traffic', () => {

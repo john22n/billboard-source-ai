@@ -82,6 +82,7 @@ test('only skips repeat previews with no deployable changes since the last succe
     commit('.husky/pre-commit')
     commit('scripts/open-pr.sh')
     commit('scripts/verify-staging.mjs')
+    commit('scripts/release-policy.mjs')
     expect(decision(base)).toBe(0)
     expect(decision(base, 'staging')).toBe(1)
     expect(decision(base, 'main')).toBe(1)
