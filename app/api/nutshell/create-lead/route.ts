@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import {
-  callGlossary,
-  callTranscriptionOptions,
-} from '@/lib/call-transcription'
+import { cleanTranscript } from '@/lib/transcript-cleanup'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
@@ -402,55 +399,6 @@ function buildCustomFields(data: NutshellLeadRequest) {
   return fields
 }
 
-const normalizeWords = (text: string) =>
-  text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim()
-
-const prompt = callTranscriptionOptions.prompt
-const glossary = normalizeWords(callGlossary)
-// Match known boilerplate, not advertising vocabulary that callers may use.
-const transcriptBoilerplate = new Set(
-  [
-    prompt,
-    ...prompt.split('. '),
-    callGlossary,
-    'Billboard Source offers a range of advertising options, including bulletin, poster, and digital billboard formats.',
-    'Our out-of-home (OOH) solutions ensure maximum impressions and daily effective circulation (DEC).',
-    'Choose from static bulletins, vinyl displays, trivision, and LED options to suit your advertising needs.',
-    'Billboard Source offers various advertising options, including bulletin, poster, digital billboard, static bulletin, and LED.',
-  ].map(normalizeWords),
-)
-
-function keepSpokenSentences(line: string, label: string, speech: string) {
-  const sentences = speech.split(/(?<=[.!?])\s+/u)
-  const kept = sentences.filter(
-    (sentence) => !transcriptBoilerplate.has(normalizeWords(sentence)),
-  )
-  if (kept.length === sentences.length) return [line]
-  return kept.length ? [label + kept.join(' ')] : []
-}
-
-function omitTranscriptBoilerplate(transcript: string) {
-  let glossarySpeaker: string | undefined
-  return transcript
-    .split('\n')
-    .flatMap((line) => {
-      const label = line.match(/^\s*(?:Sales Rep|Caller):\s*/i)?.[0] ?? ''
-      const speaker = label.trim().toLowerCase()
-      const speech = line.slice(label.length)
-      const words = normalizeWords(speech)
-      const followsGlossary = speaker && speaker === glossarySpeaker
-      glossarySpeaker = words === glossary ? speaker : undefined
-      if (followsGlossary && words === 'billboard source') return []
-      if (transcriptBoilerplate.has(words)) return []
-      return keepSpokenSentences(line, label, speech)
-    })
-    .join('\n')
-    .trim()
-}
-
 function buildNote(data: NutshellLeadRequest) {
   const parts: string[] = []
   if (data.accomplishDetails) parts.push(`Goals: ${data.accomplishDetails}`)
@@ -657,7 +605,7 @@ export async function POST(req: NextRequest) {
     if (invalid) return invalid
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
-    data.transcript = omitTranscriptBoilerplate(data.transcript ?? '')
+    data.transcript = cleanTranscript(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
