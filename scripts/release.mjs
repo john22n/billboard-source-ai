@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -148,9 +149,10 @@ function verifyDeployment(id, sha) {
   )
 }
 
-function build(sha, attempt) {
-  requireOwner()
-  mkdirSync(receipts, { recursive: true, mode: 0o700 })
+function build(sha, attempt, automatic = false) {
+  if (automatic)
+    assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
+  else requireOwner()
   const root = resolve('.amp/in/orb-backup')
   mkdirSync(root, { recursive: true })
   const cwd = mkdtempSync(`${root}/production-`)
@@ -188,13 +190,18 @@ function build(sha, attempt) {
     )
     const { id, url } = response.deployment ?? response
     verifyDeployment(id, sha)
+    console.log('Staged:', url)
+    if (automatic) {
+      appendFileSync(process.env.GITHUB_OUTPUT, `deployment=${id}\n`)
+      return id
+    }
     // Only this clean checkout can issue a receipt. Vercel metadata alone is caller-supplied.
+    mkdirSync(receipts, { recursive: true, mode: 0o700 })
     writeFileSync(
       resolve(receipts, id),
       JSON.stringify({ id, projectId, sha, attempt }),
       { mode: 0o600 },
     )
-    console.log('Staged:', url)
     console.log(`To promote later: just promote-prod ${id}`)
     return id
   } finally {
@@ -221,13 +228,18 @@ async function main(action, id) {
   const sha = github('/git/ref/heads/main').object.sha
   console.log('Main:', sha)
   if (action === 'status') return status(sha)
+  if (action === 'build-ci') {
+    assert.equal(process.env.GITHUB_SHA, sha, 'Main advanced before build')
+    assert(process.env.SCHEMA_RUN, 'Missing triggering schema attempt')
+    return build(sha, await verify(sha, process.env.SCHEMA_RUN), true)
+  }
   const attempt = await verify(sha, await waitForSchema(sha, action))
   if (['check-prod', 'migrate-prod'].includes(action)) return
-  if (action === 'promote-prod') return promote(id, sha, attempt)
-  await release(action, sha, attempt)
+  await release(action, sha, attempt, id)
 }
 
-async function release(action, sha, attempt) {
+async function release(action, sha, attempt, id) {
+  if (action === 'promote-prod') return promote(id, sha, attempt)
   if (action === 'build-prod') return build(sha, attempt)
   assert.equal(action, 'release')
   if (!(await confirm(`Build ${sha} without changing traffic?`))) return
@@ -235,22 +247,57 @@ async function release(action, sha, attempt) {
   await promote(build(sha, attempt), sha, attempt)
 }
 
+function verifyReceipt(id, sha, attempt) {
+  const path = resolve(receipts, id)
+  if (existsSync(path)) {
+    assert.deepEqual(
+      JSON.parse(readFileSync(path, 'utf8')),
+      { id, projectId, sha, attempt },
+      'Build receipt does not match this release. Run just build-prod again.',
+    )
+    return
+  }
+  const run = latest('build-production', sha)
+  assert(run, 'Missing GitHub build receipt')
+  assert.deepEqual(
+    [
+      run.event,
+      run.head_branch,
+      run.head_sha,
+      run.conclusion,
+      run.display_title,
+    ],
+    [
+      'workflow_run',
+      'main',
+      sha,
+      'success',
+      `Production build for schema ${attempt}`,
+    ],
+    'Missing successful build receipt for this schema attempt',
+  )
+  const { jobs } = github(
+    `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
+  )
+  assert(
+    jobs.some(
+      (job) =>
+        job.name === `Staged ${id}` &&
+        job.run_attempt === run.run_attempt &&
+        job.conclusion === 'success',
+    ),
+    'Missing GitHub receipt for this deployment',
+  )
+}
+
 async function promote(id, sha, attempt) {
   requireOwner()
   assert.match(id, /^dpl_[a-zA-Z0-9]+$/)
-  const path = resolve(receipts, id)
-  assert(
-    existsSync(path),
-    'Missing local build receipt. Stage with just build-prod on this machine.',
-  )
-  assert.deepEqual(
-    JSON.parse(readFileSync(path, 'utf8')),
-    { id, projectId, sha, attempt },
-    'Build receipt does not match this release. Run just build-prod again.',
-  )
+  verifyReceipt(id, sha, attempt)
   verifyDeployment(id, sha)
   if (!(await confirm(`Promote ${id} (${sha}) to live production?`))) return
   requireOwner()
+  verifyReceipt(id, sha, attempt)
   verifyDeployment(id, sha)
   await verify(sha, attempt)
   console.log(vercel(['promote', id, '--yes']))
