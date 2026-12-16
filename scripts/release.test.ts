@@ -61,6 +61,8 @@ function run(command: string, overrides = {}, stageFirst = false) {
       case "$*" in
       'api user') echo "{\\"id\\":$OWNER}";;
       *git/ref/heads/main*) echo '{"object":{"sha":"${sha}"}}';;
+      *build-production.yml*) echo '{"workflow_runs":[{"id":789,"run_attempt":1,"event":"workflow_run","head_branch":"main","head_sha":"${sha}","conclusion":"success","display_title":"Production build for schema 123:1"}]}';;
+      *runs/789/attempts/1/jobs*) printf '{"jobs":[{"name":"Staged %s","conclusion":"success","run_attempt":1}]}' "$RECEIPT";;
       *ci-cd.yml*) printf '{"workflow_runs":[{"id":456,"run_attempt":%s,"event":"push","head_branch":"main","head_sha":"${sha}","status":"completed","conclusion":"%s","html_url":"ci-url"}]}' "$CI_ATTEMPT" "$CI_RESULT";;
       *promote-production-schema.yml*)
         attempt=2
@@ -193,6 +195,43 @@ test('local production builds stage the verified checkout without changing traff
     const blocked = run('build-prod', options)
     expect(blocked.status).not.toBe(0)
     expect(blocked.calls).not.toContain('vercel deploy')
+  }
+})
+
+test('the automatic build stages only the triggering verified main and never promotes', () => {
+  const env = { GITHUB_SHA: sha, SCHEMA_RUN: '123:1', VERCEL_TOKEN: 'fixture' }
+  const result = run('build-ci', env)
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).toContain('vercel deploy --prod --skip-domain')
+  expect(result.calls).toContain('--build-env SCHEMA_RUN=123:1')
+  expect(result.calls).not.toContain('vercel promote')
+  for (const override of [
+    { GITHUB_SHA: 'b'.repeat(40) },
+    { SCHEMA_RUN: '123:2' },
+    { SCHEMA_RUN: '' },
+    { VERCEL_TOKEN: '' },
+    { RESULT: 'failure' },
+  ]) {
+    const blocked = run('build-ci', { ...env, ...override })
+    expect(blocked.status).not.toBe(0)
+    expect(blocked.calls).not.toContain('vercel deploy')
+  }
+})
+
+test('owner can confirm the exact automatic build for this schema attempt', () => {
+  const env = { RECEIPT: staged.id, ANSWERS: 'y' }
+  const result = run('promote-prod', env)
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).toContain('vercel promote dpl_fixture')
+  for (const override of [
+    { RECEIPT: 'dpl_other' },
+    { RUN_ID: '124' },
+    { ANSWERS: 'n' },
+    { OWNER: '1234' },
+  ]) {
+    expect(run('promote-prod', { ...env, ...override }).calls).not.toContain(
+      'vercel promote',
+    )
   }
 })
 
