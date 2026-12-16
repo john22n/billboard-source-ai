@@ -103,6 +103,7 @@ function run(command: string, overrides = {}, stageFirst = false) {
             CI_ATTEMPT: '2',
             CI_RESULT: 'success',
             HOME: dir,
+            GITHUB_OUTPUT: log,
             OWNER: '15069297',
             OUTPUT: JSON.stringify(staged),
             PATH: `${dir}:${process.env.PATH}`,
@@ -204,6 +205,7 @@ test('the automatic build stages only the triggering verified main and never pro
   expect(result.status, result.stderr).toBe(0)
   expect(result.calls).toContain('vercel deploy --prod --skip-domain')
   expect(result.calls).toContain('--build-env SCHEMA_RUN=123:1')
+  expect(result.calls).toContain('deployment=dpl_fixture\n')
   expect(result.calls).not.toContain('vercel promote')
   for (const override of [
     { GITHUB_SHA: 'b'.repeat(40) },
