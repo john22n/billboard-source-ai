@@ -150,35 +150,6 @@ async function listTimelineEmails(
   }
 }
 
-async function selectPendingEmails(
-  crmLeadId: number,
-  discovered: DiscoveredEmail[],
-) {
-  const pool = await getPgPool()
-  // A stored body alone is not completion: retry missing content/files too.
-  const existing = await pool.query<{ emailId: string }>(
-    `SELECT DISTINCT entry->>'emailId' AS "emailId"
-     FROM lead_capture_runs runs
-     JOIN lead_records leads ON leads.id = runs.lead_id,
-     LATERAL jsonb_array_elements(runs.manifest) entry
-     WHERE leads.nutshell_lead_id = $1
-       AND entry->>'state' = 'completed'
-       AND entry->>'contentState' = 'captured'
-       AND NOT EXISTS (
-         SELECT 1 FROM jsonb_array_elements(entry->'files') file
-         WHERE file->>'state' <> 'captured'
-       )`,
-    [crmLeadId],
-  )
-  const capturedIds = new Set(existing.rows.map((row) => row.emailId))
-  const uncapturedConfirmed = discovered.filter(
-    (entry) =>
-      entry.decision === 'confirmed' && !capturedIds.has(entry.emailId),
-  )
-  const uncertain = discovered.filter((entry) => entry.decision === 'uncertain')
-  return [...uncapturedConfirmed, ...uncertain]
-}
-
 function buildLeaseClaim(
   previous: EmailCaptureState | null,
   now: Date,
@@ -448,11 +419,24 @@ async function executeEmailSync(options: {
     scan.paginationComplete = timeline.paginationComplete
     scan.pending = timeline.emails
   }
+  const capture = createAttachmentCapture({
+    pool: await getPgPool(),
+    accountId: options.accountId,
+    encryptionKey: options.encryptionKey,
+    credentials: options.credentials,
+    allowedLeadIds: [options.crmLeadId],
+    waitForLock: false,
+    signal: options.signal,
+  })
   // Interrupted attempts may have stored some originals before the lease ended.
-  scan.pending = await selectPendingEmails(options.crmLeadId, scan.pending)
+  if (scan.pending.length)
+    scan.pending = await capture.selectPendingEmails(
+      options.crmLeadId,
+      scan.pending,
+    )
   const batch = scan.pending.slice(0, MAX_EMAILS_PER_RUN)
   const captured = batch.length
-    ? await captureEmailBatch(options, batch)
+    ? await captureEmailBatch(capture, options.crmLeadId, batch)
     : { capturedEmails: 0, runId: undefined, hasGaps: false }
   options.signal.throwIfAborted()
   scan.pending = scan.pending.slice(batch.length)
@@ -468,27 +452,13 @@ async function executeEmailSync(options: {
 }
 
 async function captureEmailBatch(
-  options: {
-    crmLeadId: number
-    accountId: string
-    encryptionKey: Buffer
-    credentials: string
-    signal: AbortSignal
-  },
+  capture: ReturnType<typeof createAttachmentCapture>,
+  leadId: number,
   batch: DiscoveredEmail[],
 ) {
-  const capture = createAttachmentCapture({
-    pool: await getPgPool(),
-    accountId: options.accountId,
-    encryptionKey: options.encryptionKey,
-    credentials: options.credentials,
-    allowedLeadIds: [options.crmLeadId],
-    waitForLock: false,
-    signal: options.signal,
-  })
   const reviewedAt = new Date().toISOString()
   const run = await capture.capture({
-    leadId: options.crmLeadId,
+    leadId,
     emails: batch.map((entry) => ({
       emailId: entry.emailId,
       decision: entry.decision,
@@ -497,17 +467,9 @@ async function captureEmailBatch(
       reviewedAt,
     })),
   })
-  options.signal.throwIfAborted()
-  const pool = await getPgPool()
-  const captured = await pool.query<{ count: number }>(
-    `SELECT count(*)::int AS count FROM lead_capture_runs,
-     LATERAL jsonb_array_elements(manifest) entry
-     WHERE id = $1 AND entry->>'contentState' = 'captured'`,
-    [run.id],
-  )
   return {
     hasGaps: run.state !== 'completed',
-    capturedEmails: captured.rows[0].count,
+    capturedEmails: run.capturedEmails,
     runId: run.id,
   }
 }

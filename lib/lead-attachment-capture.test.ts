@@ -45,10 +45,13 @@ function email(fileId = '301-files', emailId = '201-emails') {
   }
 }
 
-async function importer(allowedLeadIds = [101]) {
+async function importer(
+  allowedLeadIds = [101],
+  accountId = 'synthetic-account',
+) {
   return createAttachmentCapture({
     pool,
-    accountId: 'synthetic-account',
+    accountId,
     credentials: 'synthetic-credentials',
     encryptionKey: Buffer.alloc(32, 7),
     allowedLeadIds,
@@ -130,6 +133,60 @@ it.skipIf(!enabled)(
       'Lead was not created by this platform',
     )
     expect(fetcher).not.toHaveBeenCalled()
+  },
+)
+
+it.skipIf(!enabled)(
+  'skips only complete confirmed emails for the authorized lead and prioritizes retries over uncertain links',
+  async () => {
+    const capture = await importer([101, 102, 999])
+    const complete = scope.emails[0]
+    const missingBody = { ...complete, emailId: '202-emails' }
+    const failedFile = { ...complete, emailId: '203-emails' }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/202-emails'))
+          return Response.json({
+            meta: { instanceId: 'synthetic-account' },
+            emails: [{ id: '202-emails', links: { files: [] } }],
+            files: [],
+          })
+        if (url.endsWith('/203-emails'))
+          return Response.json(email('303-files', '203-emails'))
+        if (url.endsWith('/303-files'))
+          return new Response(null, { status: 503 })
+        if (url.endsWith('/301-files'))
+          return new Response(pdf, {
+            headers: { 'content-type': 'application/pdf' },
+          })
+        return Response.json(email())
+      }),
+    )
+    expect(
+      await capture.capture({
+        leadId: 101,
+        emails: [complete, missingBody, failedFile],
+      }),
+    ).toMatchObject({ state: 'partial', capturedEmails: 2 })
+    const uncertain = { ...complete, decision: 'uncertain' as const }
+    const pending = [uncertain, failedFile, missingBody]
+    expect(
+      await capture.selectPendingEmails(101, [complete, ...pending]),
+    ).toEqual([failedFile, missingBody, uncertain])
+    expect(await capture.selectPendingEmails(102, [complete])).toEqual([
+      complete,
+    ])
+    await expect(capture.selectPendingEmails(103, [complete])).rejects.toThrow(
+      'Lead access denied',
+    )
+    await expect(capture.selectPendingEmails(999, [complete])).rejects.toThrow(
+      'Lead was not created by this platform',
+    )
+    const foreign = await importer([101], 'other-account')
+    expect(await foreign.selectPendingEmails(101, [complete])).toEqual([
+      complete,
+    ])
   },
 )
 
@@ -261,7 +318,10 @@ it.skipIf(!enabled)(
         )
       }),
     )
-    expect((await capture.capture(request)).state).toBe('partial')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 1,
+    })
     const failed = await capture.read(103)
     expect(failed.documents).toHaveLength(0)
     expect(failed.attachments[0].state).toBe('truncated')
@@ -270,7 +330,10 @@ it.skipIf(!enabled)(
       { emailId: '205-emails', state: 'listing_failed' },
     ])
     attempt++
-    expect((await capture.capture(request)).state).toBe('completed')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'completed',
+      capturedEmails: 2,
+    })
     const recovered = await capture.read(103)
     expect(recovered.attachments).toHaveLength(3)
     expect(recovered.documents).toHaveLength(1)
@@ -697,7 +760,10 @@ it.skipIf(!enabled)(
             }),
       ),
     )
-    expect((await capture.capture(request)).state).toBe('partial')
+    expect(await capture.capture(request)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 0,
+    })
     const result = await capture.read(101)
     expect(result.notes).toHaveLength(1)
     expect(result.notes[0].contentKind).toBe('unknown')
@@ -903,7 +969,10 @@ it.skipIf(!enabled)(
       excerpt: 'Only a snippet',
       links: { files: [] },
     }
-    expect((await capture.capture(scope)).state).toBe('partial')
+    expect(await capture.capture(scope)).toMatchObject({
+      state: 'partial',
+      capturedEmails: 0,
+    })
     result = await capture.read(101)
     expect(result.emails[1].contentState).toBe('missing')
     expect(

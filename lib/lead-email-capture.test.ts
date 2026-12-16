@@ -403,6 +403,65 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   expect(fetchedEmailUrls).toEqual([])
 })
 
+test('counts a captured body on a partial sweep and retries its failed PDF on the next sweep', async () => {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (502, now())',
+  )
+  const email = restEmail(7001, {
+    subject: 'Proposal',
+    body: 'See attached.',
+    from: ['rep@example.test'],
+    to: ['buyer@example.test'],
+    withPdf: true,
+  })
+  let downloads = 0
+  vi.stubGlobal('fetch', async (input: string | URL) => {
+    const url = String(input)
+    if (url.endsWith('/502-leads'))
+      return Response.json({ meta: email.meta, leads: [{ id: '502-leads' }] })
+    if (url.endsWith('/json'))
+      return Response.json({
+        result: [{ id: 7001, entityType: 'Emails', leads: [502] }],
+      })
+    if (url.endsWith('/7001-emails')) return Response.json(email)
+    if (url !== email.files[0].href) throw new Error(`Unexpected fetch: ${url}`)
+    if (++downloads === 1) return new Response(null, { status: 503 })
+    return new Response(samplePdf, {
+      headers: { 'content-type': 'application/pdf' },
+    })
+  })
+
+  expect(await processEmailCapture(502)).toMatchObject({
+    state: 'partial',
+    capturedEmails: 1,
+  })
+  expect(downloads).toBe(1)
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}',to_jsonb('2000-01-01T00:00:00Z'::text))`,
+  )
+  expect(await processEmailCapture(502)).toMatchObject({
+    state: 'completed',
+    capturedEmails: 1,
+  })
+  expect(downloads).toBe(2)
+  const runs = await pool.query(
+    'SELECT state, manifest FROM lead_capture_runs ORDER BY started_at',
+  )
+  expect(runs.rows).toMatchObject([
+    {
+      state: 'partial',
+      manifest: [
+        { contentState: 'captured', files: [{ state: 'inaccessible' }] },
+      ],
+    },
+    {
+      state: 'completed',
+      manifest: [{ contentState: 'captured', files: [{ state: 'captured' }] }],
+    },
+  ])
+})
+
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
   const { processEmailCapture } = await import(workerEntry)
   const closedOld = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000)
