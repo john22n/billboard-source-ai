@@ -203,7 +203,7 @@ The GitHub Actions workflow in `.github/workflows/ci-cd.yml`:
 - audits dependencies for critical vulnerabilities; and
 - publishes an SPDX SBOM.
 
-Vercel builds previews and staging from Git. For production, run `just release` locally after merging to `main`. It waits for GitHub's schema check, stages a build without switching traffic, and asks separately before promotion. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and retries.
+Vercel builds previews and staging from Git. After merging staging into `main`, GitHub Actions waits for CI and the production schema check, then stages a production build without switching traffic. Inspect the build and run `just promote-prod dpl_...` locally to approve it. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and retries.
 
 ## Admin voicemail AI logs
 
