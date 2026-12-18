@@ -15,7 +15,7 @@
     },
     {
       "path": "/api/cron/process-lead-notifications",
-      "schedule": "* * * * *"
+      "schedule": "*/5 * * * *"
     },
     {
       "path": "/api/cron/clear-openai-logs",

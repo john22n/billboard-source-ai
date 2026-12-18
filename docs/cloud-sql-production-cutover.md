@@ -542,14 +542,20 @@ boundary; it is more important than the deployment's READY timestamp.
 
 ## After-hours maintenance without a callback buffer
 
-`CUTOVER_MAINTENANCE=true` enables the root Next.js proxy for all paths, including
+> **Retired after cutover:** The global root Next.js proxy (`proxy.ts`) used for the
+> December 2 cutover has been removed so normal production traffic does not pay for an
+> extra Node.js Fluid Compute invocation on every request and static asset. For any
+> future planned maintenance window, apply an explicit temporary gate (such as Vercel
+> Firewall rules or a temporary release branch) alongside the mandatory database fences.
+
+Historically, `CUTOVER_MAINTENANCE=true` enabled the root Next.js proxy for all paths, including
 pages, server actions, API mutations, callbacks, cron and static assets. All requests
-receive a non-cacheable 503 and Retry-After. An unset/empty value or `false` retains
-normal behavior; an unrecognized nonempty value fails closed. There is no user
-or arbitrary-header bypass. This gate does not stop older deployments, already
+received a non-cacheable 503 and Retry-After. An unset/empty value or `false` retained
+normal behavior; an unrecognized nonempty value failed closed. There was no user
+or arbitrary-header bypass. This gate did not stop older deployments, already
 running handlers or existing streams; the database fences remain mandatory.
-The Next.js request-body buffer limit remains 35 MB to preserve existing upload
-behavior when maintenance is off; it is not durable callback storage. The former
+The server action request-body limit remains 35 MB to preserve existing upload
+behavior; it is not durable callback storage. The former
 Cloud Storage capture code and operator replay endpoint have been removed.
 No bucket, new IAM grants, replay secret or run-ID configuration is required.
 

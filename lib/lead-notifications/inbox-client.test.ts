@@ -561,3 +561,69 @@ it.each(['offline', 'freeze', 'expired', 'clock jump', 'timely'] as const)(
       expect(localStorage.getItem('lead-alerts:rep-1:shown')).toBeNull()
   },
 )
+
+it('stops scheduled polling after 401 while keeping transient failures recoverable', async () => {
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(snapshot(['a'], 'polling')))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(Response.json(snapshot(['a'], 'polling')))
+    .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValue(Response.json(snapshot(['resumed'], 'polling')))
+  vi.stubGlobal('fetch', fetchMock)
+  const states: LeadInboxState[] = []
+  client = createLeadInboxClient({
+    userId: 'rep-1',
+    onStateChange: (s) => states.push(s),
+  })
+
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(states.at(-1)?.connection).toBe('disconnected')
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(states.at(-1)?.connection).toBe('connected')
+
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(states.at(-1)?.connection).toBe('signed-out')
+  expect(states.at(-1)?.notifications).toEqual([])
+  const callsAfter401 = fetchMock.mock.calls.length
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(fetchMock).toHaveBeenCalledTimes(callsAfter401)
+
+  window.dispatchEvent(new Event('focus'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(states.at(-1)?.connection).toBe('connected')
+  expect(states.at(-1)?.notifications.map((n) => n.id)).toEqual(['resumed'])
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(fetchMock).toHaveBeenCalledTimes(callsAfter401 + 2)
+})
+
+it('skips visibilitychange fetch when hiding while keeping hidden-tab interval and visible catch-up', async () => {
+  const fetchMock = vi.fn(() =>
+    Promise.resolve(Response.json(snapshot(['a'], 'polling'))),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  let hidden = false
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    get: () => hidden,
+  })
+  client = createLeadInboxClient({ userId: 'rep-1', onStateChange: () => {} })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+
+  hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+})

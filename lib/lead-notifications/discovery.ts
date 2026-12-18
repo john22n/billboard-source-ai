@@ -12,7 +12,7 @@ const LEADS_PER_PAGE = 100
 const LEAD_CREATION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 const DISCOVERY_LEASE_MS = 30_000
 const NUTSHELL_REQUEST_TIMEOUT_MS = 5_000
-const SWEEP_PAUSE_MS = 60_000
+const SWEEP_PAUSE_MS = 300_000
 const pageSchema = z.object({
   leads: z
     .array(z.object({ id: z.string().regex(leadIdPattern) }))
