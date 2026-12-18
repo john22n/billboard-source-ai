@@ -12,7 +12,6 @@ permissions:
   actions: read
 
 env:
-  NODE_VERSION: 22
   PNPM_VERSION: 10.33.2
   PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
 
@@ -34,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - id: verify
         run: node scripts/verify-production-promotion.mjs
         env:
@@ -58,7 +57,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - uses: pnpm/action-setup@v6
         with:
           version: ${{ env.PNPM_VERSION }}
@@ -101,7 +100,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - name: Revalidate after environment approval
         id: verify
         run: node scripts/verify-production-promotion.mjs

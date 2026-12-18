@@ -4,6 +4,9 @@
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
   "scripts": {
     "dev": "dotenv -e .env.dev next dev --turbopack",
     "build": "next build",
@@ -113,7 +116,7 @@
     "@total-typescript/shoehorn": "0.1.2",
     "@types/bcrypt": "^6.0.0",
     "@types/google.maps": "3.67.1",
-    "@types/node": "^20.19.21",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.15.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",

@@ -14,7 +14,7 @@ The harness creates a fresh disposable database under `.amp/in/orb-backup/`. Nor
 
 ## Prepare Chrome on a Mac satellite
 
-Start a Mac satellite forwarding port 3100 from the orb. Use Node 22 or newer and the repository's pinned Playwright version. Run commands from the mirrored repository. If full repository dependencies are unavailable, copy `scripts/native-notifications.mjs` into a Mac-only harness directory and install `playwright@1.63.0` there; `state`, `watch`, and `report` only need Node. Keep the script unchanged.
+Start a Mac satellite forwarding port 3100 from the orb. Use Node.js 26 LTS and the repository's pinned Playwright version. Run commands from the mirrored repository. If full repository dependencies are unavailable, copy `scripts/native-notifications.mjs` into a Mac-only harness directory and install `playwright@1.63.0` there; `state`, `watch`, and `report` only need Node. Keep the script unchanged.
 
 Check the Notification Center launch agent before launching Chrome:
 
