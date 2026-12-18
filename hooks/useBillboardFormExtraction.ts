@@ -10,6 +10,7 @@ type ExtractedLead = z.infer<typeof billboardLeadSchema>
 
 export function useBillboardFormExtraction() {
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
+  const lastSubmittedTranscript = useRef<string | null>(null)
   const [callSession, setCallSession] = useState(() => new AbortController())
 
   const [extractionError, setExtractionError] = useState<string | null>(null)
@@ -28,6 +29,7 @@ export function useBillboardFormExtraction() {
 
   const reportExtractionFailure = useCallback(() => {
     if (callSession.signal.aborted) return
+    lastSubmittedTranscript.current = null
     setIsExtracting(false)
     setExtractionError('Could not extract lead details. Please try again.')
   }, [callSession])
@@ -75,6 +77,9 @@ export function useBillboardFormExtraction() {
         clearTimeout(debounceTimerRef.current)
       }
 
+      if (phase === 'live' && newTranscript === lastSubmittedTranscript.current)
+        return false
+
       stop()
 
       debounceTimerRef.current = setTimeout(() => {
@@ -84,6 +89,7 @@ export function useBillboardFormExtraction() {
             newTranscript.length,
           )
           setIsExtracting(true)
+          lastSubmittedTranscript.current = newTranscript
           submit({ transcript: newTranscript })
 
           setRetryCount((prev) => prev + 1)
@@ -110,6 +116,7 @@ export function useBillboardFormExtraction() {
 
   const reset = useCallback(() => {
     callSession.abort()
+    lastSubmittedTranscript.current = null
     setCallSession(new AbortController())
     cleanup()
     setExtractionError(null)

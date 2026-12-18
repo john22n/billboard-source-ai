@@ -32,7 +32,7 @@ export interface CallIntakeLead {
   campaignLength: string[] | string | null
   boardType?: string | null
 
-  hasMediaExperience: boolean | null
+  hasMediaExperience: string | boolean | null
   yearsInBusiness: string | null
   notes: string | null
 }
