@@ -1,21 +1,13 @@
-import twilio from 'twilio'
+import { taskRouterWorkspace } from './taskrouter-client'
 
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
 const WORKFLOW_SID = process.env.TASKROUTER_WORKFLOW_SID!
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
 
 async function checkWorkflow() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 WORKFLOW CONFIGURATION')
   console.log('═══════════════════════════════════════════')
 
-  const workflow = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workflows(WORKFLOW_SID)
-    .fetch()
+  const workflow = await taskRouterWorkspace.workflows(WORKFLOW_SID).fetch()
 
   console.log('Name:', workflow.friendlyName)
   console.log('Assignment Callback URL:', workflow.assignmentCallbackUrl)
@@ -31,9 +23,7 @@ async function checkWorkflow() {
   console.log('📋 TASK QUEUES')
   console.log('═══════════════════════════════════════════')
 
-  const queues = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .taskQueues.list()
+  const queues = await taskRouterWorkspace.taskQueues.list()
 
   for (const queue of queues) {
     console.log(`\n${queue.friendlyName} (${queue.sid})`)
@@ -41,8 +31,7 @@ async function checkWorkflow() {
     console.log(`  Reservation Activity SID: ${queue.reservationActivitySid}`)
     console.log(`  Assignment Activity SID: ${queue.assignmentActivitySid}`)
 
-    const realtime = await client.taskrouter.v1
-      .workspaces(WORKSPACE_SID)
+    const realtime = await taskRouterWorkspace
       .taskQueues(queue.sid)
       .realTimeStatistics()
       .fetch()

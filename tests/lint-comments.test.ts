@@ -1,13 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, matchesGlob, resolve } from 'node:path'
 import { expect, test } from 'vitest'
+import staged from '../lint-staged.config.mjs'
 
 test('checks extensionless shell entry points in CI and before commit', () => {
   const scratch = '.amp/in/orb-backup'
@@ -25,7 +20,6 @@ test('checks extensionless shell entry points in CI and before commit', () => {
       { cwd: directory, encoding: 'utf8' },
     )
     expect(result.status).toBe(1)
-    const staged = JSON.parse(readFileSync('.lintstagedrc', 'utf8'))
     for (const path of paths) {
       expect(result.stderr).toContain(`${path}:2:`)
       expect(

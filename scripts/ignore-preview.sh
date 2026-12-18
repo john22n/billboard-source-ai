@@ -9,7 +9,7 @@ esac
 
 git diff --quiet --no-renames "$VERCEL_GIT_PREVIOUS_SHA" HEAD -- . \
   ':(exclude,glob)*.md' ':(exclude)docs/' ':(exclude).github/' \
-  ':(exclude).husky/' ':(exclude).fallowrc.json' ':(exclude).lintstagedrc' \
+  ':(exclude).husky/' ':(exclude).fallowrc.json' ':(exclude)lint-staged.config.mjs' \
   ':(exclude)justfile' ':(exclude)mise.toml' ':(exclude)scripts/open-pr.sh' \
   ':(exclude)scripts/release.mjs' ':(exclude)scripts/verify-staging.mjs' \
   ':(exclude)scripts/release-policy.mjs' \

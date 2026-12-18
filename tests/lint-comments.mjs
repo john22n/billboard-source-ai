@@ -1,6 +1,7 @@
 import { globSync, readFileSync } from 'node:fs'
 import { scan } from 'libpg-query'
 import { parse, walk } from 'sh-syntax'
+import { scriptPattern } from '../lint-staged.config.mjs'
 
 function report(path, line) {
   console.error(`${path}:${line}: Remove this code comment.`)
@@ -27,13 +28,7 @@ async function checkSql(path, source) {
 }
 
 const paths = process.argv.slice(2)
-const entryPoints = [
-  'scripts/**/*.{sh,sql}',
-  '.agents/setup',
-  '.agents/resume',
-  '.husky/pre-commit',
-]
-for (const path of paths.length ? paths : globSync(entryPoints)) {
+for (const path of paths.length ? paths : globSync(scriptPattern)) {
   const source = readFileSync(path, 'utf8')
   if (path.endsWith('.sql')) await checkSql(path, source)
   else await checkShell(path, source)

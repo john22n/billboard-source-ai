@@ -26,23 +26,20 @@ export function useBillboardFormExtraction() {
   const updateFromAI = useFormStore((s) => s.updateFromAI)
   const resetStore = useFormStore((s) => s.reset)
 
+  const reportExtractionFailure = useCallback(() => {
+    if (callSession.signal.aborted) return
+    setIsExtracting(false)
+    setExtractionError('Could not extract lead details. Please try again.')
+  }, [callSession])
+
   const { object, submit, stop } = useObject({
     api: '/api/extract-billboard-fields',
     schema: billboardLeadSchema,
-    onError: (err) => {
+    onError: reportExtractionFailure,
+    onFinish: ({ object: finalObject }) => {
+      if (!finalObject) return reportExtractionFailure()
       if (callSession.signal.aborted) return
       setIsExtracting(false)
-      setExtractionError(err.message || 'Failed to extract fields')
-    },
-    onFinish: ({ object: finalObject, error }) => {
-      if (callSession.signal.aborted) return
-      setIsExtracting(false)
-      if (!finalObject) {
-        setExtractionError(
-          error?.message || 'Failed to validate extracted fields',
-        )
-        return
-      }
       setExtractionError(null)
       setRetryCount(0)
       setCompletedFormData(finalObject as Partial<BillboardFormData>)
@@ -90,16 +87,12 @@ export function useBillboardFormExtraction() {
           submit({ transcript: newTranscript })
 
           setRetryCount((prev) => prev + 1)
-        } catch (err) {
-          setIsExtracting(false)
-          console.error('❌ Error submitting extraction:', err)
-          setExtractionError(
-            err instanceof Error ? err.message : 'Unknown error',
-          )
+        } catch {
+          reportExtractionFailure()
         }
       }, 500)
     },
-    [submit, retryCount, isExtracting, stop],
+    [submit, retryCount, isExtracting, stop, reportExtractionFailure],
   )
 
   const clearError = useCallback(() => {

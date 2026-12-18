@@ -1,19 +1,14 @@
-import twilio from 'twilio'
-
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function checkRecentTasks() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 RECENT TASKS')
   console.log('═══════════════════════════════════════════')
 
-  const tasks = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .tasks.list({ limit: 5, ordering: 'DateCreated:desc' })
+  const tasks = await taskRouterWorkspace.tasks.list({
+    limit: 5,
+    ordering: 'DateCreated:desc',
+  })
 
   if (tasks.length === 0) {
     console.log('No recent tasks found')

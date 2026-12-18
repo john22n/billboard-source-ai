@@ -1056,35 +1056,27 @@ function useTranscriptExtraction(
   const extraction = useBillboardFormExtraction()
   const { cleanup, clearError, extractFields, isExtracting } = extraction
   const hasDoneFinalExtractionRef = useRef<boolean>(false)
-  const fullTranscriptRef = useRef<string>('')
   const fullTranscript = useMemo(
     () => formatTranscript(transcripts),
     [transcripts],
   )
 
   useEffect(() => {
-    fullTranscriptRef.current = fullTranscript
-  }, [fullTranscript])
-  useEffect(() => {
     if (callActive) hasDoneFinalExtractionRef.current = false
-  }, [callActive])
-  useEffect(() => {
-    if (callActive || hasDoneFinalExtractionRef.current) return
-    if (fullTranscriptRef.current.length <= 50) return
-    hasDoneFinalExtractionRef.current = true
-    console.log('📞 Call ended - running final extraction')
-    extractFields(fullTranscriptRef.current)
-  }, [callActive, extractFields])
+    if (
+      isExtracting ||
+      fullTranscript.length <= 50 ||
+      hasDoneFinalExtractionRef.current
+    )
+      return
+    if (!callActive) hasDoneFinalExtractionRef.current = true
+    extractFields(fullTranscript)
+  }, [callActive, extractFields, fullTranscript, isExtracting])
   useEffect(() => () => cleanup(), [cleanup])
   useEffect(() => {
     if (!scrollRef.current) return
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight
   }, [transcripts, interimTranscript, scrollRef])
-  useEffect(() => {
-    if (fullTranscript.length > 50 && !isExtracting && callActive) {
-      extractFields(fullTranscript)
-    }
-  }, [fullTranscript, extractFields, isExtracting, callActive])
 
   const retry = useCallback(() => {
     clearError()
