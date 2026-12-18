@@ -1,3 +1,7 @@
 {
-  "*": "prettier --ignore-unknown --write"
+  "*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}": [
+    "prettier --write",
+    "eslint --no-warn-ignored"
+  ],
+  "!(*.js|*.jsx|*.mjs|*.cjs|*.ts|*.tsx|*.mts|*.cts)": "prettier --ignore-unknown --write"
 }
