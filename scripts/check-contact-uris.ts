@@ -1,13 +1,11 @@
-import { client, WORKSPACE_SID } from './taskrouter-client'
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')
   console.log('🔍 CHECKING WORKER CONTACT URIs')
   console.log('═══════════════════════════════════════════\n')
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const workers = await taskRouterWorkspace.workers.list()
 
   const contactUris = new Map<string, string[]>()
 

@@ -74,22 +74,30 @@ export function GoogleMapPanel({
     [],
   )
 
+  const locateAddress = useCallback(
+    (address: string, onComplete?: () => void) => {
+      new window.google.maps.Geocoder().geocode(
+        { address },
+        (results, status) => {
+          onComplete?.()
+          const match = results?.[0]
+          if (status === 'OK' && match?.geometry?.location) {
+            updateMarkerAndStreetView(
+              match.geometry.location,
+              match.formatted_address,
+            )
+          }
+        },
+      )
+    },
+    [updateMarkerAndStreetView],
+  )
+
   function handleSearch() {
     const address = searchInputRef.current?.value.trim()
     if (!address || !isLoaded || !window.google?.maps) return
     setIsSearching(true)
-    new window.google.maps.Geocoder().geocode(
-      { address },
-      (results, status) => {
-        setIsSearching(false)
-        if (status === 'OK' && results?.[0]) {
-          updateMarkerAndStreetView(
-            results[0].geometry.location,
-            results[0].formatted_address,
-          )
-        }
-      },
-    )
+    locateAddress(address, () => setIsSearching(false))
   }
 
   const initializeMap = useCallback(() => {
@@ -178,16 +186,8 @@ export function GoogleMapPanel({
     if (!isLoaded || !initialLocation || !window.google?.maps) return
 
     if (searchInputRef.current) searchInputRef.current.value = initialLocation
-    const geocoder = new window.google.maps.Geocoder()
-    geocoder.geocode({ address: initialLocation }, (results, status) => {
-      if (status === 'OK' && results?.[0]?.geometry?.location) {
-        updateMarkerAndStreetView(
-          results[0].geometry.location,
-          results[0].formatted_address,
-        )
-      }
-    })
-  }, [initialLocation, isLoaded, updateMarkerAndStreetView])
+    locateAddress(initialLocation)
+  }, [initialLocation, isLoaded, locateAddress])
 
   useEffect(() => {
     if (

@@ -9,19 +9,15 @@ import { useFormStore } from '@/stores/formStore'
 export type BillboardFormData = CallIntakeLead
 
 export function useBillboardFormExtraction() {
-  const lastProcessedTranscriptRef = useRef<string>('')
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
+  const [callSession, setCallSession] = useState(() => new AbortController())
 
   const [extractionError, setExtractionError] = useState<string | null>(null)
   const [retryCount, setRetryCount] = useState(0)
-  const [isCleared, setIsCleared] = useState(false)
+  const [isExtracting, setIsExtracting] = useState(false)
 
   const [completedFormData, setCompletedFormData] =
     useState<Partial<BillboardFormData> | null>(null)
-
-  const [streamState, setStreamState] = useState<
-    'idle' | 'streaming' | 'finished'
-  >('idle')
 
   const [extractionCount, setExtractionCount] = useState(0)
 
@@ -30,37 +26,29 @@ export function useBillboardFormExtraction() {
   const updateFromAI = useFormStore((s) => s.updateFromAI)
   const resetStore = useFormStore((s) => s.reset)
 
-  const { object, submit, isLoading, error, stop } = useObject({
+  const { object, submit, stop } = useObject({
     api: '/api/extract-billboard-fields',
     schema: billboardLeadSchema,
     onError: (err) => {
-      console.error('❌ Extraction error:', err)
+      if (callSession.signal.aborted) return
+      setIsExtracting(false)
       setExtractionError(err.message || 'Failed to extract fields')
     },
-    onFinish: ({ object: finalObject }) => {
-      console.log('✅ Extraction completed via onFinish:', finalObject)
+    onFinish: ({ object: finalObject, error }) => {
+      if (callSession.signal.aborted) return
+      setIsExtracting(false)
+      if (!finalObject) {
+        setExtractionError(
+          error?.message || 'Failed to validate extracted fields',
+        )
+        return
+      }
       setExtractionError(null)
       setRetryCount(0)
-      setIsCleared(false)
-
-      if (finalObject) {
-        setStreamState('finished')
-        setCompletedFormData(finalObject as Partial<BillboardFormData>)
-        setExtractionCount((count) => count + 1)
-      }
+      setCompletedFormData(finalObject as Partial<BillboardFormData>)
+      setExtractionCount((count) => count + 1)
     },
   })
-
-  if (isLoading && streamState === 'idle') {
-    setStreamState('streaming')
-  } else if (!isLoading && streamState !== 'idle') {
-    setStreamState('idle')
-    if (streamState === 'streaming' && object) {
-      setIsCleared(false)
-      setCompletedFormData(object as Partial<BillboardFormData>)
-      setExtractionCount((count) => count + 1)
-    }
-  }
 
   useEffect(() => {
     if (completedFormData) updateFromAI(completedFormData)
@@ -68,7 +56,7 @@ export function useBillboardFormExtraction() {
 
   const extractFields = useCallback(
     (newTranscript: string) => {
-      if (isLoading) {
+      if (isExtracting) {
         console.log('⏳ Extraction already in progress, skipping...')
         return
       }
@@ -98,12 +86,12 @@ export function useBillboardFormExtraction() {
             '🚀 Starting extraction, transcript length:',
             newTranscript.length,
           )
-          lastProcessedTranscriptRef.current = newTranscript
-
+          setIsExtracting(true)
           submit({ transcript: newTranscript })
 
           setRetryCount((prev) => prev + 1)
         } catch (err) {
+          setIsExtracting(false)
           console.error('❌ Error submitting extraction:', err)
           setExtractionError(
             err instanceof Error ? err.message : 'Unknown error',
@@ -111,31 +99,13 @@ export function useBillboardFormExtraction() {
         }
       }, 500)
     },
-    [submit, retryCount, isLoading, stop],
+    [submit, retryCount, isExtracting, stop],
   )
 
   const clearError = useCallback(() => {
     setExtractionError(null)
     setRetryCount(0)
   }, [])
-
-  const reset = useCallback(() => {
-    stop()
-
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current)
-    }
-
-    lastProcessedTranscriptRef.current = ''
-    setExtractionError(null)
-    setRetryCount(0)
-    setIsCleared(true)
-    setStreamState('finished')
-    setCompletedFormData(null)
-    setExtractionCount(0)
-
-    resetStore()
-  }, [stop, resetStore])
 
   const cleanup = useCallback(() => {
     if (debounceTimerRef.current) {
@@ -144,20 +114,32 @@ export function useBillboardFormExtraction() {
     stop()
   }, [stop])
 
+  const reset = useCallback(() => {
+    callSession.abort()
+    setCallSession(new AbortController())
+    cleanup()
+    setExtractionError(null)
+    setRetryCount(0)
+    setIsExtracting(false)
+    setCompletedFormData(null)
+    setExtractionCount(0)
+
+    resetStore()
+  }, [callSession, cleanup, resetStore])
+
   return {
-    formData: isCleared ? null : completedFormData,
-    streamingFormData: isCleared ? null : object,
+    formData: completedFormData,
+    streamingFormData: isExtracting ? object : completedFormData,
     extractionCount,
-    isExtracting: isLoading,
+    isExtracting,
     extractFields,
-    error: extractionError || error?.message,
-    overallConfidence: isCleared
-      ? 0
-      : ((
-          completedFormData as BillboardFormData & {
-            confidence?: { overall?: number }
-          }
-        )?.confidence?.overall ?? 0),
+    error: extractionError,
+    overallConfidence:
+      (
+        completedFormData as BillboardFormData & {
+          confidence?: { overall?: number }
+        }
+      )?.confidence?.overall ?? 0,
     clearError,
     reset,
     cleanup,

@@ -27,7 +27,13 @@ async function checkSql(path, source) {
 }
 
 const paths = process.argv.slice(2)
-for (const path of paths.length ? paths : globSync('scripts/**/*.{sh,sql}')) {
+const entryPoints = [
+  'scripts/**/*.{sh,sql}',
+  '.agents/setup',
+  '.agents/resume',
+  '.husky/pre-commit',
+]
+for (const path of paths.length ? paths : globSync(entryPoints)) {
   const source = readFileSync(path, 'utf8')
   if (path.endsWith('.sql')) await checkSql(path, source)
   else await checkShell(path, source)

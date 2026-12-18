@@ -1,13 +1,11 @@
-import { client, WORKSPACE_SID } from './taskrouter-client'
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')
   console.log('📡 RECENT EVENTS (last 50)')
   console.log('═══════════════════════════════════════════\n')
 
-  const events = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .events.list({ limit: 50 })
+  const events = await taskRouterWorkspace.events.list({ limit: 50 })
 
   for (const e of events) {
     let data: Record<string, unknown> = {}
@@ -52,9 +50,7 @@ async function check() {
   console.log('👷 CURRENT WORKER STATUS')
   console.log('═══════════════════════════════════════════\n')
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const workers = await taskRouterWorkspace.workers.list()
 
   for (const w of workers) {
     const attrs = JSON.parse(w.attributes)

@@ -1,11 +1,11 @@
-import { client, WORKSPACE_SID } from './taskrouter-client'
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function checkWorkspace() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 WORKSPACE CONFIGURATION')
   console.log('═══════════════════════════════════════════')
 
-  const workspace = await client.taskrouter.v1.workspaces(WORKSPACE_SID).fetch()
+  const workspace = await taskRouterWorkspace.fetch()
 
   console.log('Name:', workspace.friendlyName)
   console.log('SID:', workspace.sid)
@@ -20,9 +20,7 @@ async function checkQueueWorkers() {
   console.log('📋 SALES QUEUE WORKERS')
   console.log('═══════════════════════════════════════════')
 
-  const queues = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .taskQueues.list()
+  const queues = await taskRouterWorkspace.taskQueues.list()
 
   const salesQueue = queues.find((q) => q.friendlyName === 'Sales Queue')
   if (!salesQueue) {
@@ -33,9 +31,7 @@ async function checkQueueWorkers() {
   console.log(`Sales Queue SID: ${salesQueue.sid}`)
   console.log(`Target Workers Expression: ${salesQueue.targetWorkers}`)
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const workers = await taskRouterWorkspace.workers.list()
 
   console.log(`\nTotal workers: ${workers.length}`)
   console.log('Workers in Available activity:')

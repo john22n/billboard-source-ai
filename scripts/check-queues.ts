@@ -1,13 +1,11 @@
-import { client, WORKSPACE_SID } from './taskrouter-client'
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')
   console.log('📥 QUEUE CONFIGURATION')
   console.log('═══════════════════════════════════════════\n')
 
-  const queues = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .taskQueues.list()
+  const queues = await taskRouterWorkspace.taskQueues.list()
 
   for (const q of queues) {
     console.log(`\n${q.friendlyName}:`)
@@ -16,9 +14,9 @@ async function check() {
     console.log(`   reservationActivitySid: ${q.reservationActivitySid}`)
     console.log(`   assignmentActivitySid: ${q.assignmentActivitySid}`)
 
-    const workers = await client.taskrouter.v1
-      .workspaces(WORKSPACE_SID)
-      .workers.list({ targetWorkersExpression: q.targetWorkers })
+    const workers = await taskRouterWorkspace.workers.list({
+      targetWorkersExpression: q.targetWorkers,
+    })
 
     console.log(`   Eligible workers (${workers.length}):`)
     for (const w of workers) {
@@ -30,9 +28,7 @@ async function check() {
   console.log('🧠 WORKFLOW CONFIGURATION')
   console.log('═══════════════════════════════════════════\n')
 
-  const workflows = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workflows.list()
+  const workflows = await taskRouterWorkspace.workflows.list()
 
   for (const wf of workflows) {
     console.log(`${wf.friendlyName}:`)
