@@ -13,7 +13,7 @@ const PAGE_SIZE = 100
 const WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 const LEASE_MS = 30_000
 const REQUEST_MS = 5_000
-const SWEEP_PAUSE_MS = 60_000
+const SWEEP_PAUSE_MS = 300_000
 const pageSchema = z.object({
   leads: z
     .array(z.object({ id: z.string().regex(leadIdPattern) }))
