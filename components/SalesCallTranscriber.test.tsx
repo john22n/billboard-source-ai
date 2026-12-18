@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   callActive: true,
   submit: vi.fn(),
   failExtraction: vi.fn(),
+  finishExtraction: vi.fn(),
   cleanup: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
@@ -63,10 +64,19 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
   }),
 }))
 vi.mock('@ai-sdk/react', () => ({
-  experimental_useObject: ({ onError }: { onError: () => void }) => ({
+  experimental_useObject: ({
+    onError,
+    onFinish,
+  }: {
+    onError: () => void
+    onFinish: (result: { object: { confidence: { overall: number } } }) => void
+  }) => ({
     stop: mocks.cleanup,
     submit: (input: { transcript: string }) => {
       mocks.failExtraction.mockImplementation(onError)
+      mocks.finishExtraction.mockImplementation(() =>
+        onFinish({ object: { confidence: { overall: 83 } } }),
+      )
       mocks.submit(input)
     },
   }),
@@ -119,6 +129,64 @@ import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
+
+it('extracts each successful live transcript once, then runs the final pass', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const original = mocks.transcripts
+  const root = createRoot(document.createElement('div'))
+  const render = () =>
+    act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+  const tick = () =>
+    act(() => {
+      vi.advanceTimersByTime(1500)
+    })
+  const finish = () =>
+    act(() => {
+      mocks.finishExtraction()
+    })
+  mocks.submit.mockClear()
+  mocks.transcripts = [
+    {
+      ...original[0],
+      text: 'We need a digital billboard near the airport in Denver for three months.',
+    },
+  ]
+  try {
+    await render()
+    tick()
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    finish()
+    await render()
+    tick()
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    mocks.transcripts = [
+      ...mocks.transcripts,
+      { ...original[0], id: '2', text: 'Start in April.' },
+    ]
+    await render()
+    tick()
+    expect(mocks.submit).toHaveBeenCalledTimes(2)
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+      transcript: expect.stringContaining('Start in April.'),
+    })
+    finish()
+    mocks.callActive = false
+    await render()
+    tick()
+    finish()
+    tick()
+    expect(mocks.submit).toHaveBeenCalledTimes(3)
+  } finally {
+    await act(async () => root.unmount())
+    mocks.transcripts = original
+    mocks.callActive = true
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it.each([1, 3])(
   'sends the latest transcript once after live attempt %i fails during hangup',
