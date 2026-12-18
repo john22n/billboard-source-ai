@@ -49,8 +49,12 @@ const button = (text: string) => {
   if (!found) throw new Error(`Missing button: ${text}`)
   return found
 }
-const body = (call = 0) =>
-  JSON.parse(vi.mocked(fetch).mock.calls[call][1]!.body as string)
+const body = (call = 0) => {
+  const payload = vi.mocked(fetch).mock.calls[call][1]?.body
+  if (typeof payload !== 'string')
+    throw new Error('Expected a JSON request body')
+  return JSON.parse(payload)
+}
 const log = () => container.querySelector('[role="log"]')?.textContent ?? ''
 
 function openStream() {

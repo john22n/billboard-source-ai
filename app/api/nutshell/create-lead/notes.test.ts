@@ -35,7 +35,7 @@ vi.mock('@/db', () => ({
   getPgPool: async () => pool,
 }))
 const background = vi.hoisted(() => ({
-  tasks: [] as (() => Promise<unknown>)[],
+  tasks: new Array<() => Promise<unknown>>(),
   enabled: false,
 }))
 vi.mock('next/server', async (importOriginal) => ({

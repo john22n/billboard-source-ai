@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
 import type { IdentityPoolClient } from 'google-auth-library'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
@@ -20,7 +20,7 @@ const external = vi.hoisted(() => ({
   close: vi.fn(),
   token: vi.fn(),
   verify: vi.fn(),
-  authClients: [] as IdentityPoolClient[],
+  authClients: new Array<IdentityPoolClient>(),
 }))
 
 vi.mock('@google-cloud/cloud-sql-connector', async (importOriginal) => {
@@ -353,20 +353,19 @@ it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
         throw new Error('invalid token signature')
       return { payload: claims }
     })
-    vi.spyOn(
-      Object.getPrototypeOf(auth.transporter),
-      'request',
-    ).mockImplementation(async (request: unknown) => {
-      const options = request as {
+    const transport: {
+      request(options: {
         url?: string | URL
         data?: unknown
         headers?: HeadersInit
-      }
+      }): Promise<unknown>
+    } = Object.getPrototypeOf(auth.transporter)
+    vi.spyOn(transport, 'request').mockImplementation(async (options) => {
       if (String(options.url) === 'https://sts.googleapis.com/v1/token') {
         if (unavailable && failurePoint === 'exchange')
           throw new Error('exchange unavailable')
-        expect(options.data).toBeInstanceOf(URLSearchParams)
-        const body = options.data as URLSearchParams
+        const body = options.data
+        assert(body instanceof URLSearchParams)
         expect(body.get('audience')).toBe(
           '//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/pool/providers/provider',
         )
@@ -640,9 +639,11 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         } finally {
           recovered.release(true)
         }
-        const connect = vi.spyOn(Client.prototype, 'connect')
+        const client: { connect(callback: (error: Error) => void): void } =
+          Client.prototype
+        const connect = vi.spyOn(client, 'connect')
         connect.mockImplementationOnce((callback) => {
-          ;(callback as (error: Error) => void)(
+          callback(
             Object.assign(new Error('temporary reset'), { code: 'ECONNRESET' }),
           )
         })

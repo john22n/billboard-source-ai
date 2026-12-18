@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ServerConfig } from '@/lib/config-core'
+
+const twilioConfig = vi.hoisted<Partial<ServerConfig['twilio']>>(() => ({
+  overflowNumber: '+15551234567',
+  mainNumber: '+15557654321',
+  requireAccountCredentials: () => ({
+    accountSid: 'ACtest',
+    authToken: 'test',
+  }),
+}))
 
 const mocks = vi.hoisted(() => ({
   valid: vi.fn(),
   record: vi.fn(),
   fetch: vi.fn(),
   update: vi.fn(),
-  config: {
-    overflowNumber: '+15551234567' as string | null,
-    mainNumber: '+15557654321',
-    requireAccountCredentials: () => ({
-      accountSid: 'ACtest',
-      authToken: 'test',
-    }),
-  },
 }))
 
 vi.mock('@/lib/twilio-webhook', () => ({ isValidTwilioWebhook: mocks.valid }))
@@ -23,7 +25,7 @@ vi.mock(
   '@/lib/voice-agent-routing',
   () => import('../../../../lib/voice-agent-routing'),
 )
-vi.mock('@/lib/config', () => ({ serverConfig: { twilio: mocks.config } }))
+vi.mock('@/lib/config', () => ({ serverConfig: { twilio: twilioConfig } }))
 vi.mock('twilio', async (importOriginal) => {
   const actual = await importOriginal<{ default: typeof import('twilio') }>()
   const client = Object.assign(
@@ -62,7 +64,7 @@ describe('terminal overflow routing', () => {
       attributes: '{"call_sid":"CA123"}',
     })
     mocks.update.mockResolvedValue({})
-    mocks.config.overflowNumber = '+15551234567'
+    twilioConfig.overflowNumber = '+15551234567'
   })
   afterEach(() => vi.useRealTimers())
 
@@ -121,7 +123,7 @@ describe('terminal overflow routing', () => {
 
   it('can redirect without an overflow number even if task cleanup fails', async () => {
     vi.setSystemTime(new Date('2026-09-13T16:00:00Z'))
-    mocks.config.overflowNumber = null
+    twilioConfig.overflowNumber = null
     mocks.fetch.mockRejectedValue(new Error('Twilio unavailable'))
     expect(await (await POST(request())).text()).toContain(
       '<Redirect method="POST">',

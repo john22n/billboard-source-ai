@@ -478,8 +478,8 @@ it('opens the live transcript from the sidebar without clearing the lead or leav
     )!
     lead.value = 'Unsaved lead'
     const transcript = Array.from(
-      container.querySelectorAll('nav button'),
-    ).find((button) => button.textContent === 'Transcript') as HTMLButtonElement
+      container.querySelectorAll<HTMLButtonElement>('nav button'),
+    ).find((button) => button.textContent === 'Transcript')!
     expect(transcript).toBeDefined()
     expect(transcript.closest('nav')?.textContent).toMatch(/^HistoryTranscript/)
     expect(transcript.closest('nav')?.textContent).not.toContain(

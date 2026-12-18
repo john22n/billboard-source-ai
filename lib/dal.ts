@@ -1,4 +1,5 @@
 import { getDb } from '@/db'
+import type { NoteDelivery } from '@/types/note-delivery'
 import type { LeadIntake, MarketInquiry } from './lead-intake'
 import {
   and,
@@ -445,7 +446,7 @@ type UpsertNutshellLeadInput = {
   intake?: LeadIntake
   inquiries?: MarketInquiry[]
   closedAt?: Date | null
-  noteDelivery?: import('./nutshell-notes').NoteDelivery
+  noteDelivery?: NoteDelivery
   transcriptCapture?: typeof nutshellLeads.$inferInsert.transcriptCapture
   emailCapture?: typeof nutshellLeads.$inferInsert.emailCapture
 }
@@ -562,7 +563,7 @@ export async function getLeadNoteDelivery(leadId: number, userId: string) {
 export async function claimLeadNoteRetry(
   leadId: number,
   userId: string,
-  previous: import('./nutshell-notes').NoteDelivery,
+  previous: NoteDelivery,
 ) {
   if (previous.state !== 'rejected') return null
   const db = await getDb()
@@ -589,8 +590,8 @@ export async function claimLeadNoteRetry(
 export async function finishLeadNoteRetry(
   leadId: number,
   userId: string,
-  previous: import('./nutshell-notes').NoteDelivery,
-  delivery: import('./nutshell-notes').NoteDelivery,
+  previous: NoteDelivery,
+  delivery: NoteDelivery,
 ) {
   const db = await getDb()
   const rows = await db

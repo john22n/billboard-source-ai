@@ -1,12 +1,11 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
+import { fromPartial } from '@total-typescript/shoehorn'
 import { createHash } from 'node:crypto'
 import { SignJWT } from 'jose'
 import sharp from 'sharp'
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
-  type TextStreamPart,
-  type ToolSet,
   type UIMessageStreamOptions,
 } from 'ai'
 import { defaultSystemPrompt } from '@/lib/mockup/system-prompt'
@@ -89,7 +88,7 @@ const streams =
             writer.write({
               type: 'finish',
               messageMetadata: init.messageMetadata?.({
-                part: { type: 'finish' } as TextStreamPart<ToolSet>,
+                part: fromPartial({ type: 'finish' }),
               }),
             })
           },
@@ -602,7 +601,8 @@ it.each([false, true])(
     expect(posterRequest.get('prompt')).toContain(
       'Mandatory application output contract',
     )
-    const reference = (posterRequest.getAll('image[]') as File[])[0]
+    const reference = posterRequest.get('image[]')
+    assert(reference instanceof File)
     const referenceBytes = Buffer.from(await reference.arrayBuffer())
     expect(await sharp(referenceBytes).metadata()).toMatchObject({
       width: 2304,
@@ -615,7 +615,8 @@ it.each([false, true])(
         .toBuffer(),
     )
     if (revision) {
-      const previous = (await sent[0].formData()).getAll('image[]')[0] as File
+      const previous = (await sent[0].formData()).get('image[]')
+      assert(previous instanceof File)
       expect(
         await sharp(Buffer.from(await previous.arrayBuffer())).metadata(),
       ).toMatchObject({ width: 968, height: 283 })

@@ -6,6 +6,17 @@ import { z } from 'zod'
 import { createServerConfig } from '../../lib/config-core'
 import { baseUrl, databaseUrl, jwtSecret, userId } from './environment'
 
+declare const window: Window & {
+  recordSseAlert(title: string): Promise<void>
+  recordLeadAlert(alert: {
+    title: string
+    icon?: string
+    body?: string
+  }): Promise<void>
+  recordPermissionRequest(): Promise<void>
+  permissionRequested(): Promise<void>
+}
+
 test('listing throttle pauses queued recovery hydration across invocations and webhook scopes', async () => {
   process.env.DATABASE_URL = databaseUrl
   process.env.DATABASE_DRIVER = 'postgres'
@@ -1123,15 +1134,12 @@ test('local SSE keeps recovery silent and synchronizes Clear across real tabs', 
     alerts.push(title),
   )
   await context.addInitScript(() => {
-    const callbacks = window as unknown as {
-      recordSseAlert: (title: string) => void
-    }
     Object.defineProperty(window, 'Notification', {
       configurable: true,
       value: class {
         static permission = 'granted'
         constructor(title: string) {
-          callbacks.recordSseAlert(title)
+          window.recordSseAlert(title)
         }
         close() {}
       },
@@ -1343,23 +1351,15 @@ test('desktop alerts require opt-in, deduplicate tabs, and do not replay on relo
     permissionRequests++
   })
   await context.addInitScript(() => {
-    const callbacks = window as unknown as {
-      recordLeadAlert: (alert: {
-        title: string
-        icon?: string
-        body?: string
-      }) => void
-      recordPermissionRequest: () => void
-    }
     class TestNotification {
       static permission = 'default'
       static async requestPermission() {
-        callbacks.recordPermissionRequest()
+        window.recordPermissionRequest()
         this.permission = 'granted'
         return 'granted'
       }
       constructor(title: string, options?: NotificationOptions) {
-        callbacks.recordLeadAlert({
+        window.recordLeadAlert({
           title,
           icon: options?.icon,
           body: options?.body,
@@ -1476,9 +1476,7 @@ for (const choice of ['Not now', 'denied', 'default'] as const) {
         class TestNotification {
           static permission = 'default'
           static async requestPermission() {
-            await (
-              window as unknown as { permissionRequested: () => Promise<void> }
-            ).permissionRequested()
+            await window.permissionRequested()
             this.permission = result
             return result
           }

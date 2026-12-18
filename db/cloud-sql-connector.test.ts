@@ -26,7 +26,7 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  delete (globalThis as Record<symbol, unknown>)[requestContextSymbol]
+  vi.unstubAllGlobals()
 })
 
 it.each(['cjs', 'mjs'])(
@@ -129,9 +129,9 @@ it.each(['cjs', 'mjs'])(
       label: string
       headers: Record<string, string>
     }>()
-    ;(globalThis as Record<symbol, unknown>)[requestContextSymbol] = {
+    vi.stubGlobal(requestContextSymbol, {
       get: () => contexts.getStore(),
-    }
+    })
     const observed: Array<{
       context: string | undefined
       outcome: string

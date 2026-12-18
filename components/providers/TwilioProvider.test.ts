@@ -2,6 +2,12 @@
 import { EventEmitter } from 'node:events'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import {
+  fromAny,
+  fromPartial,
+  type PartialDeep,
+} from '@total-typescript/shoehorn'
+import { Call, Device } from '@twilio/voice-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useWorkerStatus } from '@/hooks/useWorkerStatus'
 
@@ -10,10 +16,13 @@ const { sendTwilioClientTelemetry, MockDevice } = vi.hoisted(() => ({
   MockDevice: vi.fn(),
 }))
 
-vi.mock('@twilio/voice-sdk', async () => ({
-  ...(await vi.importActual('@twilio/voice-sdk')),
-  Device: MockDevice,
-}))
+vi.mock('@twilio/voice-sdk', async (importOriginal) => {
+  const sdk = await importOriginal<typeof import('@twilio/voice-sdk')>()
+  return {
+    ...sdk,
+    Device: Object.assign(MockDevice, { State: sdk.Device.State }),
+  }
+})
 
 vi.mock('@/hooks/useWorkerStatus', () => ({
   useWorkerStatus: vi.fn(),
@@ -40,9 +49,6 @@ import {
 } from './TwilioProvider'
 
 type RefreshRuntime = Parameters<typeof refreshTwilioToken>[0]
-type RefreshDevice = Parameters<typeof refreshTwilioToken>[2]
-type MicrophoneRuntime = Parameters<typeof monitorCallMicrophone>[0]
-type MicrophoneCall = Parameters<typeof monitorCallMicrophone>[2]
 
 type MutableAudioTrack = EventTarget & {
   enabled: boolean
@@ -56,25 +62,25 @@ function createAudioTrack(): MutableAudioTrack {
     enabled: true,
     label: 'USB headset microphone',
     muted: false,
-    readyState: 'live' as MediaStreamTrackState,
-  })
+    readyState: 'live',
+  } satisfies Partial<MediaStreamTrack>)
 }
 
 function createMicrophoneCall(track = createAudioTrack()) {
   const events = new EventEmitter()
-  const call = {
+  const call = fromPartial<Call>({
     getLocalStream: vi.fn(() => ({ getAudioTracks: () => [track] })),
     isMuted: vi.fn(() => false),
     on: vi.fn(events.on.bind(events)),
     removeListener: vi.fn(events.removeListener.bind(events)),
-  } as unknown as MicrophoneCall
+  })
 
   return { call, events, track }
 }
 
-function createRefreshRuntime(device: RefreshDevice): RefreshRuntime {
+function createRefreshRuntime(device: PartialDeep<Device>): RefreshRuntime {
   return {
-    device,
+    device: fromPartial<Device>(device),
     activeCall: null,
     acceptingCall: null,
     incomingCall: null,
@@ -131,9 +137,9 @@ describe('TwilioProvider connection recovery', () => {
   async function renderCallingProvider() {
     vi.useFakeTimers()
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.mocked(useWorkerStatus).mockReturnValue({
-      status: 'available',
-    } as ReturnType<typeof useWorkerStatus>)
+    vi.mocked(useWorkerStatus).mockReturnValue(
+      fromPartial({ status: 'available' }),
+    )
     vi.stubGlobal('navigator', {
       onLine: true,
       locks: { request: vi.fn((_name, _options, owner) => owner()) },
@@ -189,9 +195,9 @@ describe('TwilioProvider connection recovery', () => {
   it('restores calling without reloading after the initial connection fails', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.mocked(useWorkerStatus).mockReturnValue({
-      status: 'available',
-    } as ReturnType<typeof useWorkerStatus>)
+    vi.mocked(useWorkerStatus).mockReturnValue(
+      fromPartial({ status: 'available' }),
+    )
     vi.stubGlobal('navigator', {
       onLine: true,
       locks: {
@@ -531,9 +537,9 @@ describe('TwilioProvider connection recovery', () => {
   it('stops retrying after /api/twilio-token returns 401 on initial mount', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.mocked(useWorkerStatus).mockReturnValue({
-      status: 'available',
-    } as ReturnType<typeof useWorkerStatus>)
+    vi.mocked(useWorkerStatus).mockReturnValue(
+      fromPartial({ status: 'available' }),
+    )
     vi.stubGlobal('navigator', {
       onLine: true,
       locks: { request: vi.fn((_name, _options, owner) => owner()) },
@@ -620,10 +626,12 @@ describe('TwilioProvider connection recovery', () => {
   it('skips recovery once worker status reports an expired session', async () => {
     const { devices, container, fetchCredentials } =
       await renderCallingProvider()
-    vi.mocked(useWorkerStatus).mockReturnValue({
-      status: 'offline',
-      isSessionExpired: true,
-    } as ReturnType<typeof useWorkerStatus>)
+    vi.mocked(useWorkerStatus).mockReturnValue(
+      fromPartial({
+        status: 'offline',
+        isSessionExpired: true,
+      }),
+    )
 
     function CallingStatus() {
       const { status, twilioReady } = useTwilioContext()
@@ -687,10 +695,8 @@ describe('acceptIncomingCall', () => {
   })
 
   it('does not reactivate a call that disconnects while accept is settling', async () => {
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
     const events = new EventEmitter()
-    const call = {
+    const call = fromPartial<Call>({
       parameters: { From: '+15555550123' },
       on: vi.fn(events.on.bind(events)),
       removeListener: vi.fn(events.removeListener.bind(events)),
@@ -698,10 +704,8 @@ describe('acceptIncomingCall', () => {
         events.emit('accept', call)
         events.emit('disconnect', call)
       }),
-    } as unknown as IncomingCall
-    const runtime = createRefreshRuntime({
-      state: 'registered',
-    } as unknown as RefreshDevice) as IncomingRuntime
+    })
+    const runtime = createRefreshRuntime({ state: Device.State.Registered })
     const update = vi.fn()
     vi.stubGlobal('window', {})
 
@@ -723,17 +727,17 @@ describe('acceptIncomingCall', () => {
   it('marks a call active only after Twilio confirms media acceptance', async () => {
     const { call: microphoneCall, events } = createMicrophoneCall()
     const call = Object.assign(microphoneCall, {
-      direction: 'INCOMING',
+      direction: Call.CallDirection.Incoming,
       parameters: { CallSid: 'CA-test-call' },
       accept: vi.fn(),
-      status: vi.fn(() => 'pending'),
+      status: vi.fn(() => Call.State.Pending),
     })
     const runtime = createRefreshRuntime({
-      state: 'registered',
+      state: Device.State.Registered,
       edge: 'ashburn',
       isBusy: false,
       calls: [call],
-    } as unknown as RefreshDevice) as MicrophoneRuntime
+    })
     const onCallAccepted = vi.fn()
     const update = vi.fn()
     runtime.onCallAccepted = onCallAccepted
@@ -785,23 +789,21 @@ describe('acceptIncomingCall', () => {
 
   it('times out a stalled acceptance and releases the call for recovery', async () => {
     vi.useFakeTimers()
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
     const events = new EventEmitter()
-    const call = {
-      direction: 'INCOMING',
+    const call = fromPartial<Call>({
+      direction: Call.CallDirection.Incoming,
       parameters: { CallSid: 'CA-stalled', From: '+15555550123' },
       on: vi.fn(events.on.bind(events)),
       removeListener: vi.fn(events.removeListener.bind(events)),
       accept: vi.fn(),
       disconnect: vi.fn(),
-      status: vi.fn(() => 'pending'),
-    } as unknown as IncomingCall
+      status: vi.fn(() => Call.State.Pending),
+    })
     const runtime = createRefreshRuntime({
       calls: [call],
       isBusy: true,
-      state: 'registered',
-    } as unknown as RefreshDevice) as IncomingRuntime
+      state: Device.State.Registered,
+    })
     const onCallDisconnected = vi.fn()
     const update = vi.fn()
     runtime.onCallDisconnected = onCallDisconnected
@@ -835,19 +837,15 @@ describe('acceptIncomingCall', () => {
   })
 
   it('clears an accepting call when Twilio cancels it', async () => {
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
     const events = new EventEmitter()
-    const call = {
+    const call = fromPartial<Call>({
       parameters: { CallSid: 'CA-canceled', From: '+15555550123' },
       on: vi.fn(events.on.bind(events)),
       removeListener: vi.fn(events.removeListener.bind(events)),
       accept: vi.fn(),
-      status: vi.fn(() => 'pending'),
-    } as unknown as IncomingCall
-    const runtime = createRefreshRuntime({
-      state: 'registered',
-    } as unknown as RefreshDevice) as IncomingRuntime
+      status: vi.fn(() => Call.State.Pending),
+    })
+    const runtime = createRefreshRuntime({ state: Device.State.Registered })
     const update = vi.fn()
     vi.stubGlobal('window', {})
 
@@ -864,18 +862,14 @@ describe('acceptIncomingCall', () => {
   })
 
   it('ignores a delayed disconnect from an older call', () => {
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
     const events = new EventEmitter()
-    const oldCall = {
+    const oldCall = fromPartial<Call>({
       parameters: { CallSid: 'CA-old', From: '+15555550123' },
       on: vi.fn(events.on.bind(events)),
-      status: vi.fn(() => 'closed'),
-    } as unknown as IncomingCall
-    const newerCall = {} as IncomingCall
-    const runtime = createRefreshRuntime({
-      state: 'registered',
-    } as unknown as RefreshDevice) as IncomingRuntime
+      status: vi.fn(() => Call.State.Closed),
+    })
+    const newerCall = fromPartial<Call>({})
+    const runtime = createRefreshRuntime({ state: Device.State.Registered })
     const onCallDisconnected = vi.fn()
     const update = vi.fn()
     runtime.onCallDisconnected = onCallDisconnected
@@ -893,15 +887,13 @@ describe('acceptIncomingCall', () => {
   })
 
   it('truncates SDK errors to the server telemetry contract', async () => {
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
     const events = new EventEmitter()
     const error = Object.assign(new Error('m'.repeat(700)), {
       name: 'n'.repeat(200),
       code: 'c'.repeat(100),
     })
-    const call = {
-      direction: 'd'.repeat(50),
+    const call = fromPartial<Call>({
+      direction: fromAny('d'.repeat(50)),
       parameters: {
         CallSid: 's'.repeat(100),
         From: '+15555550123',
@@ -913,12 +905,12 @@ describe('acceptIncomingCall', () => {
       }),
       disconnect: vi.fn(),
       status: vi.fn(() => 'p'.repeat(50)),
-    } as unknown as IncomingCall
+    })
     const runtime = createRefreshRuntime({
       calls: [call],
       edge: 'e'.repeat(100),
-      state: 'r'.repeat(50),
-    } as unknown as RefreshDevice) as IncomingRuntime
+      state: fromAny('r'.repeat(50)),
+    })
     vi.stubGlobal('window', {})
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
@@ -949,7 +941,7 @@ describe('acceptIncomingCall', () => {
 
 function createExclusiveLockManager() {
   let previousRequest = Promise.resolve<unknown>(undefined)
-  return {
+  return fromPartial<LockManager>({
     request: vi.fn(
       (
         name: string,
@@ -966,7 +958,7 @@ function createExclusiveLockManager() {
         return request
       },
     ),
-  } as unknown as LockManager
+  })
 }
 
 describe('Twilio device ownership', () => {
@@ -974,12 +966,12 @@ describe('Twilio device ownership', () => {
     const lockManager = createExclusiveLockManager()
     const firstRuntime = createRefreshRuntime({
       destroy: vi.fn(),
-      state: 'registered',
-    } as unknown as RefreshDevice)
+      state: Device.State.Registered,
+    })
     const secondRuntime = createRefreshRuntime({
       destroy: vi.fn(),
-      state: 'registered',
-    } as unknown as RefreshDevice)
+      state: Device.State.Registered,
+    })
     const firstInitialize = vi.fn().mockResolvedValue(true)
     const secondInitialize = vi.fn().mockResolvedValue(true)
 
@@ -1010,9 +1002,7 @@ describe('Twilio device ownership', () => {
   })
 
   it('fails closed when the browser cannot coordinate tabs', async () => {
-    const runtime = createRefreshRuntime({
-      state: 'registered',
-    } as unknown as RefreshDevice)
+    const runtime = createRefreshRuntime({ state: Device.State.Registered })
     const initialize = vi.fn().mockResolvedValue(true)
     const update = vi.fn()
 
@@ -1032,13 +1022,12 @@ describe('Twilio device ownership', () => {
 describe('Twilio device recovery', () => {
   it('rebuilds a device that is busy without an app-owned call', async () => {
     const destroy = vi.fn()
-    const device = {
+    const runtime = createRefreshRuntime({
       calls: [],
       destroy,
       isBusy: true,
-      state: 'registered',
-    } as unknown as RefreshDevice
-    const runtime = createRefreshRuntime(device)
+      state: Device.State.Registered,
+    })
     const startDevice = vi.fn().mockResolvedValue(true)
     runtime.hasDeviceOwnership = true
 
@@ -1068,13 +1057,12 @@ describe('Twilio device recovery', () => {
   })
 
   it('does not recover while the app owns an active call', () => {
-    const device = {
+    const runtime = createRefreshRuntime({
       calls: [],
       isBusy: true,
-      state: 'registered',
-    } as unknown as RefreshDevice
-    const runtime = createRefreshRuntime(device)
-    runtime.activeCall = {} as NonNullable<typeof runtime.activeCall>
+      state: Device.State.Registered,
+    })
+    runtime.activeCall = fromPartial<Call>({})
 
     expect(getDeviceRecoveryReason(runtime)).toBeNull()
   })
@@ -1086,28 +1074,28 @@ describe('standby microphone', () => {
   })
 
   it('reports Twilio’s default input label before a call', async () => {
-    const defaultInput = {
+    const defaultInput = fromPartial<MediaDeviceInfo>({
       deviceId: 'default',
       groupId: 'built-in',
       label: 'Default - MacBook Pro Microphone',
-    } as MediaDeviceInfo
-    const physicalInput = {
+    })
+    const physicalInput = fromPartial<MediaDeviceInfo>({
       deviceId: 'built-in-microphone',
       groupId: 'built-in',
       label: 'MacBook Pro Microphone',
-    } as MediaDeviceInfo
+    })
     const audio = {
-      inputDevice: null as MediaDeviceInfo | null,
+      inputDevice: null,
       availableInputDevices: new Map([
         ['default', defaultInput],
         ['built-in-microphone', physicalInput],
       ]),
     }
-    const device = {
+    const device = fromPartial<Device>({
       audio,
-      state: 'registered',
-    } as unknown as RefreshDevice
-    const runtime = createRefreshRuntime(device) as MicrophoneRuntime
+      state: Device.State.Registered,
+    })
+    const runtime = createRefreshRuntime(device)
     const update = vi.fn()
 
     await prepareStandbyMicrophone(runtime, update, device)
@@ -1118,25 +1106,31 @@ describe('standby microphone', () => {
   })
 
   it('requests permission to replace Twilio’s unknown-device placeholder', async () => {
-    const unknownInput = {
+    const unknownInput = fromPartial<MediaDeviceInfo>({
       deviceId: 'built-in-microphone',
       label: 'Unknown Audio Input Device 1',
-    } as MediaDeviceInfo
+    })
     const audio = {
       inputDevice: null,
       availableInputDevices: new Map([['built-in-microphone', unknownInput]]),
     }
-    const device = {
+    const device = fromPartial<Device>({
       audio,
-      state: 'registered',
-    } as unknown as RefreshDevice
-    const runtime = createRefreshRuntime(device) as MicrophoneRuntime
+      state: Device.State.Registered,
+    })
+    const runtime = createRefreshRuntime(device)
     const update = vi.fn()
     const stop = vi.fn()
-    const getUserMedia = vi.fn().mockResolvedValue({
-      getAudioTracks: () => [{ label: 'MacBook Pro Microphone' }],
-      getTracks: () => [{ stop }],
-    } as unknown as MediaStream)
+    const getUserMedia = vi
+      .fn<MediaDevices['getUserMedia']>()
+      .mockResolvedValue(
+        fromPartial({
+          getAudioTracks: () => [
+            fromPartial<MediaStreamTrack>({ label: 'MacBook Pro Microphone' }),
+          ],
+          getTracks: () => [fromPartial<MediaStreamTrack>({ stop })],
+        }),
+      )
 
     await prepareStandbyMicrophone(runtime, update, device, getUserMedia)
 
@@ -1148,22 +1142,19 @@ describe('standby microphone', () => {
   })
 
   it('retains the selected input label while an incoming call is waiting', () => {
-    type IncomingRuntime = Parameters<typeof handleIncomingCall>[0]
-    type IncomingCall = Parameters<typeof handleIncomingCall>[2]
-    const inputDevice = {
+    const inputDevice = fromPartial<MediaDeviceInfo>({
       deviceId: 'default',
       label: 'USB headset microphone',
-    } as MediaDeviceInfo
-    const device = {
+    })
+    const runtime = createRefreshRuntime({
       audio: { inputDevice },
-      state: 'registered',
-    } as unknown as RefreshDevice
-    const runtime = createRefreshRuntime(device) as IncomingRuntime
+      state: Device.State.Registered,
+    })
     const events = new EventEmitter()
-    const call = {
+    const call = fromPartial<Call>({
       parameters: { From: '+15555550123' },
       on: vi.fn(events.on.bind(events)),
-    } as unknown as IncomingCall
+    })
     const update = vi.fn()
     vi.stubGlobal('window', {})
 
@@ -1181,9 +1172,7 @@ describe('standby microphone', () => {
 describe('monitorCallMicrophone', () => {
   it('reports input level and microphone health changes', () => {
     const { call, events, track } = createMicrophoneCall()
-    const runtime = createRefreshRuntime({
-      state: 'registered',
-    } as unknown as RefreshDevice) as MicrophoneRuntime
+    const runtime = createRefreshRuntime({ state: Device.State.Registered })
     const update = vi.fn()
     runtime.activeCall = call
 
@@ -1228,7 +1217,7 @@ describe('refreshTwilioToken', () => {
 
   it('updates the device token without changing worker availability', async () => {
     const updateToken = vi.fn()
-    const device = { updateToken } as unknown as RefreshDevice
+    const device = fromPartial<Device>({ updateToken })
     const runtime = createRefreshRuntime(device)
     const update = vi.fn()
     const fetchMock = vi.fn().mockResolvedValue(createCredentialsResponse())
@@ -1250,13 +1239,13 @@ describe('refreshTwilioToken', () => {
   })
 
   it('restores registration after refreshing an invalid access token', async () => {
-    const device = {
-      state: 'unregistered',
+    const device = fromPartial<Device>({
+      state: Device.State.Unregistered,
       register: vi.fn().mockResolvedValue(undefined),
       updateToken: vi.fn(),
-    } as unknown as RefreshDevice
+    })
     const runtime = createRefreshRuntime(device)
-    const activeCall = {} as NonNullable<typeof runtime.activeCall>
+    const activeCall = fromPartial<Call>({})
     runtime.activeCall = activeCall
     runtime.workerStatus = 'unavailable'
     const update = vi.fn()
@@ -1279,7 +1268,7 @@ describe('refreshTwilioToken', () => {
 
   it('deduplicates concurrent token refresh events', async () => {
     let resolveFetch!: (response: Response) => void
-    const device = { updateToken: vi.fn() } as unknown as RefreshDevice
+    const device = fromPartial<Device>({ updateToken: vi.fn() })
     const runtime = createRefreshRuntime(device)
     const fetchMock = vi.fn().mockReturnValue(
       new Promise<Response>((resolve) => {
@@ -1298,7 +1287,7 @@ describe('refreshTwilioToken', () => {
   })
 
   it('marks calling unavailable instead of installing a terminal token', async () => {
-    const device = { updateToken: vi.fn() } as unknown as RefreshDevice
+    const device = fromPartial<Device>({ updateToken: vi.fn() })
     const runtime = createRefreshRuntime(device)
     const update = vi.fn()
     const fetchMock = vi
@@ -1327,7 +1316,7 @@ describe('refreshTwilioToken', () => {
   })
 
   it('retries a transient token request failure', async () => {
-    const device = { updateToken: vi.fn() } as unknown as RefreshDevice
+    const device = fromPartial<Device>({ updateToken: vi.fn() })
     const runtime = createRefreshRuntime(device)
     const fetchMock = vi
       .fn()
@@ -1350,7 +1339,7 @@ describe('refreshTwilioToken', () => {
   })
 
   it('does not retry an authentication failure', async () => {
-    const device = { updateToken: vi.fn() } as unknown as RefreshDevice
+    const device = fromPartial<Device>({ updateToken: vi.fn() })
     const runtime = createRefreshRuntime(device)
     const update = vi.fn()
     const fetchMock = vi.fn().mockResolvedValue(
@@ -1376,11 +1365,11 @@ describe('refreshTwilioToken', () => {
 
   it('ignores an in-flight refresh after logout disposes the runtime', async () => {
     let resolveFetch!: (response: Response) => void
-    const device = {
+    const device = fromPartial<Device>({
       destroy: vi.fn(),
-      state: 'registered',
+      state: Device.State.Registered,
       updateToken: vi.fn(),
-    } as unknown as RefreshDevice
+    })
     const runtime = createRefreshRuntime(device)
     const update = vi.fn()
     vi.stubGlobal(

@@ -610,8 +610,9 @@ test('PDF search retries, selects the matching page, sends it to the wizard, and
   await query.fill('mountain background')
   await search.click()
   await expect(preview).toBeVisible()
-  const colors = await preview.evaluate((element) => {
-    const image = element as HTMLImageElement
+  const colors = await preview.evaluate((image) => {
+    if (!(image instanceof HTMLImageElement))
+      throw new Error('Expected the artwork preview to be an image')
     const canvas = document.createElement('canvas')
     canvas.width = image.naturalWidth
     canvas.height = image.naturalHeight

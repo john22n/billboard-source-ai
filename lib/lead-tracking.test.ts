@@ -20,7 +20,7 @@ let pool: Pool
 let db: ReturnType<typeof drizzle>
 let started = false
 const session = vi.hoisted(() => ({ role: 'admin' }))
-const tasks = vi.hoisted(() => [] as (() => Promise<unknown>)[])
+const tasks = vi.hoisted<Array<() => Promise<unknown>>>(() => [])
 vi.mock('@/db', () => ({ getDb: async () => db }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => session }))
 vi.mock('next/server', () => ({

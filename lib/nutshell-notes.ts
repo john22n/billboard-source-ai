@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { NoteDelivery } from '@/types/note-delivery'
 import {
   claimLeadNoteRetry,
   finishLeadNoteRetry,
@@ -7,13 +8,6 @@ import {
 } from './dal'
 import { scheduleTranscriptCapture } from './lead-transcript-capture'
 import { nutshellRequest } from './nutshell'
-
-export type NoteDelivery = {
-  state: 'attempting' | 'verified' | 'rejected' | 'unknown'
-  noteId: number | null
-  contentHash: string
-  checkedAt: string
-}
 
 export const noteHash = (text: string) =>
   createHash('sha256').update(text).digest('hex')

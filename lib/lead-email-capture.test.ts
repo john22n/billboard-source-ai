@@ -30,12 +30,18 @@ let pool: Pool
 let directory: string
 let started = false
 
-const state = vi.hoisted(() => ({
+const state = vi.hoisted<{
+  enabled: boolean
+  accountId: string | null
+  encryptionKey: string | null
+  cronSecret: string | null
+  tasks: Array<() => Promise<unknown>>
+}>(() => ({
   enabled: true,
-  accountId: 'synthetic-account' as string | null,
-  encryptionKey: Buffer.alloc(32, 9).toString('base64') as string | null,
-  cronSecret: 'test-cron-secret' as string | null,
-  tasks: [] as (() => Promise<unknown>)[],
+  accountId: 'synthetic-account',
+  encryptionKey: Buffer.alloc(32, 9).toString('base64'),
+  cronSecret: 'test-cron-secret',
+  tasks: [],
 }))
 
 vi.mock('@/db', () => ({
@@ -378,11 +384,7 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   expect(pdf.equals(samplePdf)).toBe(true)
 
   const latestRun = trace.runs.at(-1)!
-  const manifest = latestRun.manifest as Array<{
-    emailId?: string
-    state: string
-  }>
-  expect(manifest).toEqual(
+  expect(latestRun.manifest).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ emailId: '7003-emails', state: 'uncertain' }),
       expect.objectContaining({ emailId: '7004-emails', state: 'uncertain' }),

@@ -1,6 +1,7 @@
 import { InferSelectModel, sql, type SQLWrapper } from 'drizzle-orm'
 import type { LeadIntake, MarketInquiry } from '@/lib/lead-intake'
 import type { ImagePrompts } from '@/lib/mockup/instructions'
+import type { NoteDelivery } from '@/types/note-delivery'
 import {
   pgTable,
   uuid,
@@ -150,10 +151,7 @@ export const nutshellLeads = pgTable(
     platformCreatedAt: timestamp('platform_created_at', { withTimezone: true }),
     intake: jsonb('intake').$type<LeadIntake>(),
     closedAt: timestamp('closed_at'),
-    noteDelivery:
-      jsonb('note_delivery').$type<
-        import('@/lib/nutshell-notes').NoteDelivery
-      >(),
+    noteDelivery: jsonb('note_delivery').$type<NoteDelivery>(),
     transcriptCapture: jsonb('transcript_capture').$type<{
       state: 'pending' | 'running' | 'captured'
       attempts: number
