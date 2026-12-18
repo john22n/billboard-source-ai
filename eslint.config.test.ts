@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { ESLint } from 'eslint'
 import { expect, test } from 'vitest'
 
@@ -6,6 +5,7 @@ const eslint = new ESLint()
 
 async function commentLines(filePath: string, source: string) {
   const [result] = await eslint.lintText(source, { filePath })
+  expect(result.fatalErrorCount).toBe(0)
   return result.messages
     .filter((message) => message.ruleId === 'local/no-new-comments')
     .map((message) => message.line)
@@ -20,10 +20,22 @@ const text = '/* literal */'`
   expect(await commentLines('example.mjs', '// oldCall()')).toEqual([1])
 })
 
-test('allows existing comments to shift but rejects a second copy', async () => {
-  const file = 'tests/end-to-end/environment.ts'
-  const source = readFileSync(file, 'utf8')
-  const firstLine = source.split('\n')[0]
-  expect(await commentLines(file, `\n${source}`)).toEqual([])
-  expect(await commentLines(file, `${firstLine}\n${source}`)).toEqual([2])
+test.each([
+  '/* eslint-disable */',
+  '/* eslint-disable local/no-new-comments */',
+  '/* eslint local/no-new-comments: "off" */',
+  '// eslint-disable-next-line local/no-new-comments',
+])('rejects the suppression and the comment after %s', async (directive) => {
+  expect(await commentLines('example.ts', `${directive}\n// note`)).toEqual([
+    1, 2,
+  ])
+})
+
+test('accepts only the jsdom header in test files, regardless of their path', async () => {
+  const header = '// @vitest-environment jsdom'
+  for (const path of ['original.test.ts', 'nested/renamed.test.tsx']) {
+    expect(await commentLines(path, `${header}\n${header}`)).toEqual([2])
+    expect(await commentLines(path, `${header} extra`)).toEqual([1])
+  }
+  expect(await commentLines('example.ts', header)).toEqual([1])
 })
