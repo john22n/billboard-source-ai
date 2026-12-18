@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState, useTransition } from 'react'
+import { useMemo, useState, useSyncExternalStore, useTransition } from 'react'
 import {
   ArrowLeft,
   Bot,
@@ -345,29 +345,57 @@ function IssueReportSidebar({
   )
 }
 
+function createReportStore(reporterEmail: string) {
+  let result: IssueReportResponse | null = null
+  const listeners = new Set<() => void>()
+
+  function update(report: IssueReportResponse | null) {
+    result = report
+    listeners.forEach((notify) => notify())
+  }
+
+  const clear = () => update(null)
+  return {
+    getSnapshot: () => result,
+    subscribe(notify: () => void) {
+      if (!listeners.size) {
+        result = loadPersistedIssueReport(reporterEmail)
+        window.addEventListener(ISSUE_REPORT_RESULT_CLEARED_EVENT, clear)
+      }
+      listeners.add(notify)
+      return () => {
+        listeners.delete(notify)
+        if (!listeners.size) {
+          window.removeEventListener(ISSUE_REPORT_RESULT_CLEARED_EVENT, clear)
+        }
+      }
+    },
+    save(report: IssueReportResponse) {
+      persistIssueReport(reporterEmail, report)
+      update(report)
+    },
+  }
+}
+
 export default function IssueReportClient({
   reporterEmail,
 }: {
   reporterEmail: string
 }) {
   const [isPending, startTransition] = useTransition()
-  const [result, setResult] = useState<IssueReportResponse | null>(null)
+  const reports = useMemo(
+    () => createReportStore(reporterEmail),
+    [reporterEmail],
+  )
+  const result = useSyncExternalStore(
+    reports.subscribe,
+    reports.getSnapshot,
+    () => null,
+  )
   const [occurredAt, setOccurredAt] = useState(() =>
     toLocalDateTimeInput(new Date()),
   )
   const [requestId, setRequestId] = useState(() => crypto.randomUUID())
-
-  useEffect(() => {
-    const persistedResult = loadPersistedIssueReport(reporterEmail)
-    if (persistedResult) {
-      setResult(persistedResult)
-    }
-
-    const clearResult = () => setResult(null)
-    window.addEventListener(ISSUE_REPORT_RESULT_CLEARED_EVENT, clearResult)
-    return () =>
-      window.removeEventListener(ISSUE_REPORT_RESULT_CLEARED_EVENT, clearResult)
-  }, [reporterEmail])
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -389,8 +417,7 @@ export default function IssueReportClient({
           body: JSON.stringify(input.data),
         })
         const report = await handleApiResponse<IssueReportResponse>(response)
-        persistIssueReport(reporterEmail, report)
-        setResult(report)
+        reports.save(report)
         showSuccessToast(`${report.reportId} sent to Amp in Slack`)
         form.reset()
         setOccurredAt(toLocalDateTimeInput(new Date()))

@@ -32,8 +32,8 @@ const eslintConfig = [
   { ignores: ['.amp/in/**'] },
   {
     linterOptions: { noInlineConfig: true },
-    plugins: { local: { rules: { 'no-new-comments': noComments } } },
-    rules: { 'local/no-new-comments': 'error' },
+    plugins: { local: { rules: { 'no-comments': noComments } } },
+    rules: { 'local/no-comments': 'error' },
   },
 ]
 

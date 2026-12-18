@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useSyncExternalStore } from 'react'
 import {
   startRegistration,
   browserSupportsWebAuthn,
@@ -21,42 +21,53 @@ interface Passkey {
   createdAt: string
 }
 
+const subscribe = () => () => {}
+
 export function PasskeyManager() {
-  const [passkeys, setPasskeys] = useState<Passkey[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  const supportsPasskeys = useSyncExternalStore(
+    subscribe,
+    browserSupportsWebAuthn,
+    () => false,
+  )
+
+  if (!supportsPasskeys) {
+    return (
+      <div className="rounded-lg border p-4">
+        <p className="text-sm text-muted-foreground">
+          Your browser does not support passkeys.
+        </p>
+      </div>
+    )
+  }
+
+  return <RegisteredPasskeys />
+}
+
+function RegisteredPasskeys() {
+  const [passkeys, setPasskeys] = useState<Passkey[] | null>(null)
+  const [revision, setRevision] = useState(0)
   const [isRegistering, setIsRegistering] = useState(false)
   const [newPasskeyName, setNewPasskeyName] = useState('')
   const [showNameInput, setShowNameInput] = useState(false)
-  const [supportsPasskeys, setSupportsPasskeys] = useState(false)
 
   useEffect(() => {
-    setSupportsPasskeys(browserSupportsWebAuthn())
-  }, [])
-
-  const fetchPasskeys = useCallback(async () => {
-    try {
-      const res = await fetch('/api/passkey/list')
-      if (res.ok) {
+    const controller = new AbortController()
+    const { signal } = controller
+    fetch('/api/passkey/list', { signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Failed to list passkeys')
         const data = await res.json()
-        setPasskeys(data.passkeys)
-      }
-    } catch (error) {
-      console.error('Failed to fetch passkeys:', error)
-    } finally {
-      setIsLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    fetchPasskeys()
-  }, [fetchPasskeys])
+        if (!signal.aborted) setPasskeys(data.passkeys)
+      })
+      .catch((error) => {
+        if (signal.aborted) return
+        console.error('Failed to fetch passkeys:', error)
+        setPasskeys((current) => current ?? [])
+      })
+    return () => controller.abort()
+  }, [revision])
 
   const handleRegister = async () => {
-    if (!supportsPasskeys) {
-      showErrorToast('Your browser does not support passkeys')
-      return
-    }
-
     setIsRegistering(true)
 
     try {
@@ -90,7 +101,7 @@ export function PasskeyManager() {
       showSuccessToast('Passkey registered successfully')
       setNewPasskeyName('')
       setShowNameInput(false)
-      fetchPasskeys()
+      setRevision((current) => current + 1)
     } catch (error) {
       const message = getErrorMessage(error)
       if (!message.includes('cancelled') && !message.includes('abort')) {
@@ -118,20 +129,59 @@ export function PasskeyManager() {
       }
 
       showSuccessToast('Passkey deleted')
-      fetchPasskeys()
+      setRevision((current) => current + 1)
     } catch (error) {
       showErrorToast(error, 'Failed to delete passkey')
     }
   }
 
-  if (!supportsPasskeys) {
-    return (
-      <div className="rounded-lg border p-4">
+  function renderPasskeys() {
+    if (!passkeys)
+      return <p className="text-sm text-muted-foreground">Loading...</p>
+    if (!passkeys.length)
+      return (
         <p className="text-sm text-muted-foreground">
-          Your browser does not support passkeys.
+          No passkeys registered yet.
         </p>
+      )
+    return passkeys.map((pk) => (
+      <div
+        key={pk.id}
+        className="flex items-center justify-between rounded-lg border p-3"
+      >
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted">
+            <svg
+              className="h-5 w-5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+            >
+              <path d="M12 2a5 5 0 0 1 5 5v2a5 5 0 0 1-10 0V7a5 5 0 0 1 5-5Z" />
+              <path d="M12 14a7 7 0 0 0-7 7h14a7 7 0 0 0-7-7Z" />
+            </svg>
+          </div>
+          <div>
+            <p className="font-medium">{pk.name}</p>
+            <p className="text-xs text-muted-foreground">
+              {pk.deviceType === 'singleDevice'
+                ? 'Security Key'
+                : 'Platform Authenticator'}
+              {' · '}
+              Added {new Date(pk.createdAt).toLocaleDateString()}
+            </p>
+          </div>
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => handleDelete(pk.id, pk.name)}
+        >
+          Delete
+        </Button>
       </div>
-    )
+    ))
   }
 
   return (
@@ -147,52 +197,7 @@ export function PasskeyManager() {
       </div>
 
       <div role="status" aria-live="polite" className="space-y-2">
-        {isLoading ? (
-          <p className="text-sm text-muted-foreground">Loading...</p>
-        ) : passkeys.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No passkeys registered yet.
-          </p>
-        ) : (
-          passkeys.map((pk) => (
-            <div
-              key={pk.id}
-              className="flex items-center justify-between rounded-lg border p-3"
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted">
-                  <svg
-                    className="h-5 w-5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path d="M12 2a5 5 0 0 1 5 5v2a5 5 0 0 1-10 0V7a5 5 0 0 1 5-5Z" />
-                    <path d="M12 14a7 7 0 0 0-7 7h14a7 7 0 0 0-7-7Z" />
-                  </svg>
-                </div>
-                <div>
-                  <p className="font-medium">{pk.name}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {pk.deviceType === 'singleDevice'
-                      ? 'Security Key'
-                      : 'Platform Authenticator'}
-                    {' · '}
-                    Added {new Date(pk.createdAt).toLocaleDateString()}
-                  </p>
-                </div>
-              </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => handleDelete(pk.id, pk.name)}
-              >
-                Delete
-              </Button>
-            </div>
-          ))
-        )}
+        {renderPasskeys()}
       </div>
 
       {showNameInput ? (

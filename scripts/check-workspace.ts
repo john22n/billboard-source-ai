@@ -1,10 +1,4 @@
-import twilio from 'twilio'
-
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
+import { client, WORKSPACE_SID } from './taskrouter-client'
 
 async function checkWorkspace() {
   console.log('═══════════════════════════════════════════')
@@ -20,13 +14,6 @@ async function checkWorkspace() {
   console.log('Default Activity SID:', workspace.defaultActivitySid)
   console.log('Timeout Activity SID:', workspace.timeoutActivitySid)
 }
-
-checkWorkspace()
-  .then(() => process.exit(0))
-  .catch((err) => {
-    console.error('❌ Error:', err.message)
-    process.exit(1)
-  })
 
 async function checkQueueWorkers() {
   console.log('\n═══════════════════════════════════════════')
@@ -63,4 +50,9 @@ async function checkQueueWorkers() {
   }
 }
 
-checkQueueWorkers().catch(console.error)
+checkWorkspace()
+  .then(checkQueueWorkers)
+  .catch((error) => {
+    console.error('❌ Error:', error.message)
+    process.exitCode = 1
+  })

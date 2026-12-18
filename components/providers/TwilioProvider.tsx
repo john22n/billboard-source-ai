@@ -2,13 +2,13 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useReducer,
   useRef,
   type Dispatch,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import { Call, Device } from '@twilio/voice-sdk'
 import { useWorkerStatus, type WorkerActivity } from '@/hooks/useWorkerStatus'
@@ -1388,29 +1388,25 @@ function releaseTwilioDeviceOwnership(runtime: TwilioRuntime) {
   ownership?.release()
 }
 
-function useTwilioLifecycle(runtime: TwilioRuntime, update: UpdateState) {
-  const ownTwilioDevice = useCallback(
-    () => holdTwilioDeviceOwnership(runtime, update),
-    [runtime, update],
-  )
-
+function useTwilioLifecycle(
+  runtimeRef: RefObject<TwilioRuntime>,
+  update: UpdateState,
+) {
   useEffect(() => {
+    const runtime = runtimeRef.current
     runtime.loggedOut = false
-    void ownTwilioDevice()
-    return () => disposeTwilioRuntime(runtime)
-  }, [ownTwilioDevice, runtime])
-
-  useEffect(() => {
+    void holdTwilioDeviceOwnership(runtime, update)
     const check = () => checkDeviceHealth(runtime, update)
     const interval = window.setInterval(check, 2000)
     window.addEventListener('online', check)
     window.addEventListener('focus', check)
     return () => {
+      disposeTwilioRuntime(runtime)
       window.clearInterval(interval)
       window.removeEventListener('online', check)
       window.removeEventListener('focus', check)
     }
-  }, [runtime, update])
+  }, [runtimeRef, update])
 }
 
 export function disposeTwilioRuntime(runtime: TwilioRuntime) {
@@ -1441,19 +1437,35 @@ function destroyTwilioDevice(runtime: TwilioRuntime, update: UpdateState) {
   })
 }
 
-function createCallActions(
-  state: TwilioState,
-  runtime: TwilioRuntime,
-  update: UpdateState,
-) {
+function useTwilioController(): TwilioContextType {
+  const [state, update] = useReducer(updateTwilioState, initialState)
+  const { status: workerStatus, isSessionExpired } = useWorkerStatus()
+  const runtimeRef = useRef<TwilioRuntime>(createRuntime(workerStatus))
+
+  useEffect(() => {
+    const runtime = runtimeRef.current
+    runtime.workerStatus = workerStatus
+    if (isSessionExpired) runtime.sessionExpired = true
+  }, [isSessionExpired, workerStatus])
+
+  useTwilioLifecycle(runtimeRef, update)
+
+  useEffect(() => {
+    if (state.twilioReady && !state.incomingCall && !state.callActive) {
+      update({ status: getReadyStatus(runtimeRef.current) })
+    }
+  }, [state.callActive, state.incomingCall, state.twilioReady, workerStatus])
+
   return {
+    ...state,
     acceptCall: async () => {
       if (state.incomingCall) {
-        await acceptIncomingCall(runtime, update, state.incomingCall)
+        await acceptIncomingCall(runtimeRef.current, update, state.incomingCall)
       }
     },
     rejectCall: () => {
       if (!state.incomingCall) return
+      const runtime = runtimeRef.current
       void fetch('/api/call-attempts/reject', {
         method: 'POST',
         keepalive: true,
@@ -1467,6 +1479,7 @@ function createCallActions(
       })
     },
     hangupCall: () => {
+      const runtime = runtimeRef.current
       if (!runtime.activeCall) return
       runtime.activeCall.disconnect()
       runtime.activeCall = null
@@ -1474,59 +1487,20 @@ function createCallActions(
       update({ callActive: false, ...getIdleMicrophoneState(runtime) })
       runtime.onCallDisconnected?.()
     },
-  }
-}
-
-function createContextValue(
-  state: TwilioState,
-  runtime: TwilioRuntime,
-  update: UpdateState,
-): TwilioContextType {
-  return {
-    ...state,
-    ...createCallActions(state, runtime, update),
-    destroyDevice: () => destroyTwilioDevice(runtime, update),
+    destroyDevice: () => destroyTwilioDevice(runtimeRef.current, update),
     updateStatus: (status) => update({ status }),
     resetStatus: () =>
       update({
-        status: state.twilioReady ? getReadyStatus(runtime) : 'Idle',
+        status: state.twilioReady ? getReadyStatus(runtimeRef.current) : 'Idle',
       }),
     clearDeviceError: () => update({ deviceError: null }),
     onCallAccepted: (callback) => {
-      runtime.onCallAccepted = callback
+      runtimeRef.current.onCallAccepted = callback
     },
     onCallDisconnected: (callback) => {
-      runtime.onCallDisconnected = callback
+      runtimeRef.current.onCallDisconnected = callback
     },
   }
-}
-
-function useTwilioController(): TwilioContextType {
-  const [state, update] = useReducer(updateTwilioState, initialState)
-  const { status: workerStatus, isSessionExpired } = useWorkerStatus()
-  const runtimeRef = useRef<TwilioRuntime>(createRuntime(workerStatus))
-  const runtime = runtimeRef.current
-
-  useEffect(() => {
-    runtime.workerStatus = workerStatus
-    if (isSessionExpired) runtime.sessionExpired = true
-  }, [isSessionExpired, runtime, workerStatus])
-
-  useTwilioLifecycle(runtime, update)
-
-  useEffect(() => {
-    if (state.twilioReady && !state.incomingCall && !state.callActive) {
-      update({ status: getReadyStatus(runtime) })
-    }
-  }, [
-    runtime,
-    state.callActive,
-    state.incomingCall,
-    state.twilioReady,
-    workerStatus,
-  ])
-
-  return createContextValue(state, runtime, update)
 }
 
 export function useTwilioContext() {

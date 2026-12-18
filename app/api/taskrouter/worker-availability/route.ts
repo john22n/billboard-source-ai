@@ -57,9 +57,7 @@ function localDateParts(date: Date, timeZone: string) {
 }
 
 function zonedMidnightUtc(
-  year: number,
-  month: number,
-  day: number,
+  { year, month, day }: ReturnType<typeof localDateParts>,
   timeZone: string,
 ): Date {
   const midnightAsUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0)
@@ -69,12 +67,7 @@ function zonedMidnightUtc(
 
 function buildWorkdayWindows() {
   const today = localDateParts(new Date(), TIME_ZONE)
-  const todayMidnight = zonedMidnightUtc(
-    today.year,
-    today.month,
-    today.day,
-    TIME_ZONE,
-  )
+  const todayMidnight = zonedMidnightUtc(today, TIME_ZONE)
 
   const windows: { start: Date; end: Date; isWeekday: boolean }[] = []
 
@@ -82,20 +75,12 @@ function buildWorkdayWindows() {
     const approximateDay = new Date(
       todayMidnight.getTime() - daysAgo * 24 * 60 * 60 * 1000,
     )
-    const parts = localDateParts(approximateDay, TIME_ZONE)
     const start = zonedMidnightUtc(
-      parts.year,
-      parts.month,
-      parts.day,
+      localDateParts(approximateDay, TIME_ZONE),
       TIME_ZONE,
     )
     const nextDay = new Date(start.getTime() + 24 * 60 * 60 * 1000)
-    const end = zonedMidnightUtc(
-      localDateParts(nextDay, TIME_ZONE).year,
-      localDateParts(nextDay, TIME_ZONE).month,
-      localDateParts(nextDay, TIME_ZONE).day,
-      TIME_ZONE,
-    )
+    const end = zonedMidnightUtc(localDateParts(nextDay, TIME_ZONE), TIME_ZONE)
 
     const weekday = new Intl.DateTimeFormat('en-US', {
       timeZone: TIME_ZONE,

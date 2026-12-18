@@ -1228,15 +1228,10 @@ function useUserController() {
   }
 }
 
-function useLeadSync(initialLeadStats: LeadStats | null) {
+function useLeadSync() {
   const router = useRouter()
-  const [leadStats, setLeadStats] = useState<LeadStats | null>(initialLeadStats)
   const [syncingLeads, setSyncingLeads] = useState(false)
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null)
-
-  useEffect(() => {
-    setLeadStats(initialLeadStats)
-  }, [initialLeadStats])
 
   const handleSyncLeads = async () => {
     setSyncingLeads(true)
@@ -1277,7 +1272,6 @@ function useLeadSync(initialLeadStats: LeadStats | null) {
   }
 
   return {
-    leadStats,
     syncingLeads,
     syncProgress,
     handleSyncLeads,
@@ -1322,7 +1316,6 @@ export default function AdminClient({
     resolvingIssueId,
     workerAvailability,
     availabilityLoading,
-    leadStats,
     syncingLeads,
     syncProgress,
     toggleSelect,
@@ -1336,7 +1329,7 @@ export default function AdminClient({
   } = {
     ...useRemoteAdminData(),
     ...useUserController(),
-    ...useLeadSync(initialLeadStats),
+    ...useLeadSync(),
   }
   const totalCost = getTotalCost(initialCosts)
   const showLeadsTab = sessionEmail === 'tech@billboardsource.com'
@@ -1424,7 +1417,7 @@ export default function AdminClient({
             handleSyncLeads,
             syncingLeads,
             syncProgress,
-            leadStats,
+            leadStats: initialLeadStats,
           }}
         />
       </Tabs>

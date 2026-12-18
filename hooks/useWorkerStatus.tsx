@@ -95,25 +95,23 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     if (authFailedRef.current || updatingRef.current) return
     const version = ++requestVersion.current
 
-    try {
-      const newStatus = await fetchWorkerStatus()
-      if (version !== requestVersion.current) return
+    return fetchWorkerStatus()
+      .then((newStatus) => {
+        if (version !== requestVersion.current) return
+        if (newStatus === null) return handleSessionExpired()
 
-      if (newStatus === null) {
-        handleSessionExpired()
-        return
-      }
-
-      clearIssueReportWhenOffline(newStatus)
-      setStatusState(newStatus)
-      setError(null)
-    } catch (err) {
-      if (version !== requestVersion.current) return
-      console.error('Failed to fetch worker status:', err)
-      setError(err instanceof Error ? err.message : 'Unknown error')
-    } finally {
-      if (version === requestVersion.current) setIsLoading(false)
-    }
+        clearIssueReportWhenOffline(newStatus)
+        setStatusState(newStatus)
+        setError(null)
+      })
+      .catch((err: unknown) => {
+        if (version !== requestVersion.current) return
+        console.error('Failed to fetch worker status:', err)
+        setError(err instanceof Error ? err.message : 'Unknown error')
+      })
+      .finally(() => {
+        if (version === requestVersion.current) setIsLoading(false)
+      })
   }, [handleSessionExpired])
 
   const updateStatus = useCallback(

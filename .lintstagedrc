@@ -1,3 +1,4 @@
 {
-  "*": ["prettier --ignore-unknown --write", "eslint --no-warn-ignored"]
+  "*": ["prettier --ignore-unknown --write", "eslint --no-warn-ignored"],
+  "scripts/**/*.{sh,sql}": "node tests/lint-comments.mjs"
 }

@@ -10,7 +10,7 @@ test('reports script comments without flagging quoted text or shell syntax', () 
   const shell = join(directory, 'example.sh')
   const sql = join(directory, 'example.sql')
   const lint = () =>
-    spawnSync(process.execPath, ['scripts/lint-comments.mjs', shell, sql], {
+    spawnSync(process.execPath, ['tests/lint-comments.mjs', shell, sql], {
       encoding: 'utf8',
     })
   try {

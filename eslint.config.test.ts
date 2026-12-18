@@ -7,7 +7,7 @@ async function commentLines(filePath: string, source: string) {
   const [result] = await eslint.lintText(source, { filePath })
   expect(result.fatalErrorCount).toBe(0)
   return result.messages
-    .filter((message) => message.ruleId === 'local/no-new-comments')
+    .filter((message) => message.ruleId === 'local/no-comments')
     .map((message) => message.line)
 }
 
@@ -22,9 +22,9 @@ const text = '/* literal */'`
 
 test.each([
   '/* eslint-disable */',
-  '/* eslint-disable local/no-new-comments */',
-  '/* eslint local/no-new-comments: "off" */',
-  '// eslint-disable-next-line local/no-new-comments',
+  '/* eslint-disable local/no-comments */',
+  '/* eslint local/no-comments: "off" */',
+  '// eslint-disable-next-line local/no-comments',
 ])('rejects the suppression and the comment after %s', async (directive) => {
   expect(await commentLines('example.ts', `${directive}\n// note`)).toEqual([
     1, 2,

@@ -19,7 +19,9 @@ export function useBillboardFormExtraction() {
   const [completedFormData, setCompletedFormData] =
     useState<Partial<BillboardFormData> | null>(null)
 
-  const prevIsLoadingRef = useRef<boolean>(false)
+  const [streamState, setStreamState] = useState<
+    'idle' | 'streaming' | 'finished'
+  >('idle')
 
   const [extractionCount, setExtractionCount] = useState(0)
 
@@ -42,29 +44,27 @@ export function useBillboardFormExtraction() {
       setIsCleared(false)
 
       if (finalObject) {
-        const data = finalObject as Partial<BillboardFormData>
-
-        updateFromAI(data)
-
-        setCompletedFormData(data)
-        setExtractionCount((prev) => prev + 1)
+        setStreamState('finished')
+        setCompletedFormData(finalObject as Partial<BillboardFormData>)
+        setExtractionCount((count) => count + 1)
       }
     },
   })
 
-  useEffect(() => {
-    if (prevIsLoadingRef.current && !isLoading) {
-      if (object) {
-        console.log('🏁 Stream completed (backup detection):', object)
-
-        updateFromAI(object as Partial<BillboardFormData>)
-
-        setCompletedFormData(object as Partial<BillboardFormData>)
-        setExtractionCount((prev) => prev + 1)
-      }
+  if (isLoading && streamState === 'idle') {
+    setStreamState('streaming')
+  } else if (!isLoading && streamState !== 'idle') {
+    setStreamState('idle')
+    if (streamState === 'streaming' && object) {
+      setIsCleared(false)
+      setCompletedFormData(object as Partial<BillboardFormData>)
+      setExtractionCount((count) => count + 1)
     }
-    prevIsLoadingRef.current = isLoading
-  }, [isLoading, object, updateFromAI])
+  }
+
+  useEffect(() => {
+    if (completedFormData) updateFromAI(completedFormData)
+  }, [completedFormData, extractionCount, updateFromAI])
 
   const extractFields = useCallback(
     (newTranscript: string) => {
@@ -130,6 +130,7 @@ export function useBillboardFormExtraction() {
     setExtractionError(null)
     setRetryCount(0)
     setIsCleared(true)
+    setStreamState('finished')
     setCompletedFormData(null)
     setExtractionCount(0)
 

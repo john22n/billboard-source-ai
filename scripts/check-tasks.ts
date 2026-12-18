@@ -1,10 +1,4 @@
-import twilio from 'twilio'
-
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
+import { client, WORKSPACE_SID } from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')

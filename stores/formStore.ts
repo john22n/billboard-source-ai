@@ -35,7 +35,7 @@ type Inquiry = MarketTarget & {
   views?: string
 }
 
-function hasMarketLocation({ city, state, area }: Omit<MarketTarget, 'id'>) {
+function hasTargetMarketInput({ city, state, area }: Omit<MarketTarget, 'id'>) {
   return Boolean(city || state || area)
 }
 
@@ -57,8 +57,8 @@ function marketDraft(
     return previous
   const keepInquiryIdentity =
     previous &&
-    hasMarketLocation(previous) &&
-    hasMarketLocation({ city, state, area })
+    hasTargetMarketInput(previous) &&
+    hasTargetMarketInput({ city, state, area })
   return {
     city,
     state,
@@ -470,7 +470,7 @@ export const useFormStore = create<FormStore>()((set, get) => ({
   getMarketInquiries: () => {
     const { fields, primaryInquiry, additionalMarkets } = get()
     return [{ ...fields, inquiry: primaryInquiry }, ...additionalMarkets]
-      .filter(({ inquiry }) => hasMarketLocation(inquiry))
+      .filter(({ inquiry }) => hasTargetMarketInput(inquiry))
       .map(({ inquiry: m, startMonth, campaignLength, boardType }) => ({
         id: m.id,
         primary: m === primaryInquiry,

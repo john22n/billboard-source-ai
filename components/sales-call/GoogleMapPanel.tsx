@@ -11,12 +11,6 @@ interface GoogleMapPanelProps {
   exclusiveView?: boolean
 }
 
-declare global {
-  interface Window {
-    google: any
-  }
-}
-
 export function GoogleMapPanel({
   initialLocation,
   exclusiveView = false,
@@ -25,75 +19,21 @@ export function GoogleMapPanel({
   const mapRef = useRef<HTMLDivElement>(null)
   const streetViewRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const mapInstanceRef = useRef<any>(null)
-  const markerRef = useRef<any>(null)
-  const streetViewPanoramaRef = useRef<any>(null)
-  const initCalledRef = useRef(false)
-  const [scriptReady, setScriptReady] = useState(false)
+  const mapInstanceRef = useRef<google.maps.Map>(null)
+  const markerRef = useRef<google.maps.marker.AdvancedMarkerElement>(null)
+  const streetViewPanoramaRef = useRef<google.maps.StreetViewPanorama>(null)
+  const [scriptReady, setScriptReady] = useState(
+    () => typeof window !== 'undefined' && Boolean(window.google?.maps?.Map),
+  )
 
   const [isLoaded, setIsLoaded] = useState(false)
   const [showStreetView, setShowStreetView] = useState(false)
   const [streetViewAvailable, setStreetViewAvailable] = useState(false)
   const [currentAddress, setCurrentAddress] = useState(initialLocation || '')
-  const [searchQuery, setSearchQuery] = useState(initialLocation || '')
   const [isSearching, setIsSearching] = useState(false)
 
-  const handleSearch = useCallback(() => {
-    if (!searchQuery.trim() || !window.google?.maps || !isLoaded) return
-
-    setIsSearching(true)
-    const geocoder = new window.google.maps.Geocoder()
-    geocoder.geocode({ address: searchQuery }, (results: any, status: any) => {
-      setIsSearching(false)
-      if (status === 'OK' && results?.[0]?.geometry?.location) {
-        const location = results[0].geometry.location
-        const address = results[0].formatted_address
-
-        if (mapInstanceRef.current) {
-          if (markerRef.current) {
-            markerRef.current.position = location
-          } else {
-            markerRef.current =
-              new window.google.maps.marker.AdvancedMarkerElement({
-                map: mapInstanceRef.current,
-                position: location,
-              })
-          }
-          mapInstanceRef.current.setCenter(location)
-          mapInstanceRef.current.setZoom(13)
-        }
-
-        setCurrentAddress(address)
-
-        const streetViewService = new window.google.maps.StreetViewService()
-        streetViewService.getPanorama(
-          { location, radius: 50 },
-          (data: any, svStatus: any) => {
-            const available =
-              svStatus === window.google.maps.StreetViewStatus.OK
-            setStreetViewAvailable(available)
-
-            if (available && streetViewPanoramaRef.current) {
-              streetViewPanoramaRef.current.setPosition(location)
-              streetViewPanoramaRef.current.setPov({ heading: 0, pitch: 0 })
-            }
-          },
-        )
-      }
-    })
-  }, [searchQuery, isLoaded])
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        handleSearch()
-      }
-    },
-    [handleSearch],
-  )
-
   const updateMarkerAndStreetView = useCallback(
-    (location: any, address?: string) => {
+    (location: google.maps.LatLng, address?: string) => {
       if (!mapInstanceRef.current || !window.google?.maps) return
 
       if (markerRef.current) {
@@ -117,7 +57,7 @@ export function GoogleMapPanel({
       const streetViewService = new window.google.maps.StreetViewService()
       streetViewService.getPanorama(
         { location, radius: 50 },
-        (data: any, status: any) => {
+        (_data, status) => {
           const available = status === window.google.maps.StreetViewStatus.OK
           setStreetViewAvailable(available)
 
@@ -134,16 +74,33 @@ export function GoogleMapPanel({
     [],
   )
 
+  function handleSearch() {
+    const address = searchInputRef.current?.value.trim()
+    if (!address || !isLoaded || !window.google?.maps) return
+    setIsSearching(true)
+    new window.google.maps.Geocoder().geocode(
+      { address },
+      (results, status) => {
+        setIsSearching(false)
+        if (status === 'OK' && results?.[0]) {
+          updateMarkerAndStreetView(
+            results[0].geometry.location,
+            results[0].formatted_address,
+          )
+        }
+      },
+    )
+  }
+
   const initializeMap = useCallback(() => {
     const mapElement = mapRef.current
     if (
       !(mapElement instanceof HTMLElement) ||
       !mapElement.isConnected ||
       !window.google?.maps?.Map ||
-      initCalledRef.current
+      mapInstanceRef.current
     )
       return
-    initCalledRef.current = true
 
     const defaultCenter = { lat: 39.8283, lng: -98.5795 }
     const defaultZoom = 4
@@ -172,54 +129,27 @@ export function GoogleMapPanel({
       )
     }
 
-    map.addListener('click', (event: any) => {
-      if (event.latLng) {
-        const geocoder = new window.google.maps.Geocoder()
-        geocoder.geocode(
-          { location: event.latLng },
-          (results: any, status: any) => {
-            if (status === 'OK' && results?.[0]) {
-              updateMarkerAndStreetView(
-                event.latLng!,
-                results[0].formatted_address,
-              )
-            } else {
-              updateMarkerAndStreetView(event.latLng!)
-            }
-          },
-        )
-      }
-    })
-
-    if (initialLocation) {
-      const geocoder = new window.google.maps.Geocoder()
-      geocoder.geocode(
-        { address: initialLocation },
-        (results: any, status: any) => {
-          if (status === 'OK' && results?.[0]?.geometry?.location) {
-            updateMarkerAndStreetView(
-              results[0].geometry.location,
-              results[0].formatted_address,
-            )
-          }
+    map.addListener('click', ({ latLng }: google.maps.MapMouseEvent) => {
+      if (!latLng) return
+      new window.google.maps.Geocoder().geocode(
+        { location: latLng },
+        (results, status) => {
+          updateMarkerAndStreetView(
+            latLng,
+            status === 'OK' ? results?.[0]?.formatted_address : undefined,
+          )
         },
       )
-    }
+    })
 
     setIsLoaded(true)
-  }, [initialLocation, updateMarkerAndStreetView])
+  }, [updateMarkerAndStreetView])
 
   useEffect(() => {
     if (scriptReady && window.google?.maps?.Map) {
       initializeMap()
     }
   }, [scriptReady, initializeMap])
-
-  useEffect(() => {
-    if (window.google?.maps?.Map) {
-      setScriptReady(true)
-    }
-  }, [])
 
   useEffect(() => {
     return () => {
@@ -247,19 +177,16 @@ export function GoogleMapPanel({
   useEffect(() => {
     if (!isLoaded || !initialLocation || !window.google?.maps) return
 
-    setSearchQuery(initialLocation)
+    if (searchInputRef.current) searchInputRef.current.value = initialLocation
     const geocoder = new window.google.maps.Geocoder()
-    geocoder.geocode(
-      { address: initialLocation },
-      (results: any, status: any) => {
-        if (status === 'OK' && results?.[0]?.geometry?.location) {
-          updateMarkerAndStreetView(
-            results[0].geometry.location,
-            results[0].formatted_address,
-          )
-        }
-      },
-    )
+    geocoder.geocode({ address: initialLocation }, (results, status) => {
+      if (status === 'OK' && results?.[0]?.geometry?.location) {
+        updateMarkerAndStreetView(
+          results[0].geometry.location,
+          results[0].formatted_address,
+        )
+      }
+    })
   }, [initialLocation, isLoaded, updateMarkerAndStreetView])
 
   useEffect(() => {
@@ -282,9 +209,10 @@ export function GoogleMapPanel({
           ref={searchInputRef}
           type="text"
           aria-label="Search for a location"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          onKeyDown={handleKeyDown}
+          defaultValue={initialLocation}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') handleSearch()
+          }}
           placeholder="Search for a location..."
           className="flex-1"
         />

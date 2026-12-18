@@ -909,15 +909,21 @@ function TabbedBody(props: TabbedBodyProps) {
 function useCallerPhone(incomingCall: TwilioState['incomingCall']) {
   const { currentCall } = useAvailableWorkers()
   const routedFrom = currentCall?.callerFrom
-  const [callerPhone, setCallerPhone] = useState<string>('')
+  const from =
+    incomingCall?.customParameters?.get('callerFrom') ||
+    incomingCall?.parameters?.From ||
+    routedFrom ||
+    ''
+  const [source, setSource] = useState({ incomingCall, routedFrom })
+  const [callerPhone, setCallerPhone] = useState<string>(from)
 
-  useEffect(() => {
-    const customFrom = incomingCall?.customParameters?.get('callerFrom')
-    const from =
-      customFrom || incomingCall?.parameters?.From || routedFrom || ''
-    if (!from) return
-    setCallerPhone(from)
-  }, [incomingCall, routedFrom])
+  if (
+    source.incomingCall !== incomingCall ||
+    source.routedFrom !== routedFrom
+  ) {
+    setSource({ incomingCall, routedFrom })
+    if (from) setCallerPhone(from)
+  }
 
   return { callerPhone, setCallerPhone }
 }
@@ -1047,16 +1053,8 @@ function useTranscriptExtraction(
   callActive: boolean,
   scrollRef: React.RefObject<HTMLDivElement | null>,
 ) {
-  const updateFromAI = useFormStore((s) => s.updateFromAI)
   const extraction = useBillboardFormExtraction()
-  const {
-    cleanup,
-    clearError,
-    extractFields,
-    extractionCount,
-    formData,
-    isExtracting,
-  } = extraction
+  const { cleanup, clearError, extractFields, isExtracting } = extraction
   const hasDoneFinalExtractionRef = useRef<boolean>(false)
   const fullTranscriptRef = useRef<string>('')
   const fullTranscript = useMemo(
@@ -1064,10 +1062,6 @@ function useTranscriptExtraction(
     [transcripts],
   )
 
-  useEffect(() => {
-    if (!formData) return
-    updateFromAI(formData)
-  }, [formData, extractionCount, updateFromAI])
   useEffect(() => {
     fullTranscriptRef.current = fullTranscript
   }, [fullTranscript])
