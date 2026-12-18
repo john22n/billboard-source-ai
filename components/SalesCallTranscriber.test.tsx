@@ -5,8 +5,8 @@ import { expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
-  isExtracting: false,
-  extractFields: vi.fn(),
+  submit: vi.fn(),
+  failExtraction: vi.fn(),
   cleanup: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
@@ -62,12 +62,13 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
     clearTranscripts: mocks.clear,
   }),
 }))
-vi.mock('@/hooks/useBillboardFormExtraction', () => ({
-  useBillboardFormExtraction: () => ({
-    isExtracting: mocks.isExtracting,
-    extractFields: mocks.extractFields,
-    cleanup: mocks.cleanup,
-    reset: vi.fn(),
+vi.mock('@ai-sdk/react', () => ({
+  experimental_useObject: ({ onError }: { onError: () => void }) => ({
+    stop: mocks.cleanup,
+    submit: (input: { transcript: string }) => {
+      mocks.failExtraction.mockImplementation(onError)
+      mocks.submit(input)
+    },
   }),
 }))
 vi.mock('@/hooks/useAutoLogout', () => ({ useAutoLogout: vi.fn() }))
@@ -119,46 +120,70 @@ import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
 
-it('waits for the running extraction before sending the latest final transcript once', async () => {
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const original = mocks.transcripts
-  const root = createRoot(document.createElement('div'))
-  const render = () =>
-    act(async () =>
-      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
-    )
-  mocks.extractFields.mockClear()
-  mocks.isExtracting = true
-  mocks.transcripts = [
-    {
-      ...original[0],
-      text: 'We need a digital billboard near the airport in Denver for three months.',
-    },
-  ]
-  try {
-    await render()
-    mocks.callActive = false
-    await render()
-    expect(mocks.extractFields).not.toHaveBeenCalled()
+it.each([1, 3])(
+  'sends the latest transcript once after live attempt %i fails during hangup',
+  async (attempt) => {
+    vi.useFakeTimers()
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const original = mocks.transcripts
+    const root = createRoot(document.createElement('div'))
+    const render = () =>
+      act(async () =>
+        root.render(
+          <SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />,
+        ),
+      )
+    mocks.submit.mockClear()
+    const tick = () =>
+      act(() => {
+        vi.advanceTimersByTime(500)
+      })
     mocks.transcripts = [
-      ...mocks.transcripts,
-      { ...original[0], id: '2', text: 'Start in April.' },
+      {
+        ...original[0],
+        text: 'We need a digital billboard near the airport in Denver for three months.',
+      },
     ]
-    await render()
-    mocks.isExtracting = false
-    await render()
-    await render()
-    expect(mocks.extractFields).toHaveBeenCalledExactlyOnceWith(
-      expect.stringContaining('Start in April.'),
-    )
-  } finally {
-    await act(async () => root.unmount())
-    mocks.transcripts = original
-    mocks.isExtracting = false
-    mocks.callActive = true
-    vi.unstubAllGlobals()
-  }
-})
+    try {
+      await render()
+      tick()
+      for (let i = 1; i < attempt; i++) {
+        act(() => {
+          mocks.failExtraction()
+        })
+        tick()
+      }
+      mocks.callActive = false
+      await render()
+      tick()
+      expect(mocks.submit).toHaveBeenCalledTimes(attempt)
+      mocks.transcripts = [
+        ...mocks.transcripts,
+        { ...original[0], id: '2', text: 'Start in April.' },
+      ]
+      await render()
+      act(() => {
+        mocks.failExtraction()
+      })
+      tick()
+      expect(mocks.submit).toHaveBeenLastCalledWith({
+        transcript: expect.stringContaining('Start in April.'),
+      })
+      act(() => {
+        mocks.failExtraction()
+      })
+      await render()
+      tick()
+      expect(mocks.submit).toHaveBeenCalledTimes(attempt + 1)
+    } finally {
+      await act(async () => root.unmount())
+      mocks.transcripts = original
+      vi.useRealTimers()
+      mocks.callActive = true
+      vi.unstubAllGlobals()
+    }
+  },
+)
 
 it('keeps each price receipt and campaign with its draft after reordering', () => {
   const quote = (city: string, range: string) =>
