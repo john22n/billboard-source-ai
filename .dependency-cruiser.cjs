@@ -1,6 +1,6 @@
 const packagesRoot = 'packages'
 const packageInternals = `^${packagesRoot}/[^/]+/[^/]+/`
-const packageTests = `^${packagesRoot}/[^/]+/tests/`
+const packageTests = `^${packagesRoot}/([^/]+)/(?:tests/|.*\\.(?:test|spec)\\.[cm]?[jt]sx?$)`
 
 module.exports = {
   forbidden: [
@@ -19,7 +19,7 @@ module.exports = {
     {
       name: 'tests-through-entrypoints',
       severity: 'error',
-      from: { path: `^${packagesRoot}/([^/]+)/tests/` },
+      from: { path: packageTests },
       to: { path: packageInternals, pathNot: `^${packagesRoot}/$1/tests/` },
     },
     {

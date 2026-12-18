@@ -1,27 +1,12 @@
-import twilio from 'twilio'
-
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-
-if (!ACCOUNT_SID || !AUTH_TOKEN || !WORKSPACE_SID) {
-  console.error(
-    '❌ Missing required env vars: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TASKROUTER_WORKSPACE_SID',
-  )
-  process.exit(1)
-}
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
+import { taskRouterWorkspace, workspaceSid } from './taskrouter-client'
 
 async function listWorkers() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 TASKROUTER WORKERS')
   console.log('═══════════════════════════════════════════')
-  console.log(`Workspace: ${WORKSPACE_SID}\n`)
+  console.log(`Workspace: ${workspaceSid}\n`)
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const workers = await taskRouterWorkspace.workers.list()
 
   if (workers.length === 0) {
     console.log('⚠️ No workers found in this workspace')

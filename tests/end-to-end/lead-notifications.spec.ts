@@ -6,17 +6,6 @@ import { z } from 'zod'
 import { createServerConfig } from '../../lib/config-core'
 import { baseUrl, databaseUrl, jwtSecret, userId } from './environment'
 
-declare const window: Window & {
-  recordSseAlert(title: string): Promise<void>
-  recordLeadAlert(alert: {
-    title: string
-    icon?: string
-    body?: string
-  }): Promise<void>
-  recordPermissionRequest(): Promise<void>
-  permissionRequested(): Promise<void>
-}
-
 test('listing throttle pauses queued recovery hydration across invocations and webhook scopes', async () => {
   process.env.DATABASE_URL = databaseUrl
   process.env.DATABASE_DRIVER = 'postgres'
@@ -1139,7 +1128,9 @@ test('local SSE keeps recovery silent and synchronizes Clear across real tabs', 
       value: class {
         static permission = 'granted'
         constructor(title: string) {
-          window.recordSseAlert(title)
+          const recordSseAlert: (title: string) => Promise<number> =
+            Reflect.get(window, 'recordSseAlert')
+          recordSseAlert(title)
         }
         close() {}
       },
@@ -1354,12 +1345,19 @@ test('desktop alerts require opt-in, deduplicate tabs, and do not replay on relo
     class TestNotification {
       static permission = 'default'
       static async requestPermission() {
-        window.recordPermissionRequest()
+        const recordPermissionRequest: () => Promise<void> = Reflect.get(
+          window,
+          'recordPermissionRequest',
+        )
+        recordPermissionRequest()
         this.permission = 'granted'
         return 'granted'
       }
       constructor(title: string, options?: NotificationOptions) {
-        window.recordLeadAlert({
+        const recordLeadAlert: (
+          alert: (typeof alerts)[number],
+        ) => Promise<void> = Reflect.get(window, 'recordLeadAlert')
+        recordLeadAlert({
           title,
           icon: options?.icon,
           body: options?.body,
@@ -1476,7 +1474,11 @@ for (const choice of ['Not now', 'denied', 'default'] as const) {
         class TestNotification {
           static permission = 'default'
           static async requestPermission() {
-            await window.permissionRequested()
+            const permissionRequested: () => Promise<void> = Reflect.get(
+              window,
+              'permissionRequested',
+            )
+            await permissionRequested()
             this.permission = result
             return result
           }

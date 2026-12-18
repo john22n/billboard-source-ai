@@ -52,23 +52,23 @@ export function useBillboardFormExtraction() {
   }, [completedFormData, extractionCount, updateFromAI])
 
   const extractFields = useCallback(
-    (newTranscript: string) => {
+    (newTranscript: string, phase: 'live' | 'final' = 'live') => {
       if (isExtracting) {
         console.log('⏳ Extraction already in progress, skipping...')
-        return
+        return false
       }
 
       if (!newTranscript || newTranscript.trim().length < 10) {
         console.log('⚠️ Transcript too short, skipping extraction')
-        return
+        return false
       }
 
-      if (retryCount >= MAX_EXTRACTION_RETRIES) {
+      if (phase === 'live' && retryCount >= MAX_EXTRACTION_RETRIES) {
         console.error('🚫 Max retries reached, stopping extraction')
         setExtractionError(
           'Maximum retry attempts reached. Please refresh the page.',
         )
-        return
+        return false
       }
 
       if (debounceTimerRef.current) {
@@ -91,6 +91,7 @@ export function useBillboardFormExtraction() {
           reportExtractionFailure()
         }
       }, 500)
+      return true
     },
     [submit, retryCount, isExtracting, stop, reportExtractionFailure],
   )

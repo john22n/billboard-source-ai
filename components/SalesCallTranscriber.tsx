@@ -1069,8 +1069,9 @@ function useTranscriptExtraction(
       hasDoneFinalExtractionRef.current
     )
       return
-    if (!callActive) hasDoneFinalExtractionRef.current = true
-    extractFields(fullTranscript)
+    if (callActive) extractFields(fullTranscript)
+    else
+      hasDoneFinalExtractionRef.current = extractFields(fullTranscript, 'final')
   }, [callActive, extractFields, fullTranscript, isExtracting])
   useEffect(() => () => cleanup(), [cleanup])
   useEffect(() => {

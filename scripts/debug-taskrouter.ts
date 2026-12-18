@@ -1,21 +1,14 @@
-import twilio from 'twilio'
+import { taskRouterWorkspace } from './taskrouter-client'
 
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-const WORKFLOW_SID = process.env.TASKROUTER_WORKFLOW_SID!
+const workflowSid = process.env.TASKROUTER_WORKFLOW_SID
+if (!workflowSid) throw new Error('TASKROUTER_WORKFLOW_SID is required')
 
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
-
-async function debug() {
+async function debug(workflowSid: string) {
   console.log('═══════════════════════════════════════════')
   console.log('📋 WORKFLOW ASSIGNMENT CALLBACK')
   console.log('═══════════════════════════════════════════')
 
-  const workflow = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workflows(WORKFLOW_SID)
-    .fetch()
+  const workflow = await taskRouterWorkspace.workflows(workflowSid).fetch()
 
   console.log('Assignment Callback URL:', workflow.assignmentCallbackUrl)
   console.log('Task Reservation Timeout:', workflow.taskReservationTimeout)
@@ -24,9 +17,7 @@ async function debug() {
   console.log('📋 AVAILABLE WORKERS')
   console.log('═══════════════════════════════════════════')
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list({ available: 'true' })
+  const workers = await taskRouterWorkspace.workers.list({ available: 'true' })
 
   console.log(`Available workers: ${workers.length}`)
   for (const worker of workers) {
@@ -41,9 +32,7 @@ async function debug() {
   console.log('📋 ACTIVITIES')
   console.log('═══════════════════════════════════════════')
 
-  const activities = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .activities.list()
+  const activities = await taskRouterWorkspace.activities.list()
 
   for (const activity of activities) {
     console.log(
@@ -55,9 +44,7 @@ async function debug() {
   console.log('📋 RECENT EVENTS (last 10)')
   console.log('═══════════════════════════════════════════')
 
-  const events = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .events.list({ limit: 10 })
+  const events = await taskRouterWorkspace.events.list({ limit: 10 })
 
   for (const event of events) {
     console.log(`  ${event.eventType} - ${event.eventDateMs}`)
@@ -67,7 +54,7 @@ async function debug() {
   }
 }
 
-debug()
+debug(workflowSid)
   .then(() => process.exit(0))
   .catch((err) => {
     console.error('❌ Error:', err)
