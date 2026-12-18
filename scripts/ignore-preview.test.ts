@@ -26,7 +26,7 @@ test('Vercel keeps the Git history and preview command but excludes local secret
   ])
 })
 
-test('only skips repeat previews with no deployable changes since the last successful build', () => {
+test('skips ordinary preview branches while keeping production, staging, main, and preview/* opt-ins', () => {
   const scratch = resolve('.amp/in/orb-backup')
   mkdirSync(scratch, { recursive: true })
   const cwd = mkdtempSync(`${scratch}/preview-`)
@@ -54,7 +54,11 @@ test('only skips repeat previews with no deployable changes since the last succe
     )
     return git('rev-parse', 'HEAD')
   }
-  function decision(previous: string, branch = 'feature', target = 'preview') {
+  function decision(
+    previous: string,
+    branch = 'preview/demo',
+    target = 'preview',
+  ) {
     const command =
       'ignoreCommand' in deployment
         ? String(deployment.ignoreCommand)
@@ -83,16 +87,38 @@ test('only skips repeat previews with no deployable changes since the last succe
     commit('scripts/open-pr.sh')
     commit('scripts/verify-staging.mjs')
     commit('scripts/release-policy.mjs')
-    expect(decision(base)).toBe(0)
+
+    // Ordinary branches skip preview builds even on first push or app changes.
+    for (const branch of [
+      'feature',
+      'fix/login',
+      'chore/docs',
+      'refactor/auth',
+      'preview/',
+    ]) {
+      expect(decision('', branch), `${branch} first push`).toBe(0)
+      expect(decision(base, branch), `${branch} docs`).toBe(0)
+      expect(decision('a'.repeat(40), branch), `${branch} missing sha`).toBe(0)
+    }
+
+    // Production, staging, main, and unset refs always build.
     expect(decision(base, 'staging')).toBe(1)
     expect(decision(base, 'main')).toBe(1)
+    expect(decision(base, '')).toBe(1)
     expect(decision(base, 'release', 'production')).toBe(1)
-    expect(decision('')).toBe(1)
-    expect(decision('a'.repeat(40))).toBe(1)
+    expect(decision(base, 'feature', 'production')).toBe(1)
+
+    // Opt-in preview/* branches skip non-deployable repeats and build real changes.
+    expect(decision(base, 'preview/demo')).toBe(0)
+    expect(decision('', 'preview/demo')).toBe(1)
+    expect(decision('a'.repeat(40), 'preview/demo')).toBe(1)
+
     const app = commit('app/layout.tsx')
+    expect(decision(base, 'feature')).toBe(0)
+    expect(decision('', 'fix/login')).toBe(0)
     commit('README.md')
-    expect(decision(base)).toBe(1)
-    expect(decision(app)).toBe(0)
+    expect(decision(base, 'preview/demo')).toBe(1)
+    expect(decision(app, 'preview/demo')).toBe(0)
     for (const input of [
       'vercel.json',
       '.vercelignore',
@@ -103,7 +129,8 @@ test('only skips repeat previews with no deployable changes since the last succe
     ]) {
       const before = git('rev-parse', 'HEAD')
       commit(input)
-      expect(decision(before), input).toBe(1)
+      expect(decision(before, 'preview/demo'), `preview/* ${input}`).toBe(1)
+      expect(decision(before, 'feature'), `feature ${input}`).toBe(0)
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true })

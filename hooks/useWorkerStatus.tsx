@@ -13,6 +13,26 @@ import { clearPersistedIssueReport } from '@/lib/issue-report-storage'
 
 export type WorkerActivity = 'available' | 'unavailable' | 'offline'
 
+const WORKER_STATUS_CHANNEL = 'worker-status'
+
+function isWorkerActivity(value: unknown): value is WorkerActivity {
+  return value === 'available' || value === 'unavailable' || value === 'offline'
+}
+
+function readBroadcastStatus(event: MessageEvent): WorkerActivity | null {
+  const status = (event.data as { status?: unknown } | null)?.status
+  return isWorkerActivity(status) ? status : null
+}
+
+function openWorkerStatusChannel() {
+  if (typeof BroadcastChannel === 'undefined') return null
+  try {
+    return new BroadcastChannel(WORKER_STATUS_CHANNEL)
+  } catch {
+    return null
+  }
+}
+
 function clearIssueReportWhenOffline(status: WorkerActivity) {
   if (status === 'offline') clearPersistedIssueReport()
 }
@@ -65,6 +85,7 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
   const authFailedRef = useRef(false)
   const requestVersion = useRef(0)
   const updatingRef = useRef(false)
+  const channelRef = useRef<BroadcastChannel | null>(null)
 
   /* ---------------------------------------------------- */
   /* Handle session expiration                            */
@@ -142,6 +163,7 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
 
         clearIssueReportWhenOffline(newStatus)
         setStatusState(newStatus)
+        channelRef.current?.postMessage({ status: newStatus })
       } catch (err) {
         console.error('Failed to update worker status:', err)
         setError(err instanceof Error ? err.message : 'Unknown error')
@@ -174,15 +196,29 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     const refreshVisible = () => {
       if (!document.hidden) void refresh()
     }
+    const channel = openWorkerStatusChannel()
+    channelRef.current = channel
+    if (channel) {
+      channel.onmessage = (event) => {
+        const nextStatus = readBroadcastStatus(event)
+        if (!nextStatus || authFailedRef.current || updatingRef.current) return
+        ++requests.current
+        clearIssueReportWhenOffline(nextStatus)
+        setStatusState(nextStatus)
+        setError(null)
+      }
+    }
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh()
-    const interval = setInterval(refreshVisible, 15_000)
+    const interval = setInterval(refreshVisible, 60_000)
     window.addEventListener('focus', refreshVisible)
     window.addEventListener('online', refreshVisible)
     document.addEventListener('visibilitychange', refreshVisible)
     return () => {
       ++requests.current
       clearInterval(interval)
+      channel?.close()
+      if (channelRef.current === channel) channelRef.current = null
       window.removeEventListener('focus', refreshVisible)
       window.removeEventListener('online', refreshVisible)
       document.removeEventListener('visibilitychange', refreshVisible)
