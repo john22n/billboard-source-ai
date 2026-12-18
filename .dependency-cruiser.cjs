@@ -20,7 +20,10 @@ module.exports = {
       name: 'tests-through-entrypoints',
       severity: 'error',
       from: { path: packageTests },
-      to: { path: packageInternals, pathNot: `^${packagesRoot}/$1/tests/` },
+      to: {
+        path: [packageInternals, packageTests],
+        pathNot: `^${packagesRoot}/$1/tests/`,
+      },
     },
     {
       name: 'tests-folder-is-private',

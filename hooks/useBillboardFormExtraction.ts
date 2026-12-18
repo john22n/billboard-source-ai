@@ -3,10 +3,10 @@
 import { experimental_useObject as useObject } from '@ai-sdk/react'
 import { billboardLeadSchema } from '@/lib/schemas'
 import { useCallback, useRef, useState, useEffect } from 'react'
-import type { CallIntakeLead } from '@/types/lead-intake'
+import type { z } from 'zod'
 import { useFormStore } from '@/stores/formStore'
 
-export type BillboardFormData = CallIntakeLead
+type ExtractedLead = z.infer<typeof billboardLeadSchema>
 
 export function useBillboardFormExtraction() {
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
@@ -17,7 +17,7 @@ export function useBillboardFormExtraction() {
   const [isExtracting, setIsExtracting] = useState(false)
 
   const [completedFormData, setCompletedFormData] =
-    useState<Partial<BillboardFormData> | null>(null)
+    useState<ExtractedLead | null>(null)
 
   const [extractionCount, setExtractionCount] = useState(0)
 
@@ -42,7 +42,7 @@ export function useBillboardFormExtraction() {
       setIsExtracting(false)
       setExtractionError(null)
       setRetryCount(0)
-      setCompletedFormData(finalObject as Partial<BillboardFormData>)
+      setCompletedFormData(finalObject)
       setExtractionCount((count) => count + 1)
     },
   })
@@ -128,12 +128,7 @@ export function useBillboardFormExtraction() {
     isExtracting,
     extractFields,
     error: extractionError,
-    overallConfidence:
-      (
-        completedFormData as BillboardFormData & {
-          confidence?: { overall?: number }
-        }
-      )?.confidence?.overall ?? 0,
+    overallConfidence: completedFormData?.confidence.overall ?? 0,
     clearError,
     reset,
     cleanup,

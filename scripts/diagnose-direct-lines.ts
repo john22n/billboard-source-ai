@@ -1,20 +1,12 @@
-import twilio from 'twilio'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import { Pool } from 'pg'
 import * as schema from '../db/schema'
+import { taskRouterWorkspace } from './taskrouter-client'
 
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-const DATABASE_URL = process.env.DATABASE_URL!
+const databaseUrl = process.env.DATABASE_URL
+if (!databaseUrl) throw new Error('DATABASE_URL is required')
 
-if (!ACCOUNT_SID || !AUTH_TOKEN || !WORKSPACE_SID || !DATABASE_URL) {
-  console.error('❌ Missing required environment variables')
-  process.exit(1)
-}
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
-const pool = new Pool({ connectionString: DATABASE_URL })
+const pool = new Pool({ connectionString: databaseUrl })
 const db = drizzle(pool, { schema })
 
 async function diagnose() {
@@ -27,9 +19,7 @@ async function diagnose() {
   const users = await db.select().from(schema.user)
   console.log(`📋 Total users in database: ${users.length}\n`)
 
-  const workers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const workers = await taskRouterWorkspace.workers.list()
 
   const workersByEmail = new Map<string, (typeof workers)[0]>()
   for (const w of workers) {
@@ -39,9 +29,7 @@ async function diagnose() {
     }
   }
 
-  const queues = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .taskQueues.list()
+  const queues = await taskRouterWorkspace.taskQueues.list()
 
   const directQueues = queues.filter((q) =>
     q.friendlyName.startsWith('Direct '),
@@ -112,8 +100,7 @@ async function diagnose() {
 
   for (const queue of directQueues) {
     const phoneNumber = queue.friendlyName.replace('Direct ', '')
-    const stats = await client.taskrouter.v1
-      .workspaces(WORKSPACE_SID)
+    const stats = await taskRouterWorkspace
       .taskQueues(queue.sid)
       .realTimeStatistics()
       .fetch()

@@ -1,13 +1,14 @@
-import { taskRouterWorkspace } from './taskrouter-client'
-
-const WORKFLOW_SID = process.env.TASKROUTER_WORKFLOW_SID!
+import {
+  fetchConfiguredWorkflow,
+  taskRouterWorkspace,
+} from './taskrouter-client'
 
 async function checkWorkflow() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 WORKFLOW CONFIGURATION')
   console.log('═══════════════════════════════════════════')
 
-  const workflow = await taskRouterWorkspace.workflows(WORKFLOW_SID).fetch()
+  const workflow = await fetchConfiguredWorkflow()
 
   console.log('Name:', workflow.friendlyName)
   console.log('Assignment Callback URL:', workflow.assignmentCallbackUrl)

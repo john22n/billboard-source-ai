@@ -1,14 +1,14 @@
-import { taskRouterWorkspace } from './taskrouter-client'
+import {
+  fetchConfiguredWorkflow,
+  taskRouterWorkspace,
+} from './taskrouter-client'
 
-const workflowSid = process.env.TASKROUTER_WORKFLOW_SID
-if (!workflowSid) throw new Error('TASKROUTER_WORKFLOW_SID is required')
-
-async function debug(workflowSid: string) {
+async function debug() {
   console.log('═══════════════════════════════════════════')
   console.log('📋 WORKFLOW ASSIGNMENT CALLBACK')
   console.log('═══════════════════════════════════════════')
 
-  const workflow = await taskRouterWorkspace.workflows(workflowSid).fetch()
+  const workflow = await fetchConfiguredWorkflow()
 
   console.log('Assignment Callback URL:', workflow.assignmentCallbackUrl)
   console.log('Task Reservation Timeout:', workflow.taskReservationTimeout)
@@ -54,7 +54,7 @@ async function debug(workflowSid: string) {
   }
 }
 
-debug(workflowSid)
+debug()
   .then(() => process.exit(0))
   .catch((err) => {
     console.error('❌ Error:', err)

@@ -9,3 +9,9 @@ if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN) {
 const client = twilio()
 export const taskRouterWorkspace = client.taskrouter.v1.workspaces(workspaceSid)
 export const voiceCalls = client.calls
+
+export function fetchConfiguredWorkflow() {
+  const workflowSid = process.env.TASKROUTER_WORKFLOW_SID
+  if (!workflowSid) throw new Error('TASKROUTER_WORKFLOW_SID is required')
+  return taskRouterWorkspace.workflows(workflowSid).fetch()
+}
