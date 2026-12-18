@@ -35,15 +35,18 @@ it('propagates database lookup failures from getUserByEmail instead of returning
   await expect(getUserByEmail('rep@billboardsource.com')).rejects.toBe(failure)
 })
 
-it('runs tracking and email nightly, notifications every minute and no transcript sweep', () => {
+it('runs tracking and email nightly, notifications every 5 minutes and no transcript sweep', () => {
   expect(deployment.crons).toEqual([
     { path: '/api/cron/capture-emails', schedule: '55 5 * * *' },
     { path: '/api/cron/process-lead-tracking', schedule: '45 5 * * *' },
-    { path: '/api/cron/process-lead-notifications', schedule: '* * * * *' },
+    { path: '/api/cron/process-lead-notifications', schedule: '*/5 * * * *' },
     { path: '/api/cron/clear-openai-logs', schedule: '0 0 * * *' },
     { path: '/api/cron/set-workers-offline', schedule: '0 0,1 * * *' },
     { path: '/api/cron/sync-market-data', schedule: '0 4,5 * * 1' },
   ])
+  expect(deployment.crons.some((cron) => cron.schedule === '* * * * *')).toBe(
+    false,
+  )
 })
 
 const enabled = process.env.BILLBOARD_DB_TEST === '1'
