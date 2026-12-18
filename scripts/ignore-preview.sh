@@ -1,8 +1,10 @@
 #!/bin/sh
-# Vercel skips the build only on exit 0. Keep release checks and first previews.
+# Vercel skips the build only on exit 0. Keep production, staging/main, and preview/* opt-ins.
 [ "$VERCEL_ENV" = preview ] || exit 1
 case "$VERCEL_GIT_COMMIT_REF" in
   ''|main|staging) exit 1 ;;
+  preview/?*) ;;
+  *) exit 0 ;;
 esac
 [ -n "$VERCEL_GIT_PREVIOUS_SHA" ] || exit 1
 
