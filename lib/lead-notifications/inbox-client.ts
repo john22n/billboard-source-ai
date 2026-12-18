@@ -224,6 +224,7 @@ export function createLeadInboxClient({
 
   function clearSession() {
     if (disposed) return
+    stopPolling()
     hasPollingBaseline = false
     invalidateAlerts()
     emit({ notifications: [], connection: 'signed-out', serverOffset: 0 })
@@ -492,6 +493,7 @@ export function createLeadInboxClient({
       connectStream()
       return
     }
+    startPollingInterval()
     announcePollingArrivals(snapshot.notifications)
     publish(snapshot, 'connected')
   }
@@ -564,7 +566,7 @@ export function createLeadInboxClient({
   }
 
   const handleVisibility = () => {
-    if (disposed || mode !== 'polling') return
+    if (disposed || mode !== 'polling' || document.hidden) return
     void poll()
   }
 
