@@ -56,11 +56,8 @@ function isTransientConnectionError(error: unknown): boolean {
   while (pending.length) {
     const value = pending.shift()
     if (!value || typeof value !== 'object') return false
-    // Also bounds cyclic chains without needing to retain error objects.
     if (++inspected > 8) return false
     const failure = value as Failure
-    // A permanent error anywhere in the chain vetoes a retry. Never classify
-    // error messages, which can contain SQL, credentials or account details.
     const kind = failureKind(failure)
     if (kind === 'permanent') return false
     if (kind === 'transient') transient = true
@@ -71,7 +68,6 @@ function isTransientConnectionError(error: unknown): boolean {
   return transient
 }
 
-/** Only for setup/acquisition BEFORE any application SQL has been dispatched. */
 export async function retryConnectionAcquisition<T>(
   acquire: () => Promise<T>,
   phase: 'initialize' | 'acquire',
@@ -82,7 +78,7 @@ export async function retryConnectionAcquisition<T>(
     if (!isTransientConnectionError(error)) throw error
     console.warn(JSON.stringify({ event: 'database_connection_retry', phase }))
     await delay(200 + Math.floor(Math.random() * 100))
-    return acquire() // Exactly one retry; no recursive retry or SQL replay.
+    return acquire()
   }
 }
 
@@ -94,7 +90,6 @@ function acquisitionDeadlineError() {
   })
 }
 
-/** Expiration also checks wall time when a suspended runtime resumes. */
 export function beforeAcquisitionDeadline<T>(
   pending: Promise<T>,
   deadline: number,
@@ -125,7 +120,6 @@ export function beforeAcquisitionDeadline<T>(
   })
 }
 
-/** Keep pg's client eviction and query/transaction behavior unchanged. */
 export class RecoveringPool extends Pool {
   private active = 0
   private readonly waiters = new Set<{
@@ -152,8 +146,6 @@ export class RecoveringPool extends Pool {
     this.deadlines = deadlines
   }
 
-  // Own the cancellable wait BEFORE pg constructs a stream. No access to pg's
-  // private queue and no shared timeout mutation between concurrent callers.
   private async reserve(deadline: number): Promise<() => void> {
     if (this.ending) throw new Error('Database pool closed')
     if (this.active >= this.options.max) {

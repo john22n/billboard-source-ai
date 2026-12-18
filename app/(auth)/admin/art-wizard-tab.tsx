@@ -154,7 +154,6 @@ const actions: Record<
   },
 }
 
-/** Saves or resets the prompt; the server always replies with the prompt now in effect. */
 async function submitPrompt(action: Action, prompt: string): Promise<Saved> {
   const response = await fetch(
     '/api/admin/art-wizard',

@@ -300,8 +300,6 @@ describe('TwilioProvider connection recovery', () => {
       parameters: { From: '+15555550123' },
       status: () => status,
     })
-    // SDK Device removes a pending call during transportClose, before Call
-    // changes its status to closed. No disconnect/cancel/error follows.
     call.on('transportClose', () => {
       device.calls = []
     })

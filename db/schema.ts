@@ -19,7 +19,6 @@ import {
   check,
 } from 'drizzle-orm/pg-core'
 
-// Your existing tables
 export const user = pgTable(
   'User',
   {
@@ -33,21 +32,13 @@ export const user = pgTable(
     workerActivity: varchar('worker_activity', { length: 20 }).default(
       'offline',
     ),
-    // Call Attempt Totals (Feature 2). Counters live on the user row instead of
-    // a per-attempt table to stay within the Neon free tier (fixed storage, one
-    // UPDATE per outcome, no unbounded row growth).
     callsAccepted: integer('calls_accepted').notNull().default(0),
     callsRejected: integer('calls_rejected').notNull().default(0),
     callsMissed: integer('calls_missed').notNull().default(0),
-    // Idempotency guards: last finalized Twilio reservation (or `overflow:<sid>`)
-    // dedupes duplicate callbacks; last browser-reject time suppresses the
-    // immediately-following ambiguous Twilio "missed" for the same attempt.
     lastAttemptSid: varchar('last_attempt_sid', { length: 48 }),
     lastRejectAt: timestamp('last_reject_at'),
   },
   (table) => ({
-    // A Sales Rep Number belongs to exactly one Sales Rep. Enforced so the
-    // terminal Overflow Number can be unambiguously attributed (Feature 2).
     twilioPhoneUnique: unique('user_twilio_phone_number_unique').on(
       table.twilioPhoneNumber,
     ),
@@ -56,18 +47,17 @@ export const user = pgTable(
 
 export type User = InferSelectModel<typeof user>
 
-// Passkey credentials for WebAuthn authentication
 export const passkey = pgTable('Passkey', {
-  id: varchar('id', { length: 36 }).primaryKey().notNull(), // UUID
+  id: varchar('id', { length: 36 }).primaryKey().notNull(),
   userId: varchar('user_id', { length: 21 })
     .notNull()
     .references(() => user.id, { onDelete: 'cascade' }),
-  credentialId: text('credential_id').notNull().unique(), // Base64 encoded credential ID
-  publicKey: text('public_key').notNull(), // Base64 encoded public key
-  counter: integer('counter').notNull().default(0), // Signature counter for replay prevention
-  deviceType: varchar('device_type', { length: 32 }), // 'platform' or 'cross-platform'
-  transports: text('transports'), // JSON array: ['internal', 'usb', 'ble', 'nfc']
-  name: varchar('name', { length: 64 }).default('Passkey'), // User-friendly name
+  credentialId: text('credential_id').notNull().unique(),
+  publicKey: text('public_key').notNull(),
+  counter: integer('counter').notNull().default(0),
+  deviceType: varchar('device_type', { length: 32 }),
+  transports: text('transports'),
+  name: varchar('name', { length: 64 }).default('Passkey'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
@@ -88,8 +78,6 @@ export const openaiLogs = pgTable('openai_logs', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
-// BILLBOARD DATA TABLE - UPDATED TO 512 DIMENSIONS
-// ⭐ Added unique constraint on city+state for UPSERT support
 export const billboardLocations = pgTable(
   'billboard_locations',
   {
@@ -98,7 +86,6 @@ export const billboardLocations = pgTable(
     state: text('state').notNull(),
     county: text('county'),
 
-    // New pricing structure fields
     avgDailyViews: text('avg_daily_views'),
     fourWeekRange: text('four_week_range'),
     market: text('market'),
@@ -106,7 +93,6 @@ export const billboardLocations = pgTable(
     generalRange: text('general_range'),
     details: text('details'),
 
-    // Average prices per month
     avgBullPricePerMonth: integer('avg_bull_price_per_month').default(0),
     avgStatBullViewsPerWeek: integer('avg_stat_bull_views_per_week').default(0),
     avgPosterPricePerMonth: integer('avg_poster_price_per_month').default(0),
@@ -115,7 +101,6 @@ export const billboardLocations = pgTable(
     avgDigitalViewsPerWeek: integer('avg_digital_views_per_week').default(0),
     avgViewsPerPeriod: text('avg_views_per_period'),
 
-    // ⭐ Vector embedding - 512 dimensions
     embedding: vector('embedding', { dimensions: 512 }),
   },
   (table) => ({
@@ -124,7 +109,6 @@ export const billboardLocations = pgTable(
       table.embedding.op('vector_cosine_ops'),
     ),
     cityStateIndex: index('city_state_idx').on(table.city, table.state),
-    // ⭐ NEW: Unique constraint for UPSERT support
     cityStateUnique: unique('city_state_unique').on(table.city, table.state),
   }),
 )
@@ -132,8 +116,6 @@ export const billboardLocations = pgTable(
 export type BillboardLocation = InferSelectModel<typeof billboardLocations>
 export type NewBillboardLocation = typeof billboardLocations.$inferInsert
 
-// Null means capture was never requested. Non-null checkpoints must remain
-// schedulable; optional worker-specific metadata is deliberately left intact.
 function captureCheckpointCheck(value: SQLWrapper, states: SQLWrapper) {
   return sql`${value} IS NULL OR ((
     jsonb_typeof(${value}) = 'object'
@@ -148,16 +130,14 @@ function captureCheckpointCheck(value: SQLWrapper, states: SQLWrapper) {
   ) IS TRUE)`
 }
 
-// Nutshell CRM lead tracking - wins and revenue
 export const nutshellLeads = pgTable(
   'nutshell_leads',
   {
     id: serial('id').primaryKey(),
     nutshellLeadId: integer('nutshell_lead_id').notNull().unique(),
     description: text('description'),
-    status: integer('status').notNull().default(0), // Legacy dashboard cache; authoritative outcomes live in lead_tracking_state.
+    status: integer('status').notNull().default(0),
     stageName: text('stage_name'),
-    // First observed Won + Complete in the current qualifying period, not CRM close time.
     saleConfirmedAt: timestamp('sale_confirmed_at', { withTimezone: true }),
     callTranscript: text('call_transcript'),
     value: numeric('value', { precision: 12, scale: 2 }),
@@ -200,7 +180,6 @@ export const nutshellLeads = pgTable(
         hasGaps: boolean
       }
     }>(),
-    // Separate from lease/checkpoint JSON so webhook requests cannot fence a worker.
     emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
     syncedAt: timestamp('synced_at').defaultNow().notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -227,7 +206,6 @@ export const nutshellLeads = pgTable(
   ],
 )
 
-// Reporting/provenance cache, not the authoritative outcome or evidence record.
 export type NutshellLeadCache = Omit<
   InferSelectModel<typeof nutshellLeads>,
   'intake'
@@ -269,7 +247,6 @@ export interface LeadOutcomeSnapshot {
   isComplete: boolean
   completePipelineId: number
   completeStageId: number
-  // CRM user/team identity, never a local creator or notification recipient ID.
   assigneeId: `Users:${number}` | `Teams:${number}` | null
   assigneeEmail: string | null
   budget?: LeadIntake['budget']
@@ -280,9 +257,6 @@ export interface LeadOutcomeSnapshot {
   closedAt: string | null
 }
 
-// Authoritative snapshots are separate from the legacy call-only reporting cache.
-// Applied to current and historical JSON alike. IS TRUE closes PostgreSQL's
-// CHECK/NULL loophole; explicit JSON null remains valid for nullable fields.
 function outcomeSnapshotCheck(value: SQLWrapper) {
   const nullableText = [
     'description',
@@ -421,7 +395,6 @@ export const leadTrackingInbox = pgTable(
   ],
 )
 
-// Imported Neon aggregate, intentionally separate from individual app leads.
 export const nutshellLeadSummarySnapshot = pgTable(
   'nutshell_lead_summary_snapshot',
   {
@@ -498,7 +471,6 @@ export const nutshellWebhookInbox = pgTable(
   }),
 )
 
-// One durable, fenced discovery cursor. Network requests never hold its lock.
 export const leadDiscoveryState = pgTable(
   'lead_discovery_state',
   {
@@ -521,9 +493,6 @@ export const leadDiscoveryState = pgTable(
   (table) => [check('lead_discovery_singleton', sql`${table.id} = 1`)],
 )
 
-// App-wide singleton metrics (Feature 2). One fixed row (id = 1), no unbounded
-// growth, so it stays within the Neon free tier. Currently tracks total inbound
-// calls to the Main Routing Number shown in the Admin Panel header.
 export const appMetrics = pgTable('app_metrics', {
   id: integer('id').primaryKey().default(1),
   mainCallsTotal: integer('main_calls_total').notNull().default(0),
@@ -531,7 +500,6 @@ export const appMetrics = pgTable('app_metrics', {
 
 export type AppMetrics = InferSelectModel<typeof appMetrics>
 
-// Global administrator-managed instructions, separate from advertiser content.
 export const artWizardSettings = pgTable('art_wizard_settings', {
   id: integer('id').primaryKey().default(1),
   systemPrompt: text('system_prompt').notNull(),
@@ -539,8 +507,6 @@ export const artWizardSettings = pgTable('art_wizard_settings', {
   imagePrompts: jsonb('image_prompts').$type<ImagePrompts>(),
 })
 
-// Fixed-size buckets used for serverless-safe abuse controls. A key is reused
-// across windows so this table grows only with the number of identities/scopes.
 export const rateLimitBuckets = pgTable(
   'rate_limit_buckets',
   {
@@ -581,8 +547,6 @@ export interface StoredIssueDiagnosis {
   } | null
 }
 
-// Reported issues are short-lived operational records. The application keeps
-// only the newest 100 rows and prunes rows after 30 days.
 export const reportedIssues = pgTable(
   'reported_issues',
   {
@@ -619,7 +583,6 @@ export const reportedIssues = pgTable(
 
 export type ReportedIssue = InferSelectModel<typeof reportedIssues>
 
-// Retained solely for the already-shared 0016 migration; no assessment runtime ships here.
 export const callAssessments = pgTable(
   'call_assessments',
   {

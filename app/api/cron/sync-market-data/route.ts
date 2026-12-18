@@ -10,8 +10,6 @@ export const dynamic = 'force-dynamic'
 export const maxDuration = 800
 
 async function syncMarketDataWhenScheduled() {
-  // Vercel cron schedules use UTC. The route runs at both possible UTC hours
-  // for 11 PM Central and skips the invocation that does not match CST/CDT.
   if (!isMarketDataSyncTime()) {
     return NextResponse.json({ success: true, skipped: true })
   }

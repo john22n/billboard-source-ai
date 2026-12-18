@@ -1,19 +1,6 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 import { recordCallAnswer } from '@/lib/taskrouter-call-state'
 
-/**
- * Child-leg Status Callback — Simultaneous Ring
- *
- * Fired by Twilio for every browser and cell child-leg status change inside
- * the simultaneous-dial <Dial>. <Dial> owns cancellation of losing legs,
- * avoiding a race where a browser status
- * callback cancels a cell leg while the rep is completing call screening.
- *
- * Query parameters (set by simultaneous-dial/route.ts):
- *   leg       — "browser" or "cell"
- *   taskSid   — TaskRouter Task SID (for logging)
- */
-
 export async function POST(req: Request) {
   if (!(await isValidTwilioWebhook(req)))
     return new Response('Forbidden', { status: 403 })
@@ -37,7 +24,6 @@ export async function POST(req: Request) {
       await recordCallAnswer(req, formData, 'browser')
     }
 
-    // Always return 204 — Twilio doesn't need TwiML from a statusCallback
     return new Response(null, { status: 204 })
   } catch {
     console.error('❌ Client status callback failed')

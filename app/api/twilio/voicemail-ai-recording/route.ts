@@ -28,7 +28,6 @@ export async function POST(request: Request) {
     const recording = await client.recordings(recordingSid).fetch()
     if (recording.callSid !== callSid)
       return new Response('Recording does not belong to call', { status: 403 })
-    // Fetch media by Recording SID, never trust a callback-supplied media URL.
     await transcribeVoicemailAIRecording(client, callSid, recordingSid)
     console.info('Voicemail AI transcription requested', {
       callSid,

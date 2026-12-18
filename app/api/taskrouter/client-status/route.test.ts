@@ -28,8 +28,6 @@ vi.mock('twilio', () => ({
 import { POST } from './route'
 
 function request(status: string) {
-  // Include the legacy cellPhone parameter: callbacks from calls already in
-  // progress at deployment must also leave the cell leg alone.
   return new Request(
     'https://app.example/api/taskrouter/client-status?leg=browser&taskSid=WTtask&cellPhone=%2B13035550123',
     {

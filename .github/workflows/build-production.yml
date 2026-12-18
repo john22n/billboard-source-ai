@@ -38,7 +38,6 @@ jobs:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           SCHEMA_RUN: ${{ github.event.workflow_run.id }}:${{ github.event.workflow_run.run_attempt }}
 
-  # The owner CLI reads this job name from the successful workflow attempt.
   receipt:
     needs: build
     name: Staged ${{ needs.build.outputs.deployment }}

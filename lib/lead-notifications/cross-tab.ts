@@ -19,7 +19,6 @@ function openChannel() {
   }
 }
 
-// Called by successful sign-in and before sign-out; never carries credentials.
 export function announceNotificationSessionChange() {
   window.dispatchEvent(new Event(sessionEvent))
   const channel = openChannel()
@@ -27,7 +26,6 @@ export function announceNotificationSessionChange() {
   channel?.close()
 }
 
-// The page owns this subscription across polling/SSE transitions.
 export function createNotificationSync(
   userId: string,
   onClear: (id: string) => void,

@@ -29,14 +29,10 @@ export function PasskeyManager() {
   const [showNameInput, setShowNameInput] = useState(false)
   const [supportsPasskeys, setSupportsPasskeys] = useState(false)
 
-  // Check browser support
   useEffect(() => {
-    // WebAuthn support is only available after the client has mounted.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setSupportsPasskeys(browserSupportsWebAuthn())
   }, [])
 
-  // Fetch passkeys
   const fetchPasskeys = useCallback(async () => {
     try {
       const res = await fetch('/api/passkey/list')
@@ -52,12 +48,9 @@ export function PasskeyManager() {
   }, [])
 
   useEffect(() => {
-    // Initial client-side resource load; fetchPasskeys owns loading state.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchPasskeys()
   }, [fetchPasskeys])
 
-  // Register a new passkey
   const handleRegister = async () => {
     if (!supportsPasskeys) {
       showErrorToast('Your browser does not support passkeys')
@@ -67,7 +60,6 @@ export function PasskeyManager() {
     setIsRegistering(true)
 
     try {
-      // Get registration options
       const optionsRes = await fetch('/api/passkey/register-options', {
         method: 'POST',
       })
@@ -78,10 +70,8 @@ export function PasskeyManager() {
 
       const options = await optionsRes.json()
 
-      // Prompt user to create passkey
       const regResponse = await startRegistration({ optionsJSON: options })
 
-      // Verify with server
       const verifyRes = await fetch('/api/passkey/register-verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -111,7 +101,6 @@ export function PasskeyManager() {
     }
   }
 
-  // Delete a passkey
   const handleDelete = async (passkeyId: string, passkeyName: string) => {
     if (!confirm(`Delete passkey "${passkeyName}"?`)) {
       return
@@ -157,7 +146,6 @@ export function PasskeyManager() {
         </div>
       </div>
 
-      {/* Passkey list */}
       <div role="status" aria-live="polite" className="space-y-2">
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading...</p>
@@ -207,7 +195,6 @@ export function PasskeyManager() {
         )}
       </div>
 
-      {/* Add passkey */}
       {showNameInput ? (
         <div className="flex items-end gap-2">
           <div className="flex-1 space-y-2">

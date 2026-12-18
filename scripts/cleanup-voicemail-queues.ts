@@ -1,13 +1,3 @@
-/**
- * Cleanup Voicemail Queues
- *
- * 1. Updates the workflow to only use Sales Queue
- * 2. Sets voicemail worker to offline
- * 3. Deletes voicemail queues and worker
- *
- * Run: npx tsx scripts/cleanup-voicemail-queues.ts
- */
-
 import twilio from 'twilio'
 import 'dotenv/config'
 
@@ -31,7 +21,6 @@ function getErrorMessage(error: unknown): string {
 async function cleanup() {
   console.log('🧹 Cleaning up voicemail queues and workers...\n')
 
-  // Step 1: Get Sales Queue SID
   const queues = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
     .taskQueues.list()
@@ -45,7 +34,6 @@ async function cleanup() {
     process.exit(1)
   }
 
-  // Step 2: Update workflow to only use Sales Queue (simple routing, no voicemail escalation)
   if (WORKFLOW_SID) {
     console.log(
       '\n📝 Updating workflow to remove voicemail queue references...',
@@ -60,7 +48,7 @@ async function cleanup() {
             targets: [
               {
                 queue: salesQueue.sid,
-                timeout: 120, // 2 minutes total timeout
+                timeout: 120,
               },
             ],
           },
@@ -85,7 +73,6 @@ async function cleanup() {
     }
   }
 
-  // Step 3: Set voicemail worker offline and delete
   const workers = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
     .workers.list()
@@ -117,7 +104,6 @@ async function cleanup() {
     }
   }
 
-  // Step 4: Delete voicemail queues
   const voicemailQueues = queues.filter((q) =>
     q.friendlyName.toLowerCase().includes('voicemail'),
   )
@@ -135,7 +121,6 @@ async function cleanup() {
     }
   }
 
-  // Step 5: Also delete any old workflows that reference voicemail
   console.log('\n📋 Checking for old workflows...')
   const workflows = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
@@ -143,7 +128,6 @@ async function cleanup() {
 
   workflows.forEach((w) => console.log(`  - ${w.friendlyName} (${w.sid})`))
 
-  // Delete any workflows other than the main one
   for (const wf of workflows) {
     if (wf.sid !== WORKFLOW_SID) {
       console.log(`\n🗑️  Deleting old workflow: ${wf.friendlyName}`)
@@ -159,7 +143,6 @@ async function cleanup() {
     }
   }
 
-  // Final status
   const remainingQueues = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
     .taskQueues.list()

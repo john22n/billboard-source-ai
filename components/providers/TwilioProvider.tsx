@@ -196,10 +196,7 @@ function getCallSnapshot(call: Call): TwilioCallSnapshot {
   let status: string | null = null
   try {
     status = call.status()
-  } catch {
-    // A destroyed SDK call can reject status access. The remaining device
-    // snapshot is still useful for diagnosing the transition.
-  }
+  } catch {}
 
   return {
     sid: truncateTelemetryValue(
@@ -618,9 +615,6 @@ export async function acceptIncomingCall(
     })
 
     const accepted = await waitForCallAcceptance(call)
-    // The remote caller can hang up while this accept is still settling. In
-    // that case the disconnect handler clears acceptingCall; do not resurrect
-    // the already-closed call as active when this promise resumes.
     if (!accepted || runtime.acceptingCall !== call) {
       reportTwilioClientEvent(runtime, 'call-accept-ended', {
         call,
@@ -684,8 +678,6 @@ export function handleIncomingCall(
 
   call.on('transportClose', () => {
     if (call.status() !== Call.State.Pending) return
-    // The SDK emits transportClose before marking a pending call closed,
-    // without emitting any of the usual terminal call events.
     queueMicrotask(() => {
       if (
         call.status() !== Call.State.Closed ||
@@ -829,8 +821,6 @@ function handleDeviceUnregistered(
     return
   }
 
-  // The SDK reconnects its transport and re-registers itself. Give it time
-  // before replacing an idle device; never register concurrently with it.
   runtime.recoveryNotBefore = Date.now() + DEVICE_RECOVERY_DELAY_MS
   update({
     twilioReady: false,
@@ -996,8 +986,6 @@ async function applyRefreshedToken(
   const credentials = await requestTwilioCredentials()
   if (!isCurrentDevice(runtime, device)) return false
 
-  // Replacement tokens cannot outlive the fixed login session. Installing
-  // one inside the warning window would immediately emit another warning.
   if (credentials.expiresAt * 1000 - Date.now() <= TOKEN_REFRESH_MS) {
     throw new LoginSessionEndingError(
       'Your login session is ending. Sign in again to restore calling.',
@@ -1407,8 +1395,6 @@ function useTwilioLifecycle(runtime: TwilioRuntime, update: UpdateState) {
   )
 
   useEffect(() => {
-    // The runtime is an intentionally mutable external Twilio SDK controller.
-    // eslint-disable-next-line react-hooks/immutability
     runtime.loggedOut = false
     void ownTwilioDevice()
     return () => disposeTwilioRuntime(runtime)
@@ -1519,8 +1505,6 @@ function useTwilioController(): TwilioContextType {
   const [state, update] = useReducer(updateTwilioState, initialState)
   const { status: workerStatus, isSessionExpired } = useWorkerStatus()
   const runtimeRef = useRef<TwilioRuntime>(createRuntime(workerStatus))
-  // The runtime has stable identity and is deliberately kept outside React state.
-  // eslint-disable-next-line react-hooks/refs
   const runtime = runtimeRef.current
 
   useEffect(() => {

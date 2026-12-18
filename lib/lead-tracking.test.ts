@@ -14,7 +14,6 @@ import { POST as reconcile } from '../app/api/nutshell/reconcile-leads/route'
 import { GET as processCron } from '../app/api/cron/process-lead-tracking/route'
 import { GET as read } from '../app/api/nutshell/lead-tracking/[id]/route'
 
-// Public tracking write/read contract against disposable PostgreSQL. No live APIs.
 const enabled = process.env.BILLBOARD_TRACKING_TEST === '1'
 let directory: string
 let pool: Pool
@@ -243,7 +242,6 @@ it.skipIf(!enabled)(
     expect(result.history).toHaveLength(4)
     expect(result.history[2].current.assigneeEmail).toBe('first@example.test')
 
-    // Same stage name/ID in a different pipeline must not count as Complete.
     lead.rev = 'other-pipeline'
     lead.stageset.id = 8
     await refreshTrackedLead(101)
@@ -251,7 +249,6 @@ it.skipIf(!enabled)(
       false,
     )
 
-    // Invalid API responses must never turn a known opportunity into an open lead.
     fetcher.mockResolvedValueOnce(
       Response.json({ error: { message: 'Unavailable' } }),
     )
@@ -606,7 +603,6 @@ it.skipIf(!enabled)(
     await observe(2, '2026-01-01T23:59:59Z', 10, 19, '1.20')
     await observe(3, deadline, 10, 19)
     await observe(4, deadline, 11, 18)
-    // Retain the deadline observation even after the next refresh replaces state.
     await observe(6, deadline, 10, 18, '10', 'CAD')
     await observe(6, '2026-01-02T00:00:01Z', 10, 19, '0', 'CAD')
     expect(await report('2026-01-02T00:00:01Z')).toMatchObject([
@@ -790,7 +786,6 @@ it.skipIf(!enabled)(
       triggerEventAt: '2026-12-02T12:00:00.000Z',
     })
 
-    // Reopening with no delivered webhook is recovered by reconciliation.
     lead.rev = 'reopened'
     lead.status = 0
     await reconcile(reconciliation())
@@ -799,7 +794,6 @@ it.skipIf(!enabled)(
       'open',
     )
     expect((await (await history()).json()).history).toHaveLength(4)
-    // Replayed webhook after reopening cannot replay its embedded old state.
     await webhook(event())
     await processCron(retry())
     expect((await (await history()).json()).history).toHaveLength(4)
@@ -812,7 +806,6 @@ it.skipIf(!enabled)(
     await pool.query(
       'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) SELECT id, now() FROM generate_series(601,606) id',
     )
-    // The sixth lead must still refresh on the same night.
     await pool.query(
       'TRUNCATE lead_tracking_history, lead_tracking_inbox, lead_tracking_state',
     )

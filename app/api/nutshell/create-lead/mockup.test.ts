@@ -151,7 +151,6 @@ it('uploads both formats; a failed poster retries only that file on the original
   const callsBeforeRetry = vi.mocked(fetch).mock.calls.length
   expect((await retry(request(73))).status).toBe(400)
   expect((await retry(request(42, ''))).status).toBe(400)
-  // Even a valid independently signed image cannot replace the submitted pair.
   expect(
     (
       await retry(

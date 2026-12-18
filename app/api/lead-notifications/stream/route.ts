@@ -1,4 +1,3 @@
-// Preview-only, page-owned delivery. Every connection starts silently.
 import { cookies } from 'next/headers'
 import { setTimeout as delay } from 'node:timers/promises'
 import { verifyJWT } from '@/lib/auth'
@@ -56,7 +55,6 @@ function openStream(request: Request, session: StreamSession) {
       try {
         await sendSnapshots(controller, session, lifetime.signal)
       } catch {
-        // Closing forces a silent baseline; no error details cross this stream.
       } finally {
         request.signal.removeEventListener('abort', abort)
         if (!lifetime.signal.aborted) controller.close()

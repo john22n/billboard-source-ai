@@ -3,7 +3,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { parse } from 'dotenv'
 import { baseUrl, databaseUrl, jwtSecret } from './tests/end-to-end/environment'
 
-// Do not inherit live service credentials from the shell or Next's env files.
 const envKeys = new Set(Object.keys(process.env))
 for (const file of [
   '.env',
@@ -48,12 +47,10 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  // Suites share one disposable database, including schema-failure scenarios.
   workers: 1,
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: baseUrl,
-    // Most suites use an existing permission decision; onboarding tests mock it.
     permissions: ['notifications'],
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',

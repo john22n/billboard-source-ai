@@ -31,7 +31,6 @@ export function SignupForm({
     initalState,
   )
 
-  // Call onSuccess when signup is successful
   useEffect(() => {
     if (state?.success && onSuccess) {
       onSuccess()

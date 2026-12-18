@@ -56,9 +56,7 @@ export function persistIssueReport(
       ISSUE_REPORT_RESULT_STORAGE_KEY,
       JSON.stringify(persisted),
     )
-  } catch {
-    // The current result remains visible when browser storage is unavailable.
-  }
+  } catch {}
 }
 
 export function clearPersistedIssueReport() {
@@ -66,9 +64,7 @@ export function clearPersistedIssueReport() {
 
   try {
     window.sessionStorage.removeItem(ISSUE_REPORT_RESULT_STORAGE_KEY)
-  } catch {
-    // The reset event still clears any mounted issue page state.
-  }
+  } catch {}
 
   window.dispatchEvent(new Event(ISSUE_REPORT_RESULT_CLEARED_EVENT))
 }

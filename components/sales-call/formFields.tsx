@@ -12,38 +12,28 @@ import {
 
 type FormFieldKey = keyof BillboardFormData
 
-// ============================================================================
-// HELPER: Get input styling based on value (SAFE - handles all types)
-// ============================================================================
-
-const getInputClass = (value: unknown, baseClass: string = '') => {
-  // Safely check if value is a non-empty string, array, or truthy value
-  let hasValue = false
+const getFieldCompletionClass = (value: unknown, baseClass: string = '') => {
+  let isFieldFilled = false
 
   if (value === null || value === undefined) {
-    hasValue = false
+    isFieldFilled = false
   } else if (typeof value === 'string') {
-    hasValue = value.trim() !== ''
+    isFieldFilled = value.trim() !== ''
   } else if (Array.isArray(value)) {
-    hasValue = value.length > 0
+    isFieldFilled = value.length > 0
   } else if (typeof value === 'boolean') {
-    hasValue = true // booleans are considered "filled"
+    isFieldFilled = true
   } else {
-    hasValue = Boolean(value)
+    isFieldFilled = Boolean(value)
   }
 
-  if (hasValue) {
+  if (isFieldFilled) {
     return `${baseClass} bg-green-50 border-green-500 focus:border-green-600 focus:ring-green-500`
   }
   return `${baseClass} bg-red-100`
 }
 
-// ============================================================================
-// HELPER: Get input styling for full name (requires first AND last name)
-// ============================================================================
-
-const getFullNameInputClass = (value: unknown, baseClass: string = '') => {
-  // Only process if value is a string
+const getFullNameCompletionClass = (value: unknown, baseClass: string = '') => {
   if (typeof value === 'string' && value.trim() !== '') {
     const nameParts = value
       .trim()
@@ -56,10 +46,6 @@ const getFullNameInputClass = (value: unknown, baseClass: string = '') => {
   }
   return `${baseClass} bg-red-100`
 }
-
-// ============================================================================
-// FIELD INPUT - Subscribes to ONE field only
-// ============================================================================
 
 interface FieldInputProps {
   field: FormFieldKey
@@ -83,7 +69,6 @@ export const FieldInput = memo(function FieldInput({
     console.log(`🔄 Re-render: FieldInput[${field}]`)
   }
 
-  // Convert to string for display
   let value: string | null
   if (typeof rawValue === 'boolean') {
     value = rawValue ? 'Yes' : 'No'
@@ -100,9 +85,8 @@ export const FieldInput = memo(function FieldInput({
     [field, updateField],
   )
 
-  let inputClass = getInputClass(value, baseClassName)
+  let inputClass = getFieldCompletionClass(value, baseClassName)
 
-  // Add validation error styling (red ring) if field is empty and has error
   if (hasValidationError && (!value || value.trim() === '')) {
     inputClass +=
       ' ring-2 ring-red-500 ring-offset-1 border-red-500 animate-pulse'
@@ -118,10 +102,6 @@ export const FieldInput = memo(function FieldInput({
     />
   )
 })
-
-// ============================================================================
-// FIRST NAME INPUT - For INTRO section, shows/edits only first name
-// ============================================================================
 
 interface FirstNameInputProps {
   className?: string
@@ -154,7 +134,7 @@ export const FirstNameInput = memo(function FirstNameInput({
     [fullName, updateField],
   )
 
-  const inputClass = getInputClass(firstName, baseClassName)
+  const inputClass = getFieldCompletionClass(firstName, baseClassName)
 
   return (
     <Input
@@ -165,10 +145,6 @@ export const FirstNameInput = memo(function FirstNameInput({
     />
   )
 })
-
-// ============================================================================
-// FIELD TEXTAREA - Subscribes to ONE field only
-// ============================================================================
 
 interface FieldTextareaProps {
   field: FormFieldKey
@@ -191,7 +167,7 @@ export const FieldTextarea = memo(function FieldTextarea({
     [field, updateField],
   )
 
-  const inputClass = getInputClass(value, baseClassName)
+  const inputClass = getFieldCompletionClass(value, baseClassName)
 
   return (
     <Textarea
@@ -202,10 +178,6 @@ export const FieldTextarea = memo(function FieldTextarea({
     />
   )
 })
-
-// ============================================================================
-// PHONE INPUT - Special handling for Twilio pre-fill and verification
-// ============================================================================
 
 export const PhoneInput = memo(function PhoneInput({
   className = '',
@@ -233,7 +205,6 @@ export const PhoneInput = memo(function PhoneInput({
     [updateField, setTwilioPhonePreFilled, setPhoneVerified],
   )
 
-  // Safely convert phone to string
   const phoneStr = typeof phone === 'string' ? phone : ''
   const hasPhone = phoneStr.trim() !== ''
 
@@ -257,7 +228,6 @@ export const PhoneInput = memo(function PhoneInput({
     }
   }
 
-  // Add validation error styling if empty and has error
   if (hasValidationError && !hasPhone) {
     colorClass +=
       ' ring-2 ring-red-500 ring-offset-1 border-red-500 animate-pulse'
@@ -280,10 +250,6 @@ export const PhoneInput = memo(function PhoneInput({
     </div>
   )
 })
-
-// ============================================================================
-// CONTACT FIELD INPUT - For additional contacts
-// ============================================================================
 
 interface ContactFieldInputProps {
   contactIndex: number
@@ -329,10 +295,9 @@ export const ContactFieldInput = memo(function ContactFieldInput({
     'h-9 sm:h-10 text-xs sm:text-sm border-2 border-black rounded transition-colors'
   let inputClass =
     field === 'name'
-      ? getFullNameInputClass(value, baseClassName)
-      : getInputClass(value, baseClassName)
+      ? getFullNameCompletionClass(value, baseClassName)
+      : getFieldCompletionClass(value, baseClassName)
 
-  // Add validation error styling if empty and has error
   if (hasValidationError && (!value || value.trim() === '')) {
     inputClass +=
       ' ring-2 ring-red-500 ring-offset-1 border-red-500 animate-pulse'
@@ -347,10 +312,6 @@ export const ContactFieldInput = memo(function ContactFieldInput({
     />
   )
 })
-
-// ============================================================================
-// MARKET FIELD INPUT - For market location fields
-// ============================================================================
 
 interface MarketFieldInputProps {
   marketIndex: number
@@ -383,7 +344,7 @@ export const MarketFieldInput = memo(function MarketFieldInput({
     [marketIndex, field, updateMarketField],
   )
 
-  const inputClass = getInputClass(
+  const inputClass = getFieldCompletionClass(
     value,
     'h-9 sm:h-10 text-xs sm:text-sm border-2 border-black rounded transition-colors',
   )
@@ -398,10 +359,6 @@ export const MarketFieldInput = memo(function MarketFieldInput({
     />
   )
 })
-
-// ============================================================================
-// MARKET FIELD TEXTAREA - For target area
-// ============================================================================
 
 interface MarketFieldTextareaProps {
   marketIndex: number
@@ -430,7 +387,7 @@ export const MarketFieldTextarea = memo(function MarketFieldTextarea({
     [marketIndex, updateMarketField],
   )
 
-  const inputClass = getInputClass(
+  const inputClass = getFieldCompletionClass(
     value,
     'text-xs sm:text-sm resize-none border-2 border-black rounded transition-colors',
   )
@@ -444,10 +401,6 @@ export const MarketFieldTextarea = memo(function MarketFieldTextarea({
     />
   )
 })
-
-// ============================================================================
-// BUTTON GROUP - For single-select buttons (Lead Type, Board Type, Decision Maker)
-// ============================================================================
 
 interface ButtonOption {
   value: string
@@ -505,10 +458,6 @@ export const ButtonGroup = memo(function ButtonGroup({
     </div>
   )
 })
-
-// ============================================================================
-// MULTI-SELECT BUTTON GROUP - For Duration and Send Over
-// ============================================================================
 
 interface MultiSelectButtonGroupProps {
   options: ButtonOption[]
@@ -597,10 +546,6 @@ export const MultiSelectButtonGroup = memo(function MultiSelectButtonGroup({
   )
 })
 
-// ============================================================================
-// DECISION MAKER BUTTON GROUP - For contacts
-// ============================================================================
-
 interface DecisionMakerButtonGroupProps {
   contactIndex: number
   className?: string
@@ -666,10 +611,6 @@ export const DecisionMakerButtonGroup = memo(function DecisionMakerButtonGroup({
   )
 })
 
-// ============================================================================
-// BOARD TYPE BUTTON GROUP - For markets
-// ============================================================================
-
 interface BoardTypeButtonGroupProps {
   marketIndex: number
   className?: string
@@ -731,10 +672,6 @@ export const BoardTypeButtonGroup = memo(function BoardTypeButtonGroup({
     </div>
   )
 })
-
-// ============================================================================
-// DURATION BUTTON GROUP - For markets (multi-select)
-// ============================================================================
 
 interface DurationButtonGroupProps {
   marketIndex: number
@@ -834,10 +771,6 @@ export const DurationButtonGroup = memo(function DurationButtonGroup({
   )
 })
 
-// ============================================================================
-// SEND OVER BUTTON GROUP - For contacts (multi-select)
-// ============================================================================
-
 interface SendOverButtonGroupProps {
   contactIndex: number
   className?: string
@@ -923,10 +856,6 @@ export const SendOverButtonGroup = memo(function SendOverButtonGroup({
   )
 })
 
-// ============================================================================
-// LEAD TYPE BUTTON GROUP
-// ============================================================================
-
 export const LeadTypeButtonGroup = memo(function LeadTypeButtonGroup({
   className = '',
 }: {
@@ -976,10 +905,6 @@ export const LeadTypeButtonGroup = memo(function LeadTypeButtonGroup({
   )
 })
 
-// ============================================================================
-// BALLPARK INPUT
-// ============================================================================
-
 export const BallparkInput = memo(function BallparkInput({
   className = '',
 }: {
@@ -995,7 +920,7 @@ export const BallparkInput = memo(function BallparkInput({
     [setBallpark],
   )
 
-  const inputClass = getInputClass(
+  const inputClass = getFieldCompletionClass(
     ballpark,
     'h-9 sm:h-10 flex-1 sm:w-32 md:w-40 xl:w-64 text-xs sm:text-sm border-2 border-black rounded transition-colors',
   )

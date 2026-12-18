@@ -28,14 +28,12 @@ export async function unauthenticatedRateLimitIdentities(
   }
 }
 
-/** Atomically consumes one request from a fixed-window bucket. */
 export async function rateLimit(
   scope: string,
   identity: string,
   limit: number,
   windowSeconds: number,
 ): Promise<RateLimitResult> {
-  // Scope is source-controlled and identity is either a user id or SHA-256.
   const key = `${scope}:${identity}`.slice(0, 160)
   const db = await getDb()
   const result = await db.execute(sql`

@@ -87,7 +87,6 @@ export async function deleteUsersByIds(ids: string[]) {
 
 const APP_METRICS_ID = 1
 
-// Total inbound calls to the Main Routing Number (Admin Panel header).
 export async function getMainCallsTotal(): Promise<number> {
   const db = await getDb()
   const rows = await db
@@ -98,7 +97,6 @@ export async function getMainCallsTotal(): Promise<number> {
   return rows[0]?.total ?? 0
 }
 
-// Increment the Main-Number total by one (atomic upsert on the singleton row).
 export async function incrementMainCallsTotal(): Promise<void> {
   const db = await getDb()
   await db
@@ -110,8 +108,6 @@ export async function incrementMainCallsTotal(): Promise<void> {
     })
 }
 
-// Reset every Sales Rep's Call Attempt Totals (Missed/Rejected/Accepted) to
-// 0/0/0, clear idempotency guards, and zero the Main-Number total.
 export async function resetAllCallCounts(): Promise<void> {
   const db = await getDb()
   await db.update(user).set({
@@ -435,7 +431,6 @@ export async function promoteToAdmin(email: string) {
 
   return result[0] || null
 }
-// ===================== Nutshell Lead Tracking =====================
 
 type UpsertNutshellLeadInput = {
   nutshellLeadId: number
@@ -474,8 +469,6 @@ function buildLeadConflictSet(lead: UpsertNutshellLeadInput, now: Date) {
     closedAt: lead.closedAt ?? undefined,
     platformCreatedAt: lead.platformCreatedAt,
     noteDelivery: lead.noteDelivery,
-    // Sync may insert the cache row before newLead's creation record arrives.
-    // Fill missing ownership/intent atomically, without resetting progress.
     ...platformFields,
     syncedAt: now,
   }
@@ -516,8 +509,6 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
     .onConflictDoUpdate({
       target: nutshellLeads.nutshellLeadId,
       set: buildLeadConflictSet(lead, now),
-      // Only the first confirmed creation may write a snapshot. A concurrent
-      // retry waits on this row and returns nothing once provenance is set.
       setWhere: lead.platformCreatedAt
         ? isNull(nutshellLeads.platformCreatedAt)
         : undefined,
@@ -525,8 +516,6 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
     .returning()
   if (!lead.platformCreatedAt) return (await upsert)[0]
 
-  // One statement even on Neon HTTP. A conflicting UUID or failed child
-  // constraint aborts the lead write, including promotion of a synced row.
   const requests = JSON.stringify(lead.inquiries ?? [])
   const created = db.$with('created').as(upsert)
   const saved = db.$with('saved', {}).as(sql`
@@ -538,8 +527,6 @@ export async function upsertNutshellLead(lead: UpsertNutshellLeadInput) {
   const [result] = await db.with(created, saved).select().from(created)
   if (result) return result
 
-  // A replay is read-only. Use a fresh snapshot so a concurrent winner is
-  // visible, and compare complete JSONB values independent of request order.
   const [original] = await db
     .select()
     .from(nutshellLeads)
@@ -623,7 +610,6 @@ export async function finishLeadNoteRetry(
 export async function getNutshellLeadStats() {
   const db = await getDb()
   const leads = await db
-    // Never send stored call transcripts to the admin summary client.
     .select({
       id: nutshellLeads.id,
       nutshellLeadId: nutshellLeads.nutshellLeadId,
@@ -660,39 +646,3 @@ export async function getNutshellLeadStats() {
     totalWonValue,
   }
 }
-
-/*
-// Fetcher functions for React Query
-export async function getIssue(id: number) {
-  try {
-    await mockDelay(700)
-    const result = await db.query.issues.findFirst({
-      where: eq(issues.id, id),
-      with: {
-        user: true,
-      },
-    })
-    return result
-  } catch (error) {
-    console.error(`Error fetching issue ${id}:`, error)
-    throw new Error('Failed to fetch issue')
-  }
-}
-
-export async function getIssues() {
-  'use cache'
-  cacheTag('issues')
-  try {
-    await mockDelay(700)
-    const result = await db.query.issues.findMany({
-      with: {
-        user: true,
-      },
-      orderBy: (issues, { desc }) => [desc(issues.createdAt)],
-    })
-    return result
-  } catch (error) {
-    console.error('Error fetching issues:', error)
-    throw new Error('Failed to fetch issues')
-  }
-} */

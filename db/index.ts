@@ -47,7 +47,6 @@ async function createDatabase() {
 let current: ReturnType<typeof createDatabase> | undefined
 const shutdowns = new Set<Promise<void>>()
 
-/** Initialize inside the request, sharing one pool across concurrent callers. */
 export function getDb() {
   if (!current) {
     const pending = createDatabase().catch((error) => {
@@ -65,7 +64,6 @@ export function getDb() {
   })
 }
 
-/** Evidence capture needs session locks, unavailable on the Neon HTTP driver. */
 export async function getPgPool(): Promise<Pool> {
   await getDb()
   const pending = current
@@ -77,7 +75,6 @@ export async function getPgPool(): Promise<Pool> {
   return database.pool
 }
 
-/** Operator/test shutdown; the next request can initialize a fresh pool. */
 export async function closeDb() {
   const pending = current
   current = undefined

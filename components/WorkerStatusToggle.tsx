@@ -45,9 +45,7 @@ export function WorkerStatusToggle({ className }: WorkerStatusToggleProps) {
         await Notification.requestPermission()
       }
       await updateStatus(value as WorkerActivity)
-    } catch {
-      // Error handled in hook
-    }
+    } catch {}
   }
 
   return (

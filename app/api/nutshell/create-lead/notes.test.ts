@@ -597,7 +597,6 @@ test.each([false, true])(
     })
     expect(source.text).toContain(sampleTranscript)
     expect(evidence.emails).toEqual([])
-    // A later ordinary sync must not remove ownership or reset completed capture.
     await upsertNutshellLead({ nutshellLeadId: 42, status: 1 })
     const recovery = await recover(
       new Request('http://localhost/api/nutshell/recover-note', {
@@ -774,7 +773,6 @@ test('reports a rejected transcript note separately from successful lead creatio
       text: expect.stringContaining('--- CALL TRANSCRIPT ---'),
     },
   })
-  // The returned new lead is eligible even when its note delivery needs recovery.
   const capture = createAttachmentCapture({
     pool,
     accountId: 'synthetic-account',
@@ -928,7 +926,6 @@ test('returns 409 and does not schedule capture when note_delivery changes concu
     vi.fn(async (_url: string, init?: RequestInit) => {
       const { method } = JSON.parse(String(init?.body))
       expect(method).toBe('getLead')
-      // Simulate a concurrent non-verified write winning before finishLeadNoteRetry runs.
       await pool.query(
         `UPDATE nutshell_leads SET note_delivery = $1::jsonb WHERE nutshell_lead_id = 42`,
         [

@@ -336,9 +336,6 @@ it('does not start a signing-key retry when backoff crosses the refresh deadline
 it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
   'refreshes expired credentials after idle and recovers from a %s failure without returning stale credentials',
   async (failurePoint) => {
-    // Keep Google's real credential cache, expiry checks, exchange and
-    // impersonation logic. Only the identity provider and HTTP boundary are fake;
-    // this does not exercise a live Cloud SQL socket or a Vercel runtime token.
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-12-03T00:00:00Z'))
     const { getDb } = await import(entryPath)
@@ -356,8 +353,6 @@ it.each(['subject', 'verification', 'exchange', 'impersonation'] as const)(
         throw new Error('invalid token signature')
       return { payload: claims }
     })
-    // Both STS and IAM clients use this public HTTP transport prototype. Reject
-    // every unexpected URL so no credentials or requests can leave the test.
     vi.spyOn(
       Object.getPrototypeOf(auth.transporter),
       'request',
@@ -560,7 +555,6 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
           '-l',
           resolve(directory, 'server.log'),
           '-o',
-          // CI checkout paths can exceed PostgreSQL's Unix-socket path limit.
           `-h 127.0.0.1 -p ${port} -k ''`,
           '-w',
           'start',
@@ -602,7 +596,6 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         ALTER DEFAULT PRIVILEGES FOR ROLE schema_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO billboard_app_dev;
         ALTER DEFAULT PRIVILEGES FOR ROLE schema_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO billboard_app_dev;
       `)
-      // Only Google's transport is replaced; pg, Drizzle and SQL grants are real.
       external.getOptions.mockResolvedValue({
         host: '127.0.0.1',
         port,
@@ -628,8 +621,6 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       const { rateLimit } = await import('../lib/rate-limit')
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(true)
       expect((await rateLimit('test', 'caller', 1, 60)).allowed).toBe(false)
-      // A failed connection handshake must not restart this healthy request or
-      // replay the rate-limit write. Use the real pg pool and disposable server.
       const healthy = await db.$client.connect()
       try {
         external.getReadyOptions.mockRejectedValueOnce(
@@ -674,8 +665,6 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       } finally {
         healthy.release()
       }
-      // PostgreSQL sequences survive rollback. A retry of a dispatched command
-      // would consume a second value even though the original result was lost.
       await admin.query(`
         CREATE SEQUENCE write_attempts;
         GRANT USAGE, SELECT ON SEQUENCE write_attempts TO billboard_app_dev;
@@ -734,8 +723,6 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         },
       )
       expect(JSON.parse(smoke)).toEqual({ connected: true })
-      // Even a reachable loopback override must be rejected, so the failure
-      // cannot be explained by a remote host being unreachable.
       expect(() =>
         execFileSync(
           process.execPath,

@@ -1,11 +1,8 @@
 import type { LeadSentiment } from './sales-call'
 
-// Existing wire values describe intent, not sentiment or advertiser type.
 export type LeadIntent = LeadSentiment
 
-/** Call-intake values, including unreviewed extraction; not a CRM record. */
 export interface CallIntakeLead {
-  // Legacy wire name preserved for extraction and persisted form compatibility.
   leadType: LeadIntent | null
 
   typeName?: string | null

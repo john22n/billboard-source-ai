@@ -9,8 +9,6 @@ for (const path of ['/', '/login']) {
     page,
   }) => {
     await page.route('https://prod.spline.design/**', (route) => route.abort())
-    // Spline rethrows asynchronous load failures during render. Wait for React
-    // to handle that failure before checking that the form survived it.
     const sceneError = page.waitForEvent('console', {
       predicate: (message) =>
         message.type() === 'error' &&
@@ -114,7 +112,6 @@ test('password login recovers after database failure, survives reload, and ends 
       'INSERT INTO "User" (id, email, password, role) VALUES ($1, $2, $3, $4)',
       ['e2e-password-login', email, await hash(password, 10), 'user'],
     )
-    // Password authentication is real; automatic passkey enrollment is separate.
     await page.route('**/api/passkey/register-options', (route) =>
       route.fulfill({ status: 403, json: { error: 'Not part of this test' } }),
     )
@@ -133,8 +130,6 @@ test('password login recovers after database failure, survives reload, and ends 
       (await context.cookies()).find((cookie) => cookie.name === 'auth_token'),
     ).toBeUndefined()
 
-    // Break only this disposable database, through the same rate-limit SQL
-    // reached before password verification. Never fake the login response.
     await pool.query(
       'ALTER TABLE rate_limit_buckets RENAME TO unavailable_rate_limit_buckets',
     )
@@ -156,7 +151,6 @@ test('password login recovers after database failure, survives reload, and ends 
     }
 
     await page.getByRole('button', { name: 'Login', exact: true }).click()
-    // The first authenticated request compiles the dashboard on the dev server.
     await expect(page).toHaveURL(/\/dashboard$/, { timeout: 60_000 })
     await expect(
       page.getByRole('tablist', { name: 'Form views' }),
@@ -187,8 +181,6 @@ test('password login recovers after database failure, survives reload, and ends 
       page.getByRole('tablist', { name: 'Form views' }),
     ).toBeVisible()
 
-    // A verified login must not become Unauthorized when its account lookup
-    // fails. Break only the disposable database, then reuse the same cookie.
     await pool.query(
       'ALTER TABLE "User" RENAME COLUMN email TO unavailable_email',
     )

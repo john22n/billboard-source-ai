@@ -147,7 +147,6 @@ it('sends crop pixels through the real AI SDK without deprecation warnings', asy
 })
 
 it('returns a 2304×672 bulletin using the AI-selected off-center crop without stretching', async () => {
-  // Asymmetric markers: centering, reversing the offset or resizing loses them.
   const source = await sharp(
     Buffer.from(`<svg width="2304" height="768">
     <rect width="2304" height="768" fill="white"/>
@@ -250,7 +249,6 @@ it.each([
   async (format, shift, exceedsBudget) => {
     const width = format === 'bulletin' ? 2304 : 2496
     const height = format === 'bulletin' ? 768 : 1152
-    // Deterministic high-frequency texture: requires recompression, not just a size check.
     let seed = 17
     const pixels = Buffer.alloc(width * height * 3)
     for (let index = 0; index < pixels.length; index++) {

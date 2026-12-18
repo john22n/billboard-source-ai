@@ -3,7 +3,6 @@ import { getDb } from '@/db'
 import { artWizardSettings } from '@/db/schema'
 import { defaultImagePrompts, type ImagePrompts } from './instructions'
 
-/** Current bundled default. Saved custom prompts change only through admin actions. */
 export const defaultSystemPrompt = `You are the Billboard Source Mockup Wizard.
 
 Your job is to help me create one clean, professional advertising design for an advertiser, presented in the supplied Billboard Source bulletin and poster mockup templates.
@@ -185,7 +184,6 @@ export async function saveSystemPrompt(prompt: string) {
     })
 }
 
-/** Reset only intake, preserving independently edited image instructions. */
 export async function resetSystemPrompt() {
   await saveSystemPrompt(defaultSystemPrompt)
 }

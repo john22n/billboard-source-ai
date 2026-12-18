@@ -1,4 +1,3 @@
-// Provider messages and request bodies can contain caller data or transcripts.
 export function providerErrorDetails(error: unknown) {
   if (!error || typeof error !== 'object') return { errorName: 'Unknown' }
   const status =

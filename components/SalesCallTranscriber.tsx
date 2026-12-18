@@ -213,7 +213,6 @@ function StatusIndicators({
   )
 }
 
-// Dynamic imports for heavy map components
 const GoogleMapPanel = dynamic(
   () =>
     import('@/components/sales-call/GoogleMapPanel').then(
@@ -649,7 +648,6 @@ function useProposalNavigation() {
   })
   const handleCreateTypical = useCallback(
     (url: string) => {
-      // Reload even when the URL is unchanged: GPP's session has new boards.
       setProposal((previous) => ({ url, revision: previous.revision + 1 }))
       setActiveTab('proposal')
     },
@@ -670,8 +668,6 @@ function TabbedBody(props: TabbedBodyProps) {
     {},
   )
   const activeView = activeTab === 'form' ? `form:${sidePanel}` : activeTab
-  // Hidden frames must not start competing GPP login redirects. Once visited,
-  // keep them mounted so switching tabs preserves drafts and map selections.
   if (!openedViews[activeView]) {
     setOpenedViews({ ...openedViews, [activeView]: true })
   }
@@ -920,8 +916,6 @@ function useCallerPhone(incomingCall: TwilioState['incomingCall']) {
     const from =
       customFrom || incomingCall?.parameters?.From || routedFrom || ''
     if (!from) return
-    // The Twilio call object is external state; preserve the last captured number.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setCallerPhone(from)
   }, [incomingCall, routedFrom])
 
@@ -955,7 +949,6 @@ function useCallLifecycle(
       stopTranscription()
       resetStatus()
 
-      // A deferred session logout owns the final offline status update.
       if (isAutoLogoutDue(sessionIssuedAt)) return
 
       fetch('/api/taskrouter/worker-status', {

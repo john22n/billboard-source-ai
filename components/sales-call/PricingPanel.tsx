@@ -25,7 +25,6 @@ export function PricingPanel() {
   const replaceInquiry = useFormStore((s) => s.replaceInquiry)
   const [activeTab, setActiveTab] = useState<'estimate' | 'details'>('estimate')
 
-  // ✅ Collapsible state for mobile - starts collapsed
   const [isCollapsed, setIsCollapsed] = useState(true)
 
   const currentLocation = inquiry ? pricingLocation(inquiry) : ''
@@ -62,7 +61,6 @@ export function PricingPanel() {
     return () => clearTimeout(timer)
   }, [inquiry, currentLocation, replaceInquiry])
 
-  // Parse functions
   const parseContextForDetails = (context: string) => {
     if (!context) return []
     const results: { label: string; value: string }[] = []
@@ -96,7 +94,6 @@ export function PricingPanel() {
     const range = pricing.ranges[0].text
     const market = currentLocation
 
-    // PRIORITY 1: BLUE - has BOTH Average Daily Views AND 4-Week Range
     if (inquiry.views && pricing.source === 'four_week') {
       cards.push({
         market,
@@ -107,9 +104,7 @@ export function PricingPanel() {
         subtitleData: range,
         note: '*Rates vary by location.',
       })
-    }
-    // PRIORITY 2: GREEN - has 4-Week Range only (no avg views)
-    else if (pricing.source === 'four_week') {
+    } else if (pricing.source === 'four_week') {
       cards.push({
         market,
         type: 'four-week-only',
@@ -117,9 +112,7 @@ export function PricingPanel() {
         data: [range],
         note: '*Rates vary by location.',
       })
-    }
-    // PRIORITY 3: PURPLE - has Market Range
-    else if (pricing.source === 'market') {
+    } else if (pricing.source === 'market') {
       cards.push({
         market,
         type: 'market-range',
@@ -128,9 +121,7 @@ export function PricingPanel() {
         subtitle: pricing.market?.split(',')[0].trim(),
         note: '*This is the known range for the greater market. Check map for city specifc intel.',
       })
-    }
-    // PRIORITY 4: BLACK - has General Pricing with market size tiers
-    else {
+    } else {
       cards.push({
         market,
         type: 'general-range',
@@ -167,7 +158,6 @@ export function PricingPanel() {
 
   const isLoadingData = inquiry?.status === 'pending'
 
-  // Get a preview of the pricing for collapsed state
   const getPricingPreview = () => {
     if (isLoadingData) return 'Loading...'
     if (pricingCards.length > 0) {
@@ -189,7 +179,6 @@ export function PricingPanel() {
       xl:min-h-0 overflow-visible xl:overflow-hidden
     `}
     >
-      {/* Mobile Collapsible Header - Only shows on mobile/tablet */}
       <button
         onClick={() => setIsCollapsed(!isCollapsed)}
         className="xl:hidden flex items-center justify-between w-full py-3 px-4 bg-gradient-to-r from-orange-500 to-indigo-600 text-white rounded-lg shadow-md active:scale-[0.98] transition-transform"
@@ -215,7 +204,6 @@ export function PricingPanel() {
         </div>
       </button>
 
-      {/* Content Container - Hidden when collapsed on mobile, always visible on xl+ */}
       <div
         className={`
         bg-white rounded-xl p-3 sm:p-4 flex flex-col min-h-0 overflow-hidden
@@ -223,7 +211,6 @@ export function PricingPanel() {
         xl:rounded-xl
       `}
       >
-        {/* Header Tabs */}
         <div className="flex mb-3 flex-shrink-0 justify-center">
           <button
             onClick={() => setActiveTab('estimate')}
@@ -247,7 +234,6 @@ export function PricingPanel() {
           </button>
         </div>
 
-        {/* Content Area */}
         <div className="flex-1 overflow-y-auto min-h-0 space-y-3 sm:space-y-4">
           {activeTab === 'estimate' && (
             <>

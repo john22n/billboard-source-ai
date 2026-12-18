@@ -1,14 +1,3 @@
-/**
- * TaskRouter Setup Script
- *
- * Provisions TaskRouter workspace, activities, queues, and workflow
- * for inbound call routing with:
- * - Main number → random reps (20s → next rep → voicemail)
- * - Direct numbers → specific rep → voicemail
- *
- * Safe to rerun: deletes old workspace with same name, waits between API calls to prevent rate limits.
- */
-
 import twilio from 'twilio'
 
 const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
@@ -23,10 +12,6 @@ if (!ACCOUNT_SID || !AUTH_TOKEN) {
 const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
 const MAIN_ROUTING_NUMBER = '+18338547126'
 
-/**
- * Direct phone numbers (one per user)
- * These must match the worker.phoneNumber attribute
- */
 const DIRECT_NUMBERS = [
   '+12625876034',
   '+14177390805',
@@ -40,7 +25,6 @@ const DIRECT_NUMBERS = [
   '+17123773679',
 ]
 
-/** Simple sleep helper */
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function setupTaskRouter() {
@@ -50,7 +34,6 @@ async function setupTaskRouter() {
 
   const workspaceFriendlyName = 'Billboard Source Sales'
 
-  // Check for existing workspace
   console.log('🔍 Checking for existing workspace...')
   const existingWorkspaces = await client.taskrouter.v1.workspaces.list({
     friendlyName: workspaceFriendlyName,
@@ -58,10 +41,9 @@ async function setupTaskRouter() {
   if (existingWorkspaces.length > 0) {
     console.log(`🗑 Deleting existing workspace: ${existingWorkspaces[0].sid}`)
     await client.taskrouter.v1.workspaces(existingWorkspaces[0].sid).remove()
-    await sleep(2000) // wait 2s to avoid rate limits
+    await sleep(2000)
   }
 
-  // Create workspace
   console.log('📦 Creating workspace...')
   const workspace = await client.taskrouter.v1.workspaces.create({
     friendlyName: workspaceFriendlyName,
@@ -73,9 +55,6 @@ async function setupTaskRouter() {
   console.log(`✅ Created workspace: ${workspaceSid}`)
   await sleep(1000)
 
-  /** ------------------------------------------------------------------ */
-  /** 1️⃣ Activities                                                     */
-  /** ------------------------------------------------------------------ */
   console.log('\n📌 Creating/Checking activities...')
 
   async function findOrCreateActivity(name: string, available: boolean) {
@@ -94,9 +73,6 @@ async function setupTaskRouter() {
   const unavailable = await findOrCreateActivity('Unavailable', false)
   const offline = await findOrCreateActivity('Offline', false)
 
-  /** ------------------------------------------------------------------ */
-  /** 2️⃣ Queues                                                         */
-  /** ------------------------------------------------------------------ */
   console.log('\n📌 Creating/Checking queues...')
 
   async function findOrCreateQueue(
@@ -147,9 +123,6 @@ async function setupTaskRouter() {
     unavailable.sid,
   )
 
-  /** ------------------------------------------------------------------ */
-  /** 2.5️⃣ Voicemail Worker                                              */
-  /** ------------------------------------------------------------------ */
   console.log('\n👤 Creating voicemail worker...')
 
   const voicemailWorkerAttrs = {
@@ -158,7 +131,6 @@ async function setupTaskRouter() {
     contact_uri: 'client:voicemail',
   }
 
-  // Check if voicemail worker exists
   const existingWorkers = await client.taskrouter.v1
     .workspaces(workspaceSid)
     .workers.list({ friendlyName: 'Voicemail Worker' })
@@ -179,25 +151,20 @@ async function setupTaskRouter() {
   }
   await sleep(500)
 
-  /** ------------------------------------------------------------------ */
-  /** 3️⃣ Workflow                                                       */
-  /** ------------------------------------------------------------------ */
   console.log('\n🧠 Creating workflow...')
 
   const workflowConfig = {
     task_routing: {
       filters: [
-        // Direct numbers - try direct rep first, then fallback to any available rep
         ...DIRECT_NUMBERS.map((num) => ({
           filter_friendly_name: `Direct ${num}`,
           expression: `callTo == "${num}"`,
           targets: [
             { queue: directQueues[num], timeout: 20 },
-            { queue: mainQueue.sid, timeout: 20 }, // Fallback to any available rep
+            { queue: mainQueue.sid, timeout: 20 },
             { queue: voicemailQueue.sid, timeout: 120 },
           ],
         })),
-        // Main number
         {
           filter_friendly_name: 'Main Number',
           expression: `callTo == "${MAIN_ROUTING_NUMBER}"`,
@@ -224,9 +191,6 @@ async function setupTaskRouter() {
   console.log(`✅ Workflow created: ${workflow.sid}`)
   await sleep(500)
 
-  /** ------------------------------------------------------------------ */
-  /** OUTPUT                                                             */
-  /** ------------------------------------------------------------------ */
   console.log('\n═══════════════════════════════════════════')
   console.log('✅ TASKROUTER SETUP COMPLETE')
   console.log('═══════════════════════════════════════════')
@@ -241,9 +205,6 @@ async function setupTaskRouter() {
   console.log(JSON.stringify(directQueues, null, 2))
 }
 
-/** ------------------------------------------------------------------ */
-/** RUN                                                                */
-/** ------------------------------------------------------------------ */
 setupTaskRouter()
   .then(() => {
     console.log('\n🎉 Setup completed successfully!')

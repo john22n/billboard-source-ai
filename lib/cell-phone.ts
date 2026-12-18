@@ -1,7 +1,5 @@
 import { parsePhoneNumberFromString } from 'libphonenumber-js/max'
 
-// Blank removes cell ringing. National numbers default to the US; other
-// countries must include their +country code. Extensions aren't cell numbers.
 export function normalizeCellPhone(value: string): string | null {
   const input = value.trim()
   if (!input) return null

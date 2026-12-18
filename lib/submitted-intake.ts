@@ -31,7 +31,6 @@ const inquiry = marketTarget
   .strict()
   .refine((row) => row.city || row.state || row.area)
 
-// Allowlist analytic fields. Never spread the submission, which includes contacts and transcripts.
 const submission = z.object({
   targetCity: marketTarget.shape.city
     .nullish()
@@ -130,7 +129,6 @@ export async function submittedIntake(input: unknown, session: Session) {
     if (!verified) return null
     inquiries.push(verified)
   }
-  // A legacy client can name a target without having a signed lookup.
   if (missing) {
     inquiries.unshift({
       id: crypto.randomUUID(),

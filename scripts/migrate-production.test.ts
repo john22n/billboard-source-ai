@@ -53,7 +53,6 @@ beforeAll(async () => {
       '-l',
       join(directory, 'server.log'),
       '-o',
-      // CI checkout paths can exceed PostgreSQL's Unix-socket path limit.
       `-h 127.0.0.1 -p ${port} -k ''`,
       '-w',
       'start',
@@ -83,7 +82,6 @@ beforeAll(async () => {
   for (const m of readMigrationFiles({ migrationsFolder: 'drizzle' })) {
     for (const sql of m.sql) await source.query(sql)
   }
-  // The historical Neon source does not contain post-cutover tables.
   await source.query(`DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
     DROP TABLE lead_tracking_history,lead_tracking_inbox,lead_tracking_state;
     DROP TABLE lead_market_inquiries;
@@ -420,7 +418,6 @@ test('CLI pins both endpoints and rejects source overrides before touching trans
     import { Connector } from '@google-cloud/cloud-sql-connector';
     import childProcess from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
-    // Only the review/terminal boundary is synthetic; no real SQL is reachable.
     childProcess.execFileSync = (command, args) => {
       if (command === 'git' && args.join(' ') === 'rev-parse HEAD') return 'a'.repeat(40);
       if (command === 'git' && args.join(' ') === 'status --porcelain') return '';
@@ -499,7 +496,6 @@ test('CLI pins both endpoints and rejects source overrides before touching trans
     }
     writeFileSync(approvalPath, JSON.stringify(approval))
     const accepted = run(validUrl, ['--apply', '--approval', approvalPath])
-    // Reaches the synthetic transport, which refuses every query before writing.
     expect(accepted.status).toBe(1)
     expect(accepted.stdout).toContain(host)
     const valid = run(validUrl)

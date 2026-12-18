@@ -19,9 +19,7 @@ export function useMockupSession() {
         if (!response.ok) return
         const session = await response.json()
         if (!disposed) useMockupStore.getState().initialize(session.key)
-      } catch {
-        /* A temporary network outage is not logout. */
-      }
+      } catch {}
     }
     void check()
     const interval = setInterval(check, 60_000)

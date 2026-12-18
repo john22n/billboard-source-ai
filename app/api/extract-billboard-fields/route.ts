@@ -1,4 +1,3 @@
-// app/api/extract-billboard-fields/route.ts
 import { openai } from '@ai-sdk/openai'
 import { Output, streamText } from 'ai'
 import { providerErrorDetails } from '@/lib/provider-error'
@@ -9,12 +8,7 @@ import { LeadSentiment, LeadType, BillboardPurpose } from '@/types/sales-call'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels } from '@/lib/ai-models'
 
-// ============================================================================
-// SCHEMA - Descriptions are the primary source of truth for the AI
-// ============================================================================
-
 const billboardLeadSchema = z.object({
-  // === LEAD CLASSIFICATION ===
   leadType: z
     .enum([
       LeadSentiment.AVAILER,
@@ -26,7 +20,6 @@ const billboardLeadSchema = z.object({
 - "${LeadSentiment.PANEL_REQUESTER}": Asking about specific panels/locations ("Tell me about that board on I-35")
 - "${LeadSentiment.TIRE_KICKER}": Low intent, just browsing ("Just curious", "Maybe someday")`),
 
-  // === BUSINESS IDENTIFICATION ===
   typeName: z
     .enum([
       LeadType.ESTABLISHED_B2B,
@@ -60,7 +53,6 @@ const billboardLeadSchema = z.object({
       "Official business/organization name: 'Bob's HVAC', 'Committee to Elect Jane Doe', 'Austin Food Bank'",
     ),
 
-  // === BILLBOARD EXPERIENCE ===
   billboardsBeforeYN: z
     .enum(['Y', 'N'])
     .nullable()
@@ -73,7 +65,6 @@ const billboardLeadSchema = z.object({
       "If billboardsBeforeYN is 'Y': describe experience. If 'N': use 'None'. If not discussed: null",
     ),
 
-  // === CAMPAIGN GOALS ===
   billboardPurpose: z
     .enum([
       BillboardPurpose.DIRECTIONAL,
@@ -109,7 +100,6 @@ const billboardLeadSchema = z.object({
       "Who they want to reach: 'Homeowners', 'Commuters on I-35', 'Families', 'Young professionals'",
     ),
 
-  // === BUSINESS DETAILS ===
   hasMediaExperience: z
     .string()
     .nullable()
@@ -129,7 +119,6 @@ const billboardLeadSchema = z.object({
       "Website URL if mentioned. Use 'No' if they explicitly say they don't have one. Null if not discussed.",
     ),
 
-  // === LOCATION ===
   targetCity: z
     .string()
     .nullable()
@@ -147,7 +136,6 @@ const billboardLeadSchema = z.object({
       "Specific roads/highways/areas: 'I-35', 'Highway 183', 'Downtown', 'North side'",
     ),
 
-  // === TIMELINE ===
   startMonth: z
     .string()
     .nullable()
@@ -165,7 +153,6 @@ const billboardLeadSchema = z.object({
     .nullable()
     .describe('Billboard type preference'),
 
-  // === CONTACT INFO ===
   name: z
     .string()
     .nullable()
@@ -190,7 +177,6 @@ const billboardLeadSchema = z.object({
       "Email with @ symbol. Convert 'john at company dot com' to 'john@company.com'. Null if not mentioned.",
     ),
 
-  // === DECISION & FOLLOW-UP ===
   decisionMaker: z
     .enum(['alone', 'boss', 'partners', 'committee'])
     .nullable()
@@ -205,7 +191,6 @@ const billboardLeadSchema = z.object({
       'Materials REP will send - include ALL mentioned in conversation',
     ),
 
-  // === NOTES - INCREMENTAL ===
   notes: z
     .string()
     .nullable()
@@ -213,21 +198,12 @@ const billboardLeadSchema = z.object({
       'KEY DETAILS from this conversation: important points, specific requests, concerns, timeline details, follow-up items. Focus on actionable info for the sales rep.',
     ),
 
-  // === METADATA ===
   confidence: z.object({
     overall: z.number().min(0).max(100),
     fieldsExtracted: z.number(),
     totalFields: z.number(),
   }),
 })
-
-// ============================================================================
-// SYSTEM PROMPT - Concise, focused on behavior not field definitions
-// ============================================================================
-
-// ============================================================================
-// SYSTEM PROMPT - Concise, focused on behavior not field definitions
-// ============================================================================
 
 const SYSTEM_PROMPT = `You are extracting lead information from a billboard advertising sales call transcript.
 
@@ -252,10 +228,6 @@ Capture key conversation details useful for the sales rep:
 - Follow-up items discussed
 
 Keep notes concise but informative. Focus on actionable insights.`
-
-// ============================================================================
-// API ROUTE
-// ============================================================================
 
 export async function POST(req: Request) {
   try {

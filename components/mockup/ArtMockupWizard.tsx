@@ -53,7 +53,6 @@ function MockupConversation() {
     end.current?.scrollIntoView({ block: 'nearest' })
   }, [state.messages.length, isPending, pending?.reply.length])
 
-  // Claim the opening from shared state so two views or Strict Mode send it once.
   useEffect(() => {
     const store = useMockupStore.getState()
     if (!store.opening || !store.sessionKey || store.busy) return
@@ -359,11 +358,6 @@ function AnswerFromForm() {
   )
 }
 
-/**
- * Sends one user message and appends the wizard's reply as it streams. Late
- * chunks from a previous mockup (a different epoch) are discarded, and a failed
- * turn restores the draft and leaves the conversation and selected image untouched.
- */
 async function sendMessage(text: string) {
   const store = useMockupStore.getState()
   if (store.busy || !store.sessionKey) return
@@ -417,10 +411,6 @@ type ReplyOutcome =
       brand: MockupState['brand'] | null
     }
 
-/**
- * Posts one turn to the wizard and reads its UI message stream, reporting the
- * reply text as it grows. Network, server and mid-stream failures become messages.
- */
 async function requestReply(
   body: Pick<MockupState, 'messages' | 'attachments' | 'image' | 'brand'> & {
     leadContext: string
@@ -447,7 +437,6 @@ async function requestReply(
   }
 }
 
-/** Reads the streamed turn; an image with no words gets the standard ready message. */
 async function streamedReply(
   body: ReadableStream<Uint8Array>,
   onReply: (reply: string) => void,

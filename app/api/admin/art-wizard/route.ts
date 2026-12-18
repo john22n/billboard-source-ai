@@ -110,7 +110,6 @@ export async function PUT(request: Request) {
   }
 }
 
-/** One-click full reset to the original Billboard Source Mockup Wizard prompt. */
 export async function DELETE() {
   const denied = await adminAuthorizationError()
   if (denied) return denied

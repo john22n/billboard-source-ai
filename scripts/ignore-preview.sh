@@ -1,5 +1,4 @@
 #!/bin/sh
-# Vercel skips the build only on exit 0. Keep production, staging/main, and preview/* opt-ins.
 [ "$VERCEL_ENV" = preview ] || exit 1
 case "$VERCEL_GIT_COMMIT_REF" in
   ''|main|staging) exit 1 ;;
@@ -8,7 +7,6 @@ case "$VERCEL_GIT_COMMIT_REF" in
 esac
 [ -n "$VERCEL_GIT_PREVIOUS_SHA" ] || exit 1
 
-# Exclude only known tooling. New build inputs and missing history must build.
 git diff --quiet --no-renames "$VERCEL_GIT_PREVIOUS_SHA" HEAD -- . \
   ':(exclude,glob)*.md' ':(exclude)docs/' ':(exclude).github/' \
   ':(exclude).husky/' ':(exclude).fallowrc.json' ':(exclude).lintstagedrc' \

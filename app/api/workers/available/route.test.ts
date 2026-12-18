@@ -228,7 +228,6 @@ describe('call status shared by the cell and site', () => {
         },
       )
 
-    // Carrier answer and the wrong screening digit must both remain ringing.
     expect(
       (
         await legStatus(
@@ -244,7 +243,6 @@ describe('call status shared by the cell and site', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect((await (await GET()).json()).currentCall.status).toBe('ringing')
 
-    // Acceptance must survive transient failures reading and writing the offer.
     const response = await acceptCell(
       new Request(
         'https://app.example/api/taskrouter/cell-screen-accept?taskSid=WT-call&workspaceSid=WS-test&workerSid=WK-rep',
@@ -294,7 +292,6 @@ describe('call status shared by the cell and site', () => {
       status: 'available',
     })
 
-    // Late callbacks cannot resurrect a completed offer.
     await acceptCell(callback('cell-screen-accept', { Digits: '1' }))
     await legStatus(
       callback('client-status', { CallStatus: 'in-progress' }, '&leg=browser'),
@@ -302,7 +299,6 @@ describe('call status shared by the cell and site', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect((await (await GET()).json()).currentCall).toBeNull()
 
-    // A subsequent browser-answered call must not inherit the old cell state.
     task.assignmentStatus = 'assigned'
     task.attributes = JSON.stringify({
       call_sid: 'CA-next-parent',

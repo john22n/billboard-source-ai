@@ -8,20 +8,18 @@ import { leadIdPattern } from './store'
 type Database = Awaited<ReturnType<typeof import('@/db').getDb>>
 type State = typeof state.$inferSelect
 
-// Local safety budgets, NOT documented vendor quotas. One page per invocation.
-const PAGE_SIZE = 100
-const WINDOW_MS = 7 * 24 * 60 * 60 * 1000
-const LEASE_MS = 30_000
-const REQUEST_MS = 5_000
+const LEADS_PER_PAGE = 100
+const LEAD_CREATION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+const DISCOVERY_LEASE_MS = 30_000
+const NUTSHELL_REQUEST_TIMEOUT_MS = 5_000
 const SWEEP_PAUSE_MS = 60_000
 const pageSchema = z.object({
   leads: z
     .array(z.object({ id: z.string().regex(leadIdPattern) }))
-    .max(PAGE_SIZE),
+    .max(LEADS_PER_PAGE),
 })
 
 function status(row: State, reason: string | null = row.lastReason) {
-  // No vendor payload, identities, secrets, URLs or raw errors in diagnostics.
   return {
     enabled: true,
     reason,
@@ -40,8 +38,6 @@ function status(row: State, reason: string | null = row.lastReason) {
 function retryAt(value: string | null, fallback: number) {
   if (!value) return fallback
   const text = value.trim()
-  // Date.parse also accepts bare/negative numbers as calendar years. Accept
-  // only delta-seconds or the three HTTP-date wire formats, not those guesses.
   const httpDate =
     /^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/
   if (!/^\d+$/.test(text) && !httpDate.test(text)) return fallback
@@ -64,8 +60,7 @@ async function claimDiscovery(db: Database, cutoff: Date) {
     .update(state)
     .set({
       leaseToken: token,
-      leaseUntil: new Date(Date.now() + LEASE_MS),
-      // Capture the next sweep bound once, before any network request.
+      leaseUntil: new Date(Date.now() + DISCOVERY_LEASE_MS),
       upperBound: sql`case when ${state.completedAt} is not null then ${now} else ${state.upperBound} end`,
       windowStart: sql`case when ${state.completedAt} is not null then ${state.cutoff} else ${state.windowStart} end`,
       page: sql`case when ${state.completedAt} is not null then 0 else ${state.page} end`,
@@ -98,11 +93,6 @@ async function idleStatus(db: Database, cutoff: Date) {
   return status(current, current.lastReason ?? 'waiting')
 }
 
-/** Shared by listing and discovery-origin hydration, including every history
- * page. Scan progress pauses are separate from vendor throttle cooldowns.
- * Check before IO; already in-flight requests cannot be recalled. Never clear
- * this timestamp on success or let a stale worker shorten a newer cooldown.
- */
 export function recoveryFetch(
   db: Database,
   fetcher: typeof fetch = fetch,
@@ -119,8 +109,6 @@ export function recoveryFetch(
       const until = new Date(
         retryAt(response.headers.get('retry-after'), Date.now() + 60_000),
       )
-      // One atomic monotonic update, compatible with Neon HTTP. Deliberately
-      // not lease-fenced: even a stale worker observed a real vendor throttle.
       await db
         .update(state)
         .set({
@@ -153,7 +141,7 @@ async function fetchPage(
     `${claimed.windowStart.toISOString()} TO ${end.toISOString()}`,
   )
   url.searchParams.set('page[page]', String(claimed.page))
-  url.searchParams.set('page[limit]', String(PAGE_SIZE))
+  url.searchParams.set('page[limit]', String(LEADS_PER_PAGE))
   url.searchParams.set('sort', 'age')
   const response = await fetcher(url.toString(), {
     headers: {
@@ -161,7 +149,7 @@ async function fetchPage(
     },
     redirect: 'error',
     cache: 'no-store',
-    signal: AbortSignal.timeout(REQUEST_MS),
+    signal: AbortSignal.timeout(NUTSHELL_REQUEST_TIMEOUT_MS),
   })
   if (!response.ok)
     throw new DiscoveryFailure(
@@ -197,7 +185,7 @@ async function commitPage(
     lastReason: null,
     nextAttemptAt: new Date(),
   }
-  if (page.leads.length < PAGE_SIZE) {
+  if (page.leads.length < LEADS_PER_PAGE) {
     updated.page = 0
     if (end.getTime() === claimed.upperBound.getTime()) {
       updated.sweep++
@@ -207,8 +195,6 @@ async function commitPage(
       updated.windowStart = end
     }
   }
-  // A single atomic statement works on both PostgreSQL and Neon HTTP (which
-  // has no interactive transactions). No locks are held during network IO.
   const committed = await db.execute(sql`
       WITH checkpoint AS (
         UPDATE lead_discovery_state SET
@@ -230,11 +216,6 @@ async function commitPage(
     : { enabled: true, reason: 'lease_lost' }
 }
 
-/** Best-effort repeated creation-window sweeps. Short pages end a window;
- * offset pagination is not a vendor guarantee of stability or completeness.
- * The singleton cutoff is frozen. Configuration drift pauses discovery rather
- * than silently rewinding before launch or skipping outstanding windows.
- */
 export async function discoverLeadNotifications(
   db: Database,
   config: ServerConfig,
@@ -253,7 +234,7 @@ export async function discoverLeadNotifications(
   )
   const end = new Date(
     Math.min(
-      claimed.windowStart.getTime() + WINDOW_MS,
+      claimed.windowStart.getTime() + LEAD_CREATION_WINDOW_MS,
       claimed.upperBound.getTime(),
     ),
   )

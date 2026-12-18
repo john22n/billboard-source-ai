@@ -28,8 +28,6 @@ jobs:
     outputs:
       release-sha: ${{ steps.verify.outputs.release-sha }}
     steps:
-      # Control code comes from the trusted default-branch workflow revision,
-      # never from an upstream artifact or an unverified candidate checkout.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
@@ -88,7 +86,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: cloud-sql-production
-    # Independent of main CI. Never cancel a possibly active migration.
     concurrency:
       group: cloud-sql-billboard-prod-migrations
       cancel-in-progress: false

@@ -431,7 +431,6 @@ it('propagates acknowledged Clear across tabs and cancels queued banners', async
   expect(await client.clear('clear-me')).toBe(true)
   pending.forEach((run) => run())
   expect(banners).toEqual([])
-  // An already in-flight snapshot cannot resurrect the acknowledged card.
   streamB.send(frame(2, ['clear-me']))
   expect(statesB.at(-1)?.notifications).toEqual([])
 })

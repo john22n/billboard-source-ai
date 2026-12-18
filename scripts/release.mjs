@@ -62,7 +62,6 @@ async function findSchemaRun(sha) {
   watch(ci)
   if (matchesCiAttempt(run, ci)) return run
 
-  // GitHub queues workflow_run asynchronously after CI completes.
   console.log('Checking for the production schema workflow…')
   run = latest('promote-production-schema', sha)
   for (let retry = 0; !matchesCiAttempt(run, ci) && retry < 12; retry++) {
@@ -195,7 +194,6 @@ function build(sha, attempt, automatic = false) {
       appendFileSync(process.env.GITHUB_OUTPUT, `deployment=${id}\n`)
       return id
     }
-    // Only this clean checkout can issue a receipt. Vercel metadata alone is caller-supplied.
     mkdirSync(receipts, { recursive: true, mode: 0o700 })
     writeFileSync(
       resolve(receipts, id),

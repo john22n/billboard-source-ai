@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# GitHub runner only: run one command through the fixed dev IAM proxy.
 set -euo pipefail
 
 proxy="${RUNNER_TEMP:?RUNNER_TEMP must be set}/cloud-sql-proxy"

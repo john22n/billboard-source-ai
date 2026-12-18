@@ -465,7 +465,7 @@ it('caps older traversal at five pages even when every page makes progress', asy
       fetcher,
     }),
   ).toMatchObject({ status: 'pending', reason: 'creation_anchor_missing' })
-  expect(fetcher).toHaveBeenCalledTimes(6) // one lead + five event pages
+  expect(fetcher).toHaveBeenCalledTimes(6)
 })
 
 it.each([

@@ -19,7 +19,6 @@ export type AttachmentCaptureState =
   | 'truncated'
   | 'quarantined'
 
-// Separate from the legacy reporting cache and the integer-keyed outcome history.
 export const leadRecords = pgTable('lead_records', {
   id: uuid('id').defaultRandom().primaryKey(),
   nutshellLeadId: integer('nutshell_lead_id').unique(),
@@ -70,7 +69,6 @@ export const leadDocuments = pgTable(
     sha256: text('sha256').notNull(),
     byteLength: integer('byte_length').notNull(),
     mediaType: text('media_type').notNull().default('application/pdf'),
-    // Local private storage: AES-256-GCM envelope, never plaintext or public URLs.
     encryptedBytes: text('encrypted_bytes').notNull(),
     firstObservedAt: timestamp('first_observed_at', { withTimezone: true })
       .notNull()
@@ -137,8 +135,6 @@ export const leadDocumentAttachments = pgTable(
   ],
 )
 
-// Original notes can contain a transcript, a summary, or both. Never overwrite
-// their text with extracted dialogue or infer authorship from the note's owner.
 export const leadNoteVersions = pgTable(
   'lead_note_versions',
   {

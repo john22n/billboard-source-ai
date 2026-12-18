@@ -48,7 +48,6 @@ function fixture() {
     GITHUB_REF: 'refs/heads/main',
     GITHUB_REPOSITORY: repository.full_name,
     GITHUB_WORKFLOW_REF: `${repository.full_name}/.github/workflows/promote-production-schema.yml@refs/heads/main`,
-    // workflow_run's own SHA is not the release SHA.
     GITHUB_SHA: 'b'.repeat(40),
     GITHUB_ACTOR: 'john22n',
     GITHUB_ACTOR_ID: '15069297',

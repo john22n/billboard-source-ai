@@ -8,7 +8,6 @@ const normalizeWords = (text: string) =>
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
 
-// Only match entire known echoes. A company name alone can be genuine speech.
 const boilerplate = new Set(
   [
     legacyPrompt,

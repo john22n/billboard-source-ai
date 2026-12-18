@@ -8,8 +8,6 @@ export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
 export const maxDuration = 60
 
-// A separate, lazily initialized probe pool uses the same connector/identity as
-// the app without evicting or occupying any of its request connections.
 let probe:
   | {
       probeId: string
@@ -44,8 +42,6 @@ async function measure() {
     if (result.rows[0]?.ok !== 1) throw new Error('Unexpected probe result')
     return { connected: true, probeId, startedAt, checkedAt: Date.now() }
   } finally {
-    // Always discard ONLY this probe client, so the next sample performs a
-    // fresh TLS/IAM database handshake using the retained connector.
     client.release(true)
   }
 }
@@ -57,7 +53,6 @@ export async function GET() {
     return denied
   }
   try {
-    // Concurrent administrators share one measurement, not extra connections.
     inFlight ??= measure().finally(() => {
       inFlight = undefined
     })

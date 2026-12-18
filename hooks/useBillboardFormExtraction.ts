@@ -1,4 +1,3 @@
-// hooks/useBillboardFormExtraction.ts
 'use client'
 
 import { experimental_useObject as useObject } from '@ai-sdk/react'
@@ -7,7 +6,6 @@ import { useCallback, useRef, useState, useEffect } from 'react'
 import type { CallIntakeLead } from '@/types/lead-intake'
 import { useFormStore } from '@/stores/formStore'
 
-// Compatibility name for existing UI consumers; the domain owns the shape.
 export type BillboardFormData = CallIntakeLead
 
 export function useBillboardFormExtraction() {
@@ -18,19 +16,15 @@ export function useBillboardFormExtraction() {
   const [retryCount, setRetryCount] = useState(0)
   const [isCleared, setIsCleared] = useState(false)
 
-  // Store the final completed result separately from streaming partial
   const [completedFormData, setCompletedFormData] =
     useState<Partial<BillboardFormData> | null>(null)
 
-  // Track previous loading state to detect completion
   const prevIsLoadingRef = useRef<boolean>(false)
 
-  // Track extraction count to force re-renders
   const [extractionCount, setExtractionCount] = useState(0)
 
-  const MAX_RETRIES = 3
+  const MAX_EXTRACTION_RETRIES = 3
 
-  // ✅ Get the smart merge function from the form store
   const updateFromAI = useFormStore((s) => s.updateFromAI)
   const resetStore = useFormStore((s) => s.reset)
 
@@ -50,7 +44,6 @@ export function useBillboardFormExtraction() {
       if (finalObject) {
         const data = finalObject as Partial<BillboardFormData>
 
-        // ✅ Use the store's smart merge - respects locked fields, always updates notes
         updateFromAI(data)
 
         setCompletedFormData(data)
@@ -59,19 +52,13 @@ export function useBillboardFormExtraction() {
     },
   })
 
-  // Backup: Detect when loading completes and capture final object
-  // This fires if onFinish doesn't work properly
   useEffect(() => {
     if (prevIsLoadingRef.current && !isLoading) {
-      // Transition from loading → not loading
       if (object) {
         console.log('🏁 Stream completed (backup detection):', object)
 
-        // ✅ Use the store's smart merge
         updateFromAI(object as Partial<BillboardFormData>)
 
-        // Backup completion detection intentionally mirrors useObject's external state.
-        // eslint-disable-next-line react-hooks/set-state-in-effect
         setCompletedFormData(object as Partial<BillboardFormData>)
         setExtractionCount((prev) => prev + 1)
       }
@@ -86,14 +73,12 @@ export function useBillboardFormExtraction() {
         return
       }
 
-      // Validate transcript
       if (!newTranscript || newTranscript.trim().length < 10) {
         console.log('⚠️ Transcript too short, skipping extraction')
         return
       }
 
-      // Check retry limit
-      if (retryCount >= MAX_RETRIES) {
+      if (retryCount >= MAX_EXTRACTION_RETRIES) {
         console.error('🚫 Max retries reached, stopping extraction')
         setExtractionError(
           'Maximum retry attempts reached. Please refresh the page.',
@@ -101,15 +86,12 @@ export function useBillboardFormExtraction() {
         return
       }
 
-      // Clear any existing debounce timer
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current)
       }
 
-      // Stop any in-flight streaming request
       stop()
 
-      // Debounce the actual API call
       debounceTimerRef.current = setTimeout(() => {
         try {
           console.log(
@@ -151,7 +133,6 @@ export function useBillboardFormExtraction() {
     setCompletedFormData(null)
     setExtractionCount(0)
 
-    // ✅ Also reset the store (clears locked fields, user edits, etc.)
     resetStore()
   }, [stop, resetStore])
 
@@ -179,6 +160,6 @@ export function useBillboardFormExtraction() {
     clearError,
     reset,
     cleanup,
-    canRetry: retryCount < MAX_RETRIES,
+    canRetry: retryCount < MAX_EXTRACTION_RETRIES,
   }
 }

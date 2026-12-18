@@ -4,23 +4,13 @@ import { getSession } from '@/lib/auth'
 import { verifyPasskeyRegistration } from '@/lib/passkey'
 import type { RegistrationResponseJSON } from '@simplewebauthn/types'
 
-/**
- * POST /api/passkey/register-verify
- *
- * Verifies a WebAuthn registration response and saves the passkey.
- * User must be authenticated.
- *
- * Body: { response: RegistrationResponseJSON, name?: string }
- */
 export async function POST(request: NextRequest) {
   try {
-    // Require authentication
     const session = await getSession()
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // Get the stored challenge
     const cookieStore = await cookies()
     const challenge = cookieStore.get('passkey_challenge')?.value
 
@@ -31,7 +21,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Parse request body
     const body = await request.json()
     const { response, name } = body as {
       response: RegistrationResponseJSON
@@ -45,7 +34,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Verify the registration
     const verification = await verifyPasskeyRegistration(
       session.userId,
       response,
@@ -53,7 +41,6 @@ export async function POST(request: NextRequest) {
       name,
     )
 
-    // Clear the challenge cookie
     cookieStore.delete('passkey_challenge')
 
     if (verification.verified) {

@@ -1,8 +1,3 @@
-/**
- * Fetch voicemails with transcriptions from Twilio
- * Returns recordings from the last 7 days with their transcriptions
- */
-
 import { NextResponse } from 'next/server'
 import {
   configErrorResponseBody,
@@ -71,13 +66,10 @@ async function GET() {
       `${credentials.accountSid}:${credentials.authToken}`,
     ).toString('base64')
 
-    // Get recordings from the last 7 days
     const sevenDaysAgo = new Date()
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
     const dateCreatedAfter = sevenDaysAgo.toISOString().split('T')[0]
 
-    // Paginate through all recordings to avoid missing voicemails
-    // buried behind DialVerb call recordings in the first page
     let allRecordings: TwilioRecording[] = []
     let nextPageUrl: string | null =
       `https://api.twilio.com/2010-04-01/Accounts/${credentials.accountSid}/Recordings.json?DateCreatedAfter=${dateCreatedAfter}&PageSize=100`
@@ -102,7 +94,6 @@ async function GET() {
         await recordingsResponse.json()
       allRecordings = allRecordings.concat(recordingsData.recordings || [])
 
-      // Twilio provides next_page_uri when there are more results
       nextPageUrl = recordingsData.next_page_uri
         ? `https://api.twilio.com${recordingsData.next_page_uri}`
         : null
@@ -116,10 +107,8 @@ async function GET() {
       `Total recordings: ${allRecordings.length}, voicemails after filter: ${recordings.length}`,
     )
 
-    // For each recording, fetch the call details (to get "From") and transcription
     const voicemails: Voicemail[] = await Promise.all(
       recordings.map(async (recording) => {
-        // Fetch call details to get the "From" number
         let from = 'Unknown'
         try {
           const callUrl = `https://api.twilio.com/2010-04-01/Accounts/${credentials.accountSid}/Calls/${recording.call_sid}.json`
@@ -134,7 +123,6 @@ async function GET() {
           console.error('Failed to fetch call details')
         }
 
-        // Fetch transcription for this recording
         let transcription: string | null = null
         let transcriptionStatus: string | null = null
         try {
@@ -168,7 +156,6 @@ async function GET() {
       }),
     )
 
-    // Sort by date descending (newest first)
     voicemails.sort(
       (a, b) =>
         new Date(b.dateCreated).getTime() - new Date(a.dateCreated).getTime(),

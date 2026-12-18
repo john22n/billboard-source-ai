@@ -144,7 +144,6 @@ it('keeps each price receipt and campaign with its draft after reordering', () =
     store.addMarket()
     store.updateMarketField(1, 'targetArea', 'Aspen')
     const [aspen] = useFormStore.getState().additionalMarkets
-    // Seed a multi-additional draft without changing the UI's one-addition limit.
     useFormStore.setState({ additionalMarkets: [boulder, aspen] })
     const pending = { ...aspen.inquiry, status: 'pending' as const }
     store.replaceInquiry(aspen.inquiry, pending)

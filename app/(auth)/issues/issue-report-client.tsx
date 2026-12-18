@@ -360,8 +360,6 @@ export default function IssueReportClient({
   useEffect(() => {
     const persistedResult = loadPersistedIssueReport(reporterEmail)
     if (persistedResult) {
-      // Browser-owned session state can only be restored after hydration.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setResult(persistedResult)
     }
 

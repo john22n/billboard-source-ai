@@ -11,7 +11,6 @@ import AdminClient from './admin-client'
 export const dynamic = 'force-dynamic'
 
 export default async function AdminPage() {
-  // Verify user is authenticated and has admin role
   const session = await getSession()
   if (!session?.userId) {
     redirect('/login')

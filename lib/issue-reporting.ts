@@ -580,7 +580,6 @@ async function collectVercelDiagnostics(
     return diagnostics
   }
 
-  // A null deploymentId means the query covered every deployment of the project.
   diagnostics.deploymentId = credentials.deploymentId
 
   try {

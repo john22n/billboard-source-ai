@@ -7,7 +7,6 @@ export type MockupSession = { userId: string; sessionStartedAt: number }
 const hash = (data: string) => createHash('sha256').update(data).digest('hex')
 const key = () => new TextEncoder().encode(serverConfig.auth.jwtSecret)
 
-/** Authenticity only; content is stored in this tab, never in a server-side gallery. */
 export async function signArtifact(
   session: MockupSession,
   kind: 'logo' | 'image' | 'attachment',

@@ -38,7 +38,6 @@ function readPermissionSnapshot(): PermissionSnapshot {
 
 function subscribe(onChange: () => void) {
   listeners.add(onChange)
-  // Preserve the permission refresh cadence without coupling it to inbox reads.
   const timer = setInterval(onChange, 15_000)
   window.addEventListener('storage', onChange)
   window.addEventListener('focus', onChange)
@@ -57,9 +56,7 @@ function subscribe(onChange: () => void) {
 function persistFlag(key: string) {
   try {
     localStorage.setItem(key, 'true')
-  } catch {
-    // Storage restrictions must not prevent dismissing the current notice.
-  }
+  } catch {}
   emitChange()
 }
 
@@ -101,9 +98,7 @@ export function useNotificationPermission(hasActiveNotifications = false) {
     try {
       const result = await Notification.requestPermission()
       if (result === 'denied') setJustDenied(true)
-    } catch {
-      // Permission can be managed in browser settings; never repeatedly prompt.
-    }
+    } catch {}
     emitChange()
   }
 

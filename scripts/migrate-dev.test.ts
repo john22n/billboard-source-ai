@@ -9,7 +9,6 @@ import { afterAll, beforeAll, expect, test } from 'vitest'
 import * as schema from '../db/schema'
 import { migrateDev as runMigrations } from './migrate-dev'
 
-// Opt in because this suite starts disposable PostgreSQL 18 with pgvector.
 const enabled = process.env.BILLBOARD_MIGRATION_TEST === '1'
 const owner = 'amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 let directory: string
@@ -78,7 +77,6 @@ beforeAll(async () => {
   await expected.connect()
   try {
     await expected.query("CREATE EXTENSION vector VERSION '0.8.5'")
-    // Independent source of truth: current application schema, not migration SQL.
     for (const sql of await generateMigration(
       generateDrizzleJson({}),
       generateDrizzleJson(schema),
@@ -133,7 +131,6 @@ afterAll(async () => {
   } catch (error) {
     errors.push(error)
   }
-  // Do not delete a possibly running server's data if pg_ctl failed to stop it.
   if (directory && !started) rmSync(directory, { recursive: true, force: true })
   if (errors.length)
     throw new AggregateError(errors, `PostgreSQL teardown failed: ${directory}`)
@@ -739,7 +736,6 @@ test.skipIf(!enabled)(
             )
           ).rows,
         ).toEqual(damaged)
-        // Repair only synthetic fixtures, never as part of the migration.
         await client.query(scenario.repair, scenario.parameters)
       }
       await applyConstraints()

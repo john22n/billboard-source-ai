@@ -41,7 +41,6 @@ export default async function setup() {
     started = true
     const pool = new Pool({ connectionString: databaseUrl })
     try {
-      // Local auth and admin reads; external AI/service APIs are mocked.
       await pool.query(`CREATE TABLE "User" (
         id varchar(21) PRIMARY KEY, email varchar(64) NOT NULL, role varchar(20),
         twilio_phone_number varchar(20), taskrouter_worker_sid varchar(34),
@@ -99,8 +98,6 @@ export default async function setup() {
     } finally {
       await pool.end()
     }
-    // Playwright stops its web server before exiting. Stop Postgres afterward,
-    // so the application's idle pool does not receive a forced disconnect.
     process.once('exit', cleanup)
   } catch (error) {
     cleanup()

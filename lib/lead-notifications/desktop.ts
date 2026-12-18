@@ -2,7 +2,6 @@ export function supportsDesktopAlerts() {
   return 'Notification' in window && Boolean(navigator.locks)
 }
 
-// Called under the account's Web Lock so only one tab claims each banner.
 function claimDesktopAlert(userId: string, id: string) {
   if (Notification.permission !== 'granted') return false
   const key = `lead-alerts:${userId}:shown`
@@ -44,13 +43,10 @@ export function createDesktopAlerts(
           banner.close()
         }
       })
-    } catch {
-      // Browser/storage restrictions must never interrupt the in-app inbox.
-    }
+    } catch {}
   }
 
   function reset() {
-    // An account returning later must not revive alerts queued before sign-out.
     generation++
     for (const banner of banners) banner.close()
     banners.clear()

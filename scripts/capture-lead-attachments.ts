@@ -6,7 +6,6 @@ import { Pool } from 'pg'
 import { z } from 'zod'
 import { createAttachmentCapture } from '../lib/lead-attachment-capture'
 
-/** Deliberately no DATABASE_URL fallback, shared-DB migrations, or scheduling. */
 export async function captureLocalAttachments(args = process.argv.slice(2)) {
   const { values } = parseArgs({
     args,
@@ -50,7 +49,6 @@ export async function captureLocalAttachments(args = process.argv.slice(2)) {
       allowedLeadIds: [leadId],
     })
     const result = await capture.capture(scope)
-    // No body, filename, credential, or original document output in terminal logs.
     console.log(JSON.stringify(result))
     if (result.state !== 'completed') process.exitCode = 1
     return result

@@ -1,10 +1,8 @@
-// lib/schemas.ts
 import { z } from 'zod'
 import { LeadSentiment } from '@/types/sales-call'
 
 export const billboardLeadSchema = z
   .object({
-    // Lead classification - NOW USING ENUM VALUES
     leadType: z
       .enum([
         LeadSentiment.AVAILER,
@@ -16,7 +14,6 @@ export const billboardLeadSchema = z
         "Lead sentiment classification: 'Availer' (wants availability/inventory), 'Panel Requester' (wants specific panel info), or 'Tire Kicker' (low intent/browsing)",
       ),
 
-    // Entity information
     typeName: z
       .string()
       .nullable()
@@ -36,7 +33,6 @@ export const billboardLeadSchema = z
         "Legal entity name (e.g., 'Bob's HVAC Company', 'Committee to Elect John Smith')",
       ),
 
-    // Contact information
     name: z.string().nullable().describe("Contact person's full name"),
     position: z.string().nullable().describe('Job title or position'),
     phone: z.string().nullable().describe('Phone number'),
@@ -47,7 +43,6 @@ export const billboardLeadSchema = z
       .nullable()
       .describe('Who makes the advertising decision'),
 
-    // Billboard experience
     billboardsBeforeYN: z
       .string()
       .nullable()
@@ -57,7 +52,6 @@ export const billboardLeadSchema = z
       .nullable()
       .describe('Details about previous billboard experience'),
 
-    // Campaign details
     billboardPurpose: z
       .string()
       .nullable()
@@ -71,7 +65,6 @@ export const billboardLeadSchema = z
       .nullable()
       .describe("Who they're trying to reach"),
 
-    // Location (SEPARATED)
     targetCity: z
       .string()
       .nullable()
@@ -85,7 +78,6 @@ export const billboardLeadSchema = z
       .nullable()
       .describe("County name OR highway/road (e.g., 'Travis County', 'I-35')"),
 
-    // Timeline & preferences
     startMonth: z
       .string()
       .nullable()
@@ -96,7 +88,6 @@ export const billboardLeadSchema = z
       .describe('Length of campaign in months'),
     boardType: z.string().nullable().describe('Static, Digital, or Both'),
 
-    // Business context
     hasMediaExperience: z
       .boolean()
       .nullable()
@@ -105,7 +96,6 @@ export const billboardLeadSchema = z
       ),
     yearsInBusiness: z.string().nullable().describe('How long in business'),
 
-    // Follow-up items
     sendOver: z
       .array(z.enum(['Avails', 'Panel Info', 'Planning Rates']))
       .nullable()
@@ -113,7 +103,6 @@ export const billboardLeadSchema = z
         'What materials to send: Avails (availability list), Panel Info (specific billboard details), or Planning Rates (pricing information)',
       ),
 
-    // Notes
     notes: z
       .string()
       .nullable()

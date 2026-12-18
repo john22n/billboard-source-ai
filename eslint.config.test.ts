@@ -32,7 +32,7 @@ test.each([
 })
 
 test('accepts only the jsdom header in test files, regardless of their path', async () => {
-  const header = '// @vitest-environment jsdom'
+  const header = ['// @vitest-environment', 'jsdom'].join(' ')
   for (const path of ['original.test.ts', 'nested/renamed.test.tsx']) {
     expect(await commentLines(path, `${header}\n${header}`)).toEqual([2])
     expect(await commentLines(path, `${header} extra`)).toEqual([1])

@@ -3,7 +3,6 @@ import { secretsMatch } from './lead-notifications/store'
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' }
 
-/** Runs a CRON_SECRET-protected handler with constant-time auth and no-store responses. */
 export async function runProtectedCron(
   request: Request,
   handler: () => Promise<unknown>,

@@ -43,9 +43,7 @@ function workerEmail(worker: { friendlyName: string; attributes: string }) {
       email?: unknown
     }
     if (typeof attributes.email === 'string') return attributes.email
-  } catch {
-    // Fall back to the worker's email-based friendly name.
-  }
+  } catch {}
   return worker.friendlyName
 }
 
@@ -148,9 +146,7 @@ async function fetchWorkers(): Promise<WorkerSnapshot> {
           status: offer.status,
           channel: offer.channel,
         })
-      } catch {
-        // Legacy/non-voice tasks do not have this application's call offer.
-      }
+      } catch {}
     }
 
     const roster = {
@@ -179,8 +175,6 @@ async function fetchWorkers(): Promise<WorkerSnapshot> {
       ({ id, name, status }) => ({ id, name, status }),
     )
 
-    // Keep caller numbers inside the server-side snapshot. A response only
-    // includes the caller belonging to its authenticated rep, never the roster.
     for (const worker of twilioWorkers) {
       const call = calls.get(worker.sid)
       if (call) calls.set(workerEmail(worker).toLowerCase(), call)

@@ -2,6 +2,8 @@ never push changes to main branch
 never commit changes to main branch
 always create a new branch and never skip the precommit hook
 
+- Never add code comments or comment out code. Use descriptive names to make the intent clear.
+
 <!-- VERCEL BEST PRACTICES START -->
 
 ## Best practices for developing on Vercel

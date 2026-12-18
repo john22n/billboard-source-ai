@@ -71,8 +71,6 @@ it('keeps an opaque generation across idle and fails privately without poisoning
   const recovered = await GET()
   expect(recovered.status).toBe(200)
   expect(await recovered.json()).toEqual({ ...first, checkedAt: Date.now() })
-  // Even a successful probe discards its own client, requiring a new handshake
-  // next time; it must never close the application's shared pool.
   expect(mocks.release.mock.calls).toEqual([[true], [true], [true]])
 })
 
