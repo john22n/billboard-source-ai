@@ -4,6 +4,9 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
+  callActive: true,
+  isExtracting: false,
+  extractFields: vi.fn(),
   cleanup: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
@@ -24,7 +27,7 @@ vi.mock('next/dynamic', () => ({ default: () => () => null }))
 vi.mock('@/components/providers/TwilioProvider', () => ({
   useTwilioContext: () => ({
     status: 'Ready',
-    callActive: true,
+    callActive: mocks.callActive,
     twilioReady: true,
     incomingCall: null,
     onCallAccepted: mocks.start,
@@ -61,6 +64,8 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
 }))
 vi.mock('@/hooks/useBillboardFormExtraction', () => ({
   useBillboardFormExtraction: () => ({
+    isExtracting: mocks.isExtracting,
+    extractFields: mocks.extractFields,
     cleanup: mocks.cleanup,
     reset: vi.fn(),
   }),
@@ -113,6 +118,47 @@ import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
+
+it('waits for the running extraction before sending the latest final transcript once', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const original = mocks.transcripts
+  const root = createRoot(document.createElement('div'))
+  const render = () =>
+    act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+  mocks.extractFields.mockClear()
+  mocks.isExtracting = true
+  mocks.transcripts = [
+    {
+      ...original[0],
+      text: 'We need a digital billboard near the airport in Denver for three months.',
+    },
+  ]
+  try {
+    await render()
+    mocks.callActive = false
+    await render()
+    expect(mocks.extractFields).not.toHaveBeenCalled()
+    mocks.transcripts = [
+      ...mocks.transcripts,
+      { ...original[0], id: '2', text: 'Start in April.' },
+    ]
+    await render()
+    mocks.isExtracting = false
+    await render()
+    await render()
+    expect(mocks.extractFields).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('Start in April.'),
+    )
+  } finally {
+    await act(async () => root.unmount())
+    mocks.transcripts = original
+    mocks.isExtracting = false
+    mocks.callActive = true
+    vi.unstubAllGlobals()
+  }
+})
 
 it('keeps each price receipt and campaign with its draft after reordering', () => {
   const quote = (city: string, range: string) =>

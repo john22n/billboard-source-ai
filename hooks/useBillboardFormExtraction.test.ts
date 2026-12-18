@@ -69,12 +69,15 @@ it.each(['stream', 'validation'])(
   'rejects partial data after %s failure',
   (stage) => {
     loading = false
-    const error = new Error('Incomplete lead')
+    const error = new Error(
+      'Type validation failed: Value: {"phone":"5550100"}',
+    )
     act(() => {
       if (stage === 'stream') pending.onError(error)
       else pending.onFinish({ error })
     })
-    expect(extraction.error).toBe(error.message)
+    expect(extraction.error).not.toContain('5550100')
+    expect(extraction.error).toMatch(/try again/i)
     expect(extraction.extractionCount).toBe(0)
     expect(useFormStore.getState().fields.notes).not.toBe('unvalidated')
   },
