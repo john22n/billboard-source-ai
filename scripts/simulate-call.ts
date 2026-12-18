@@ -1,26 +1,16 @@
-import twilio from 'twilio'
-
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN!
-const WORKSPACE_SID = process.env.TASKROUTER_WORKSPACE_SID!
-
-const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
+import { taskRouterWorkspace } from './taskrouter-client'
 
 async function simulate() {
   console.log('═══════════════════════════════════════════')
   console.log('🔍 SIMULATING CALL ROUTING')
   console.log('═══════════════════════════════════════════\n')
 
-  const allWorkers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list()
+  const allWorkers = await taskRouterWorkspace.workers.list()
 
-  const mainQueueWorkers = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .workers.list({
-      targetWorkersExpression: 'available == true AND role != "voicemail"',
-      available: 'true',
-    })
+  const mainQueueWorkers = await taskRouterWorkspace.workers.list({
+    targetWorkersExpression: 'available == true AND role != "voicemail"',
+    available: 'true',
+  })
 
   console.log('📞 MAIN NUMBER CALL (+18338547126):')
   console.log('   Available workers for round-robin:')
@@ -48,9 +38,7 @@ async function simulate() {
   console.log('⚡ ACTIVITY SIDS')
   console.log('═══════════════════════════════════════════\n')
 
-  const activities = await client.taskrouter.v1
-    .workspaces(WORKSPACE_SID)
-    .activities.list()
+  const activities = await taskRouterWorkspace.activities.list()
 
   for (const a of activities) {
     console.log(`${a.friendlyName}: ${a.sid} (available: ${a.available})`)
@@ -75,4 +63,7 @@ async function simulate() {
   }
 }
 
-simulate().catch(console.error)
+simulate().catch((error) => {
+  console.error('❌ Error:', error.message)
+  process.exitCode = 1
+})
