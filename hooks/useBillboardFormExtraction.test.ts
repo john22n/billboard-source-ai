@@ -6,7 +6,10 @@ import { useFormStore } from '@/stores/formStore'
 import { useBillboardFormExtraction } from './useBillboardFormExtraction'
 
 type StreamCallbacks = {
-  onFinish: (result: { object?: { notes: string }; error?: Error }) => void
+  onFinish: (result: {
+    object?: { notes: string; confidence?: { overall: number } }
+    error?: Error
+  }) => void
   onError: (error: Error) => void
 }
 
@@ -60,8 +63,15 @@ it('publishes only the validated result when loading ends before validation', ()
   act(() => root.render(createElement(Harness)))
   expect(extraction.extractionCount).toBe(0)
   expect(useFormStore.getState().fields.notes).not.toBe('unvalidated')
-  act(() => pending.onFinish({ object: { notes: 'approved' } }))
+  expect(extraction.overallConfidence).toBe(0)
+  act(() =>
+    pending.onFinish({
+      object: { notes: 'approved', confidence: { overall: 83 } },
+    }),
+  )
   expect(extraction.extractionCount).toBe(1)
+  expect(extraction.overallConfidence).toBe(83)
+  expect(useFormStore.getState().fields).not.toHaveProperty('confidence')
   expect(useFormStore.getState().fields.notes).toBe('approved')
 })
 

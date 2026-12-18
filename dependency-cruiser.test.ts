@@ -17,6 +17,8 @@ test('package tests use public entry points and type imports cannot form cycles'
     'packages/a/tests/public.test.ts': "import '../index'; import './fixture'",
     'packages/b/index.ts': "import '../a/lib/private'",
     'packages/b/tests/unit.test.ts': "import '../../a/tests/fixture'",
+    'packages/b/tests/root.test.ts': "import '../../a/index.test'",
+    'packages/b/public.spec.ts': "import '../a/index'",
     'one.ts':
       "import type { Two } from './two'; export type One = { two: Two }",
     'two.ts':
@@ -51,10 +53,11 @@ test('package tests use public entry points and type imports cannot form cycles'
           'packages/a/lib/unit.spec.tsx',
           'packages/b/index.ts',
           'packages/b/tests/unit.test.ts',
+          'packages/b/tests/root.test.ts',
         ].map((from) => expect.objectContaining({ from })),
       ]),
     )
-    expect(violations).toHaveLength(6)
+    expect(violations).toHaveLength(7)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
