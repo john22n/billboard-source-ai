@@ -124,3 +124,87 @@ it('does not let an older read overwrite a successful availability change', asyn
   expect(tabs.first.status).toBe('unavailable')
   expect(worker).toBe('unavailable')
 })
+
+it('polls worker status every 60 seconds while visible, skips hidden tabs, and refreshes on focus, online, and visibility', async () => {
+  vi.useFakeTimers()
+  const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+  let isHidden = false
+  Object.defineProperty(document, 'hidden', {
+    configurable: true,
+    get: () => isHidden,
+  })
+  try {
+    await openTab('first')
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_999)
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+
+    isHidden = true
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+
+    isHidden = false
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await Promise.resolve()
+    })
+    expect(fetch).toHaveBeenCalledTimes(3)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      await Promise.resolve()
+    })
+    expect(fetch).toHaveBeenCalledTimes(4)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+      await Promise.resolve()
+    })
+    expect(fetch).toHaveBeenCalledTimes(5)
+  } finally {
+    if (hiddenDescriptor) {
+      Object.defineProperty(document, 'hidden', hiddenDescriptor)
+    } else {
+      delete (document as unknown as Record<string, unknown>).hidden
+    }
+    vi.useRealTimers()
+  }
+})
+
+it('makes no periodic or event refreshes after a 401 expires the session', async () => {
+  vi.useFakeTimers()
+  try {
+    await openTab('first')
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(tabs.first.isSessionExpired).toBe(true)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(180_000)
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      await Promise.resolve()
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
