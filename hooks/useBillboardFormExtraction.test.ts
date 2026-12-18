@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+import { act, createElement, useLayoutEffect } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { useFormStore } from '@/stores/formStore'
+import { useBillboardFormExtraction } from './useBillboardFormExtraction'
+
+type StreamCallbacks = {
+  onFinish: (result: { object?: { notes: string }; error?: Error }) => void
+  onError: (error: Error) => void
+}
+
+let pending: StreamCallbacks
+let loading = false
+const stop = vi.fn()
+vi.mock('@ai-sdk/react', () => ({
+  experimental_useObject: (callbacks: StreamCallbacks) => ({
+    object: { notes: 'unvalidated' },
+    isLoading: loading,
+    stop,
+    submit: () => {
+      pending = callbacks
+      loading = true
+    },
+  }),
+}))
+
+let extraction: ReturnType<typeof useBillboardFormExtraction>
+let root: ReturnType<typeof createRoot>
+function Harness() {
+  const current = useBillboardFormExtraction()
+  useLayoutEffect(() => {
+    extraction = current
+  })
+  return null
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  loading = false
+  root = createRoot(document.createElement('div'))
+  act(() => root.render(createElement(Harness)))
+  act(() => {
+    extraction.extractFields('Please quote a billboard in Denver')
+    vi.advanceTimersByTime(500)
+  })
+  expect(loading).toBe(true)
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  useFormStore.getState().reset()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+it('publishes only the validated result when loading ends before validation', () => {
+  loading = false
+  act(() => root.render(createElement(Harness)))
+  expect(extraction.extractionCount).toBe(0)
+  expect(useFormStore.getState().fields.notes).not.toBe('unvalidated')
+  act(() => pending.onFinish({ object: { notes: 'approved' } }))
+  expect(extraction.extractionCount).toBe(1)
+  expect(useFormStore.getState().fields.notes).toBe('approved')
+})
+
+it.each(['stream', 'validation'])(
+  'rejects partial data after %s failure',
+  (stage) => {
+    loading = false
+    const error = new Error('Incomplete lead')
+    act(() => {
+      if (stage === 'stream') pending.onError(error)
+      else pending.onFinish({ error })
+    })
+    expect(extraction.error).toBe(error.message)
+    expect(extraction.extractionCount).toBe(0)
+    expect(useFormStore.getState().fields.notes).not.toBe('unvalidated')
+  },
+)
+
+it('ignores a late completion from a call that was reset', () => {
+  loading = false
+  act(() => extraction.reset())
+  act(() => pending.onFinish({ object: { notes: 'old call' } }))
+  expect(extraction.formData).toBeNull()
+  expect(extraction.extractionCount).toBe(0)
+  expect(useFormStore.getState().fields.notes).not.toBe('old call')
+})
