@@ -1,12 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Voicemail Complete Handler
- *
- * Called after a voicemail recording is completed.
- * Completes the TaskRouter task so the voicemail worker can accept new tasks.
- */
-
 import twilio from 'twilio'
 import { serverConfig } from '@/lib/config'
 
@@ -32,7 +25,6 @@ export async function POST(req: Request) {
     console.log('Duration:', durationSeconds, 'seconds')
     console.log('═══════════════════════════════════════════')
 
-    // Complete the TaskRouter task so voicemail worker can accept new tasks
     if (taskSid && workspaceSid) {
       try {
         const { accountSid, authToken } =
@@ -51,9 +43,6 @@ export async function POST(req: Request) {
       }
     }
 
-    // ─────────────────────────────────────────────
-    // NO MESSAGE LEFT
-    // ─────────────────────────────────────────────
     if (!recordingSid || durationSeconds === 0) {
       console.log('⚠️ No voicemail recorded')
       return new Response(
@@ -61,20 +50,6 @@ export async function POST(req: Request) {
         { status: 200, headers: { 'Content-Type': 'text/xml' } },
       )
     }
-
-    // ─────────────────────────────────────────────
-    // SAVE / PROCESS VOICEMAIL
-    // ─────────────────────────────────────────────
-    // await db.insert(voicemails).values({
-    //   callSid,
-    //   from,
-    //   to,
-    //   recordingUrl,
-    //   recordingSid,
-    //   duration: durationSeconds,
-    //   queueTime: parseInt(queueTime || '0', 10),
-    //   createdAt: new Date(),
-    // });
 
     console.log('✅ Voicemail recorded successfully')
 

@@ -15,7 +15,6 @@ async function fetchMockupSession(): Promise<
     const session = await response.json()
     return { status: 'ok', key: session.key }
   } catch {
-    /* A temporary network outage is not logout. */
     return { status: 'error' }
   }
 }

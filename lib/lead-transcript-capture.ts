@@ -5,7 +5,6 @@ import { nutshellLeads } from '@/db/schema'
 import { serverConfig } from './config'
 import { createAttachmentCapture } from './lead-attachment-capture'
 
-/** The durable intent is saved at newLead creation, never inferred from CRM history. */
 export function scheduleTranscriptCapture(leadId: number) {
   if (!serverConfig.transcriptCapture?.enabled) return
   try {
@@ -15,12 +14,10 @@ export function scheduleTranscriptCapture(leadId: number) {
       })
     })
   } catch {
-    // Losing this fast path must not turn successful lead delivery into a retry.
     console.error('Transcript capture could not start; manual retry required')
   }
 }
 
-/** One bounded note per invocation; cron also recovers interrupted after() work. */
 export async function processTranscriptCapture(leadId?: number) {
   const config = serverConfig.transcriptCapture
   if (!config?.enabled) return { state: 'disabled' }

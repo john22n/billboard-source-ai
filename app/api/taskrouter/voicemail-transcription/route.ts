@@ -14,13 +14,6 @@ function escapeHtml(value: string) {
   )
 }
 
-/**
- * Voicemail Transcription Callback
- *
- * Called by Twilio when transcription is complete.
- * Sends email with full voicemail details including transcription.
- */
-
 import {
   configErrorResponseBody,
   isMissingConfig,

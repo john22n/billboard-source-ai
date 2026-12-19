@@ -3,7 +3,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { Radar, X } from 'lucide-react'
 
-// Midnight after October 20, 2026 in America/Denver (MDT).
 const expiresAt = Date.parse('2026-10-21T00:00:00-06:00')
 const isBeforeExpiry = () => Date.now() < expiresAt
 const hideOnServer = () => false
@@ -13,7 +12,6 @@ function subscribeToExpiry(onChange: () => void) {
   function checkExpiry() {
     onChange()
     if (isBeforeExpiry()) {
-      // Clamp long waits to the browser timer limit, then check again.
       timeout = setTimeout(
         checkExpiry,
         Math.min(expiresAt - Date.now(), 2147483647),

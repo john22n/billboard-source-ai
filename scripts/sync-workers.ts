@@ -1,16 +1,3 @@
-/**
- * Sync Workers Script
- *
- * Creates or updates TaskRouter workers for users
- * that have a Twilio phone number.
- *
- * Safe to re-run:
- * - Updates existing workers
- * - Creates missing workers
- * - Avoids duplicates
- * - Adds rate-limit protection
- */
-
 import twilio from 'twilio'
 import { getDb, closeDb } from '../db'
 import { user } from '../db/schema'
@@ -28,11 +15,9 @@ if (!ACCOUNT_SID || !AUTH_TOKEN || !WORKSPACE_SID || !ACTIVITY_OFFLINE_SID) {
 
 const client = twilio(ACCOUNT_SID, AUTH_TOKEN)
 
-/** Main routing number user */
 const MAIN_ROUTING_NUMBER = '+18338547126'
 const MAIN_ROUTING_EMAIL = 'tech@billboardsource.com'
 
-/** Sleep helper (rate-limit protection) */
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function syncWorkers() {
@@ -40,9 +25,6 @@ async function syncWorkers() {
   console.log('🔄 SYNCING TASKROUTER WORKERS')
   console.log('═══════════════════════════════════════════')
 
-  /** ------------------------------------------------------------------ */
-  /** Fetch existing workers                                             */
-  /** ------------------------------------------------------------------ */
   const existingWorkers = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
     .workers.list({ limit: 200 })
@@ -51,9 +33,6 @@ async function syncWorkers() {
     existingWorkers.map((w) => [w.friendlyName, w]),
   )
 
-  /** ------------------------------------------------------------------ */
-  /** Fetch users with Twilio numbers                                    */
-  /** ------------------------------------------------------------------ */
   const db = await getDb()
   const users = await db
     .select()
@@ -62,9 +41,6 @@ async function syncWorkers() {
 
   console.log(`👥 Found ${users.length} users with Twilio numbers\n`)
 
-  /** ------------------------------------------------------------------ */
-  /** Sync each user                                                     */
-  /** ------------------------------------------------------------------ */
   for (const u of users) {
     console.log(`👤 ${u.email}`)
 
@@ -76,7 +52,7 @@ async function syncWorkers() {
       userId: u.id,
       email: u.email,
       phoneNumber: u.twilioPhoneNumber,
-      available: false, // controlled by presence / UI
+      available: false,
       contact_uri: `client:${u.email}`,
       role: isMainRoutingUser ? 'main-routing' : 'agent',
     }
@@ -106,9 +82,6 @@ async function syncWorkers() {
       continue
     }
 
-    /** ------------------------------------------------------------------ */
-    /** Create new worker                                                  */
-    /** ------------------------------------------------------------------ */
     const worker = await client.taskrouter.v1
       .workspaces(WORKSPACE_SID)
       .workers.create({
@@ -135,9 +108,6 @@ async function syncWorkers() {
   console.log('═══════════════════════════════════════════')
 }
 
-/** ------------------------------------------------------------------ */
-/** RUN                                                                */
-/** ------------------------------------------------------------------ */
 syncWorkers()
   .then(async () => {
     console.log('\n🎉 Sync completed successfully!')

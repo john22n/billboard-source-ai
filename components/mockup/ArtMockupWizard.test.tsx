@@ -49,11 +49,14 @@ const button = (text: string) => {
   if (!found) throw new Error(`Missing button: ${text}`)
   return found
 }
-const body = (call = 0) =>
-  JSON.parse(vi.mocked(fetch).mock.calls[call][1]!.body as string)
+const body = (call = 0) => {
+  const payload = vi.mocked(fetch).mock.calls[call][1]?.body
+  if (typeof payload !== 'string')
+    throw new Error('Expected a JSON request body')
+  return JSON.parse(payload)
+}
 const log = () => container.querySelector('[role="log"]')?.textContent ?? ''
 
-/** A UI message stream response the test writes to chunk by chunk. */
 function openStream() {
   let writer!: UIMessageStreamWriter<WizardReply>
   let done!: () => void
@@ -74,7 +77,6 @@ function openStream() {
   }
 }
 
-/** A complete wizard turn, streamed the way the chat route sends it. */
 function streamed(reply: string, metadata?: WizardReply['metadata']) {
   const stream = openStream()
   stream.write({ type: 'start' })

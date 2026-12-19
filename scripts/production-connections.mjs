@@ -16,7 +16,6 @@ const instance =
   'cs-poc-l0o7at4xalxqxcyxekiay2j:us-central1:billboard-source-db-prod'
 
 function sourceOptions(env) {
-  // Never load dotenv, DATABASE_URL, proxy ports or caller-supplied target names.
   const url = new URL(env.NEON_PRODUCTION_MIGRATION_URL)
   assert(['postgres:', 'postgresql:'].includes(url.protocol))
   assert(
@@ -66,7 +65,6 @@ export async function openProductionConnections(env) {
   let ready = false
   async function close() {
     await Promise.allSettled(clients.map((client) => client.end()))
-    // Connector 1.13 close() rejects after a failed initial refresh.
     if (ready)
       await Promise.allSettled([
         Promise.resolve().then(() => connector.close()),

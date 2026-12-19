@@ -24,7 +24,6 @@ async function check() {
     console.log('')
   }
 
-  // Check for trunk/SIP configuration that might limit concurrent calls
   console.log('═══════════════════════════════════════════')
   console.log('📊 ACCOUNT LIMITS')
   console.log('═══════════════════════════════════════════\n')

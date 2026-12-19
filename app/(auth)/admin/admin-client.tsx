@@ -90,7 +90,6 @@ interface ReportedIssue {
   createdAt: string
 }
 
-// Define a type for the cost parameter
 type CostValue =
   | string
   | number
@@ -672,10 +671,8 @@ function CostsTab({
         </TableFooter>
       </Table>
 
-      {/* OpenAI API Usage (Last 30 Days) */}
       <OpenAIUsageDisplay {...{ usageLoading, usageError, openaiUsage }} />
 
-      {/* Twilio Usage (Current & Last Month) */}
       <TwilioUsageDisplay {...{ twilioLoading, twilioError, twilioUsage }} />
     </TabsContent>
   )
@@ -874,7 +871,6 @@ function LeadsTab({
 }: LeadsTabProps) {
   return (
     <>
-      {/* Nutshell CRM Leads Tab - tech@ only */}
       {showLeadsTab && (
         <TabsContent value="leads">
           <div className="space-y-4">
@@ -905,7 +901,6 @@ function LeadsTab({
               </Button>
             </div>
 
-            {/* Sync progress bar */}
             {syncingLeads && syncProgress && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-sm text-muted-foreground">
@@ -943,7 +938,6 @@ function LeadsTab({
               </div>
             )}
 
-            {/* Stats cards */}
             {leadStats && (
               <div className="grid grid-cols-4 gap-3">
                 <div className="p-3 bg-muted rounded-lg border text-center">
@@ -971,7 +965,6 @@ function LeadsTab({
               </div>
             )}
 
-            {/* Won revenue */}
             {leadStats && leadStats.wonCount > 0 && (
               <div className="p-4 bg-green-50 rounded-lg border border-green-200">
                 <div className="flex items-center gap-2 mb-1">
@@ -1235,18 +1228,10 @@ function useUserController() {
   }
 }
 
-function useLeadSync(initialLeadStats: LeadStats | null) {
+function useLeadSync() {
   const router = useRouter()
-  const [leadStats, setLeadStats] = useState<LeadStats | null>(initialLeadStats)
   const [syncingLeads, setSyncingLeads] = useState(false)
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null)
-
-  useEffect(() => {
-    // Lead stats are refreshed by the server and intentionally mirrored locally
-    // so an in-progress client sync can update the same value.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setLeadStats(initialLeadStats)
-  }, [initialLeadStats])
 
   const handleSyncLeads = async () => {
     setSyncingLeads(true)
@@ -1287,7 +1272,6 @@ function useLeadSync(initialLeadStats: LeadStats | null) {
   }
 
   return {
-    leadStats,
     syncingLeads,
     syncProgress,
     handleSyncLeads,
@@ -1332,7 +1316,6 @@ export default function AdminClient({
     resolvingIssueId,
     workerAvailability,
     availabilityLoading,
-    leadStats,
     syncingLeads,
     syncProgress,
     toggleSelect,
@@ -1346,7 +1329,7 @@ export default function AdminClient({
   } = {
     ...useRemoteAdminData(),
     ...useUserController(),
-    ...useLeadSync(initialLeadStats),
+    ...useLeadSync(),
   }
   const totalCost = getTotalCost(initialCosts)
   const showLeadsTab = sessionEmail === 'tech@billboardsource.com'
@@ -1434,7 +1417,7 @@ export default function AdminClient({
             handleSyncLeads,
             syncingLeads,
             syncProgress,
-            leadStats,
+            leadStats: initialLeadStats,
           }}
         />
       </Tabs>

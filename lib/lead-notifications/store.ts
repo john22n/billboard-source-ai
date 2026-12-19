@@ -9,7 +9,6 @@ export const clearedEventId = 'cleared:v1'
 export async function deleteExpiredNotifications() {
   const db = await getDb()
   const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-  // Keep only a lead ID for replay protection, atomically with the deletion.
   const result = await db.execute(sql`
     WITH expired AS (
       DELETE FROM ${leadNotifications}

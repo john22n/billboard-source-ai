@@ -32,61 +32,47 @@ interface ContactInfo {
 
 interface NutshellLeadRequest {
   mockupImage?: MockupImage
-  // Primary contact info (for backwards compatibility)
   name: string
   position: string
   phone: string
   email: string
 
-  // Additional contacts
   additionalContacts?: ContactInfo[]
 
-  // Account/Business info
   entityName: string
   website: string
 
-  // Lead classification
   typeName: string | null
   businessName: string
   leadType: 'Availer' | 'Panel Requester' | 'Tire Kicker' | null
 
-  // Billboard experience
   billboardsBeforeYN: string
   billboardsBeforeDetails: string
 
-  // Campaign details
   billboardPurpose: string
   accomplishDetails: string
   targetAudience: string
 
-  // Location
   targetCity: string
   state: string
   targetArea: string
 
-  // Timeline & preferences
   startMonth: string
   campaignLength: string
   boardType: string
 
-  // Business context
   hasMediaExperience: boolean | string | null
   yearsInBusiness: string
 
-  // Decision making
   decisionMaker: 'alone' | 'partners' | 'boss' | 'committee' | null
 
-  // Notes
   notes: string
   sendOver: string[]
 
-  // Budget
   budget: string
 
-  // Ballpark (rate estimate)
   ballpark: string
 
-  // Transcript
   transcript: string
 }
 
@@ -485,7 +471,6 @@ async function createLeadAndPersist(options: {
     contactIds,
     accountId,
   } = options
-  // A lost RPC response can still mean the CRM committed the creation.
   const result = await nutshellRequest('newLead', { lead }, credentials).catch(
     () => null,
   )
@@ -534,7 +519,6 @@ async function createLeadAndPersist(options: {
       )
       await attachMockup(leadId, options.mockupImage, credentials)
     } catch {
-      // Lead creation succeeded. Retry only the image against this exact lead.
       imageAttachmentFailed = true
     }
   }
@@ -570,7 +554,6 @@ async function preflightIntake(
       },
       { status: 400 },
     )
-  // Catch sequential retries; the UUID constraint still guards racing local writes.
   const ids = capture.inquiries.map(({ id }) => id)
   if (!ids.length) return capture
   try {

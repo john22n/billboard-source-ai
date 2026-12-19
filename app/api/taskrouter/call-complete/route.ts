@@ -1,13 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Conference Status Callback
- *
- * Called when conference events occur (start, end, join, leave).
- * Completes the task when the conference ends.
- * If the conference ended without being answered, redirects caller to voicemail.
- * Worker reset is handled by reservation.canceled in events/route.ts.
- */
 import twilio from 'twilio'
 import { z } from 'zod'
 import { recordMissedAttempt } from '@/lib/call-attempt-outcomes'
@@ -45,7 +37,6 @@ function providerError(error: unknown) {
 }
 
 function taskVersion(client: TwilioClient) {
-  // Never silently turn a conditional task write into an unconditional one.
   return z.string().min(1).parse(client.httpClient.lastResponse?.headers.etag)
 }
 
@@ -59,7 +50,6 @@ function shouldDeliverHandoff(
     return isActiveTask(status)
   if (handoff.delivered) return false
   if (!['assigned', 'wrapping', 'completed'].includes(status)) return false
-  // Concurrent deliveries wait; an abandoned lease expires after one minute.
   if (handoff.leaseUntil > Date.now())
     throw Object.assign(new Error('Conference handoff is in progress'), {
       status: 503,
@@ -104,8 +94,6 @@ async function redirectActiveCaller(
     })
     console.log('✅ Caller redirected to retry-or-overflow')
   } catch (error) {
-    // The caller can hang up between fetch and update. Twilio rejects a
-    // redirect of a finished call with 21220; no further action is needed.
     if (providerError(error).code === 21220) {
       console.log('ℹ️ Caller hung up during redirect — skipping redirect')
       return
@@ -143,7 +131,6 @@ async function claimConferenceHandoff(options: ConferenceEnd) {
   const etag = taskVersion(client)
   const attributes = JSON.parse(current.attributes || '{}')
   const active = isActiveTask(current.assignmentStatus)
-  // Participants only lists active calls, not historical answers.
   if (readCallOffer(attributes)?.status === 'answered') {
     if (active)
       await task.update({
@@ -187,8 +174,6 @@ async function releaseConferenceHandoff(
   claim: NonNullable<Awaited<ReturnType<typeof claimConferenceHandoff>>>,
 ) {
   const { task, attributes } = claim
-  // A wrap-up callback may have completed the task since our claim.
-  // Release only our lease using the latest version and attributes.
   const current = await task.fetch()
   const etag = taskVersion(client)
   const currentAttributes = JSON.parse(current.attributes || '{}')
@@ -219,7 +204,6 @@ async function deliverConferenceHandoff(
   let etag = claim.etag
   let delivered = false
   try {
-    // Twilio requires separate requests for attributes and terminal status.
     if (claim.active) {
       await task.update({
         ifMatch: etag,
@@ -260,13 +244,8 @@ async function deliverConferenceHandoff(
       }),
     })
   } catch (error) {
-    // Do not clear another callback's lease or a concurrently saved answer.
-    // If the redirect succeeded but acknowledgement failed, retain the lease;
-    // cross-API delivery is not an exactly-once transaction.
     if (!delivered)
-      await releaseConferenceHandoff(client, claim).catch(() => {
-        // Preserve the original failure if cleanup also fails or conflicts.
-      })
+      await releaseConferenceHandoff(client, claim).catch(() => {})
     throw error
   }
 }
@@ -282,8 +261,6 @@ async function handleConferenceEnd(options: ConferenceEnd) {
       return
     } catch (error) {
       const { status } = providerError(error)
-      // Re-read on a version conflict, or a task transition rejected before
-      // claiming. Never turn a call-redirect error into a successful callback.
       if (attempt === 2 || !(status === 412 || (!claimed && status === 400)))
         throw error
     }
@@ -348,8 +325,6 @@ export async function POST(req: Request) {
 
     return new Response('OK', { status: 200 })
   } catch (error) {
-    // Provider messages may contain phone numbers or request URLs. Retain only
-    // numeric diagnostics so unexpected failures remain actionable and private.
     console.error('❌ Conference status callback failed', providerError(error))
     return new Response('Error', { status: 500 })
   }

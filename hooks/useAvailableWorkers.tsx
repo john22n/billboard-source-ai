@@ -23,7 +23,7 @@ interface UseAvailableWorkersResult {
   error: string | null
 }
 
-const POLL_INTERVAL = 2_000
+const WORKER_POLL_INTERVAL_MS = 2_000
 
 async function requestWorkers(signal: AbortSignal) {
   const response = await fetch('/api/workers/available', {
@@ -79,7 +79,7 @@ export function AvailableWorkersProvider({
 
     const scheduleNextPoll = () => {
       clearTimeoutIfScheduled()
-      if (canPoll()) timeout = setTimeout(fetchWorkers, POLL_INTERVAL)
+      if (canPoll()) timeout = setTimeout(fetchWorkers, WORKER_POLL_INTERVAL_MS)
     }
 
     const fetchWorkers = async () => {

@@ -77,7 +77,6 @@ function assertTrustedWorkflow(env) {
   assert(env.GH_TOKEN, 'GitHub read token is required')
 }
 
-/** Read-only admission check, shared by preflight and the approved runner. */
 export async function verifyProductionPromotion({
   env = process.env,
   event,
@@ -159,8 +158,6 @@ async function verifyDeploymentApproval(get, env, sha) {
   const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt } = env
   assert.match(id, /^\d+$/, 'Invalid approval run ID')
   assert.match(attempt, /^[1-9]\d*$/, 'Invalid approval attempt')
-  // Reviews are run-scoped. Only the deployment history links the environment
-  // wait to the specific job that GitHub released on this attempt.
   const { jobs } = await get(`/actions/runs/${id}/attempts/${attempt}/jobs`)
   const matches = jobs.filter((job) => job.name === `Approve schema for ${sha}`)
   assert.equal(matches.length, 1, 'Expected one approval job for this release')

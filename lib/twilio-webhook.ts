@@ -3,7 +3,6 @@ import 'server-only'
 import twilio from 'twilio'
 import { serverConfig } from '@/lib/config'
 
-/** Validates a Twilio webhook without consuming the request body. */
 export async function isValidTwilioWebhook(req: Request): Promise<boolean> {
   const authToken = serverConfig.twilio.authToken
   const signature = req.headers.get('X-Twilio-Signature')

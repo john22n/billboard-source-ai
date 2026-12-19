@@ -49,7 +49,6 @@ async function main() {
       },
     )
     assert.ok(response.ok, `Vercel read failed: HTTP ${response.status}`)
-    // Never print raw responses: deployment/alias metadata can contain secrets.
     return response.json()
   }
   const current = await get(`/v4/aliases/${alias}`)

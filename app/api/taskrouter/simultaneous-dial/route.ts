@@ -1,25 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Simultaneous Ring TwiML Handler
- *
- * Returns a <Dial> that rings BOTH the worker's browser client (via <Client>)
- * and their personal cell phone (via <Number>) simultaneously.
- *
- * The <Number> tag uses a `url` attribute pointing to cell-screen, which plays
- * a "Press 1 to accept" prompt when the cell answers. This prevents carrier
- * voicemail from silently stealing the call — voicemail can't press 1, so it
- * times out, the cell leg hangs up, and simultaneous-dial-complete re-enqueues.
- *
- * Query parameters (appended by the assignment callback):
- *   taskSid        — TaskRouter Task SID
- *   workspaceSid   — TaskRouter Workspace SID
- *   clientIdentity — Twilio Client identity string
- *   cellPhone      — E.164 personal cell number
- *   callerFrom     — Real caller E.164 number from task attributes
- *   workerSid      — TaskRouter Worker SID (passed through to dial-complete)
- */
-
 import { serverConfig } from '@/lib/config'
 
 export async function POST(req: Request) {
@@ -54,7 +34,6 @@ export async function POST(req: Request) {
 
     const callerId = callerFrom || businessNumber
 
-    // ── dial-complete callback ────────────────────────────────────────────────
     const dialCompleteUrl = new URL(
       `${appUrl}/api/taskrouter/simultaneous-dial-complete`,
     )
@@ -64,7 +43,6 @@ export async function POST(req: Request) {
     dialCompleteUrl.searchParams.set('reservationSid', reservationSid)
     serverConfig.app.addVercelBypassToken(dialCompleteUrl)
 
-    // ── browser client status callback ───────────────────────────────────────
     const clientStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
     clientStatusUrl.searchParams.set('leg', 'browser')
     clientStatusUrl.searchParams.set('taskSid', taskSid)
@@ -73,13 +51,11 @@ export async function POST(req: Request) {
     clientStatusUrl.searchParams.set('reservationSid', reservationSid)
     serverConfig.app.addVercelBypassToken(clientStatusUrl)
 
-    // ── cell child-leg status callback ───────────────────────────────────────
     const cellStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
     cellStatusUrl.searchParams.set('leg', 'cell')
     cellStatusUrl.searchParams.set('taskSid', taskSid)
     serverConfig.app.addVercelBypassToken(cellStatusUrl)
 
-    // ── cell screening URL ────────────────────────────────────────────────────
     const cellScreenUrl = new URL(`${appUrl}/api/taskrouter/cell-screen`)
     cellScreenUrl.searchParams.set('taskSid', taskSid)
     cellScreenUrl.searchParams.set('workspaceSid', workspaceSid)

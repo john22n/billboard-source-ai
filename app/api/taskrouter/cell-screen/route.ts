@@ -1,17 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Cell Screen — Call Screening Prompt
- *
- * Called by Twilio via the <Number url="..."> attribute in simultaneous-dial
- * when the cell phone answers. Plays a prompt asking the worker to press 1.
- *
- * - Worker presses 1 → cell-screen-accept completes screening → call connects
- * - Worker presses anything else or no input → <Hangup/> → cell leg drops
- *   → simultaneous-dial-complete fires with no-answer → re-enqueues caller
- * - Carrier voicemail answers → can't press 1 → times out → same no-answer path
- */
-
 import { serverConfig } from '@/lib/config'
 
 export async function POST(req: Request) {
@@ -21,7 +9,6 @@ export async function POST(req: Request) {
   try {
     const appUrl = serverConfig.app.baseUrlFromRequest(req.url)
 
-    // ── action URL for the gather ─────────────────────────────────────────────
     const acceptUrl = new URL(`${appUrl}/api/taskrouter/cell-screen-accept`)
     const query = new URL(req.url).searchParams
     for (const key of [

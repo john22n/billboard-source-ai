@@ -12,7 +12,6 @@ permissions:
   actions: read
 
 env:
-  NODE_VERSION: 22
   PNPM_VERSION: 10.33.2
   PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
 
@@ -28,15 +27,13 @@ jobs:
     outputs:
       release-sha: ${{ steps.verify.outputs.release-sha }}
     steps:
-      # Control code comes from the trusted default-branch workflow revision,
-      # never from an upstream artifact or an unverified candidate checkout.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - id: verify
         run: node scripts/verify-production-promotion.mjs
         env:
@@ -60,7 +57,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - uses: pnpm/action-setup@v6
         with:
           version: ${{ env.PNPM_VERSION }}
@@ -88,7 +85,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: cloud-sql-production
-    # Independent of main CI. Never cancel a possibly active migration.
     concurrency:
       group: cloud-sql-billboard-prod-migrations
       cancel-in-progress: false
@@ -104,7 +100,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version-file: .node-version
       - name: Revalidate after environment approval
         id: verify
         run: node scripts/verify-production-promotion.mjs

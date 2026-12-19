@@ -1,7 +1,3 @@
-/**
- * Shared Nutshell JSON-RPC transport. Callers interpret RPC errors and own
- * retry policy; automatically retrying a write can create duplicate records.
- */
 export async function nutshellRequest(
   method: string,
   params: Record<string, unknown>,

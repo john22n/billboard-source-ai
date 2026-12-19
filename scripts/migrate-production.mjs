@@ -33,7 +33,6 @@ async function finishCopy(source, destination, report, options) {
     await readBack(source, options.connectDestination, report, options.mode)
     return { ...report, outcome: 'rolled-back' }
   }
-  // End the source snapshot so the final fence check reads current catalogs.
   await source.query('ROLLBACK')
   await assertWriteFences(source, destination)
   let outcome = 'commit-unknown'
@@ -52,7 +51,6 @@ async function finishCopy(source, destination, report, options) {
   }
 }
 
-/** Dedicated connected clients only. Default is a full copy followed by rollback. */
 export async function migrateProduction(
   source,
   destination,
@@ -81,8 +79,6 @@ export async function migrateProduction(
       connectDestination,
     })
   } finally {
-    // Cleanup must never replace a commit-unknown error. The owner closes both
-    // clients; session locks also disappear on disconnect.
     await Promise.allSettled([
       source.query('ROLLBACK'),
       destination.query('ROLLBACK'),
@@ -187,8 +183,6 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   main().catch((error) => {
-    // PG details can contain records, credentials or SQL. Only our outcome and
-    // metadata-only manifest are safe to print. Never automatically retry.
     if (error.outcome) {
       console.error(
         `Import ${error.outcome}; keep maintenance active; do not retry.`,

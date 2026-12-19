@@ -112,8 +112,6 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // Vercel cron schedules use UTC. The route runs at both possible UTC hours
-    // for 7 PM Central, then skips the invocation that does not match CST/CDT.
     if (!isCentralLogoutHour()) {
       return NextResponse.json({ success: true, skipped: true })
     }

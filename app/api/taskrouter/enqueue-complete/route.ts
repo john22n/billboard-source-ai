@@ -18,9 +18,6 @@ export async function POST(req: Request) {
     console.log('QueueTime:', queueTime, 'seconds')
     console.log('═══════════════════════════════════════════')
 
-    // ─────────────────────────────────────────────
-    // CALL SUCCESSFULLY CONNECTED
-    // ─────────────────────────────────────────────
     if (queueResult === 'bridged') {
       console.log('✅ Call was bridged to worker')
       return new Response(
@@ -29,9 +26,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // ─────────────────────────────────────────────
-    // CALLER HUNG UP
-    // ─────────────────────────────────────────────
     if (queueResult === 'hangup') {
       console.log('📞 Caller hung up while waiting')
       return new Response(
@@ -40,12 +34,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // ─────────────────────────────────────────────
-    // CALL WAS RE-ENQUEUED (simultaneous-dial-complete retry)
-    // QueueResult="redirected" fires on the OLD enqueue when the call
-    // is handed off to a new <Enqueue> — the new enqueue handles routing,
-    // so we do nothing here and let it play out.
-    // ─────────────────────────────────────────────
     if (queueResult === 'redirected') {
       console.log('🔄 Call was redirected/re-enqueued — no action needed')
       return new Response(
@@ -54,9 +42,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // ─────────────────────────────────────────────
-    // TIMEOUT / NO AGENTS / REJECTED → OVERFLOW (terminal, external)
-    // ─────────────────────────────────────────────
     console.log(`📤 QueueResult="${queueResult}" → overflow`)
 
     const appUrl = serverConfig.app.baseUrlFromRequest(req.url)

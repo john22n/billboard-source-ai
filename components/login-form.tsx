@@ -27,7 +27,6 @@ const subscribe = () => () => {}
 
 export function LoginForm({ className }: { className?: string }) {
   const router = useRouter()
-  // A native submit before hydration would reload the page and lose the email.
   const ready = useSyncExternalStore(
     subscribe,
     () => true,
@@ -119,9 +118,7 @@ export function LoginForm({ className }: { className?: string }) {
       if (verifyRes.ok) {
         showSuccessToast('Passkey registered for faster login next time')
       }
-    } catch {
-      // Silently fail - passkey registration is optional
-    }
+    } catch {}
   }
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
@@ -140,7 +137,6 @@ export function LoginForm({ className }: { className?: string }) {
         announceNotificationSessionChange()
         showSuccessToast('Signed in successfully')
 
-        // Auto-register passkey in background
         registerPasskey()
 
         router.push('/dashboard')

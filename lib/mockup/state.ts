@@ -9,7 +9,6 @@ export const chatMessageSchema = z.object({
 })
 export type ChatMessage = z.infer<typeof chatMessageSchema>
 
-/** Website evidence captured by the wizard's review_website tool. */
 export const brandSchema = z.object({
   website: z.string().max(2000),
   logo: z.string().max(410_000).nullable(),
@@ -21,14 +20,11 @@ export const imageSchema = z.object({
   id: z.string().uuid(),
   advertiser: z.string().max(2000),
   dataUrl: z.string().max(2_800_000).startsWith('data:image/jpeg;base64,'),
-  // New designs carry a bulletin and companion poster under one receipt.
-  // Older browser sessions retain their original single-image behavior.
   posterDataUrl: z
     .string()
     .max(1_500_000)
     .startsWith('data:image/jpeg;base64,')
     .optional(),
-  // Retained so receipts from older city-backdrop sessions still verify.
   backdropDataUrl: z
     .string()
     .max(200_000)
@@ -38,7 +34,6 @@ export const imageSchema = z.object({
 })
 export type MockupImage = z.infer<typeof imageSchema>
 
-/** The exact same files are previewed, downloaded, and delivered to Nutshell. */
 export function mockupFiles(image: MockupImage) {
   return image.posterDataUrl
     ? [
@@ -65,7 +60,6 @@ export function mockupFiles(image: MockupImage) {
       ]
 }
 
-/** Bind both formats together while preserving receipts from older sessions. */
 export function imageReceiptData(
   image: Pick<MockupImage, 'dataUrl' | 'posterDataUrl' | 'backdropDataUrl'>,
 ) {
@@ -96,7 +90,6 @@ export type MockupState = {
   attachments: CreativeAttachment[]
   brand: Brand | null
   image: MockupImage | null
-  /** The receipt-bound original, independent of later design revisions. */
   lastLead: (LeadTarget & { image?: MockupImage }) | null
   attachmentFailed: boolean
 }
@@ -114,10 +107,6 @@ export function restart(): MockupState {
 
 export const START_COMMAND = /^(start|start mockup)[.!]?$/i
 
-/**
- * Current creative context. Only direct facts from the lead form are
- * offered; a caller's phone number is not automatically billboard copy.
- */
 export function leadFormContext(lead: Record<string, unknown> = {}) {
   const value = (key: string) =>
     typeof lead[key] === 'string' && lead[key].trim() ? lead[key].trim() : ''

@@ -97,7 +97,8 @@ it('uploads both formats; a failed poster retries only that file on the original
     'fetch',
     vi.fn(async (url, init) => {
       if (String(url).includes('/file/api/')) {
-        const file = init.body.get('file') as File
+        const file = init.body.get('file')
+        expect(file).toBeInstanceOf(File)
         uploads.push(file.name)
         expect(file.type).toBe('image/jpeg')
         const expected = file.name === bulletinName ? '/9j/2Q==' : '/9j/AA=='
@@ -151,7 +152,6 @@ it('uploads both formats; a failed poster retries only that file on the original
   const callsBeforeRetry = vi.mocked(fetch).mock.calls.length
   expect((await retry(request(73))).status).toBe(400)
   expect((await retry(request(42, ''))).status).toBe(400)
-  // Even a valid independently signed image cannot replace the submitted pair.
   expect(
     (
       await retry(

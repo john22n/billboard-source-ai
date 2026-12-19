@@ -18,7 +18,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // Call DAL function
     const result = await updateLogCost(
       logId,
       session.userId,

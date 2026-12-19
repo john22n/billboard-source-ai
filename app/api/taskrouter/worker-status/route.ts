@@ -1,10 +1,3 @@
-/**
- * Worker Status API
- *
- * Allows reps to toggle their availability status (Available/Unavailable/Offline).
- * Updates both TaskRouter worker activity and database.
- */
-
 import twilio from 'twilio'
 import { getDb } from '@/db'
 import { user } from '@/db/schema'
@@ -34,8 +27,8 @@ function workerStatusErrorResponse(error: unknown) {
 }
 
 async function retryWorkerUpdate(update: () => Promise<void>) {
-  const maxRetries = 3
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  const maxWorkerUpdateAttempts = 3
+  for (let attempt = 1; attempt <= maxWorkerUpdateAttempts; attempt++) {
     try {
       await update()
       return
@@ -43,13 +36,13 @@ async function retryWorkerUpdate(update: () => Promise<void>) {
       const twilioError = err as { status?: number; code?: number }
       if (twilioError.status !== 409 && twilioError.code !== 20409) throw err
       console.warn(
-        `⚠️ Worker update conflict (attempt ${attempt}/${maxRetries}), retrying...`,
+        `⚠️ Worker update conflict (attempt ${attempt}/${maxWorkerUpdateAttempts}), retrying...`,
       )
       await new Promise((resolve) => setTimeout(resolve, 100 * attempt))
     }
   }
   console.warn(
-    `⚠️ Worker update failed after ${maxRetries} retries, continuing with DB update`,
+    `⚠️ Worker update failed after ${maxWorkerUpdateAttempts} retries, continuing with DB update`,
   )
 }
 
@@ -104,7 +97,6 @@ export async function POST(req: Request) {
 
     let workerSid = session.taskRouterWorkerSid
 
-    // Recover an existing email-linked worker if the database SID is missing.
     if (!workerSid) {
       const [existingWorker] = await client.taskrouter.v1
         .workspaces(workspaceSid)
@@ -112,7 +104,6 @@ export async function POST(req: Request) {
       workerSid = existingWorker?.sid
     }
 
-    // Create the email-linked worker only when neither source has one.
     if (!workerSid) {
       console.log('📋 Creating new TaskRouter worker')
 
@@ -133,16 +124,7 @@ export async function POST(req: Request) {
       console.log('✅ Worker created:', workerSid)
     }
 
-    // Update worker activity in TaskRouter with retry for conflicts
     if (workerSid) {
-      // ── Preserve custom worker attributes (simultaneous_ring, cell_phone) ──
-      // Fetch the current Twilio worker attributes and merge them so that any
-      // custom fields set via the Console (e.g. simultaneous_ring: true,
-      // cell_phone: "+1...") are not wiped on every status toggle.
-      // Standard fields (email, available, phoneNumber) are always overwritten
-      // with current values.  contact_uri is preserved if already set to a
-      // custom value (e.g. "client:mcdonald") rather than defaulting to
-      // "client:<email>" which could break the simultaneous-ring <Client> target.
       let existingAttrs: Record<string, unknown> = {}
       try {
         const existingWorker = await client.taskrouter.v1
@@ -151,27 +133,17 @@ export async function POST(req: Request) {
           .fetch()
         existingAttrs = JSON.parse(existingWorker.attributes ?? '{}')
       } catch {
-        // Non-fatal: if the fetch fails we proceed with standard attributes only.
-        // Any custom attrs (simultaneous_ring, cell_phone) will be missing from
-        // this update but will remain in Twilio if the update itself succeeds,
-        // because we merge via spread below.
         console.warn(
           '⚠️ Could not fetch existing worker attributes for merge; proceeding with defaults',
         )
       }
 
-      // Build merged attribute object:
-      //   1. Spread existing attrs to preserve all custom fields
-      //   2. Explicitly set the standard fields that must always reflect DB state
-      //   3. Preserve a custom contact_uri if one was already set (e.g. "client:mcdonald")
-      //      rather than overriding with the email-based default
       const mergedAttributes: Record<string, unknown> = { ...existingAttrs }
       mergedAttributes.email = session.email
       mergedAttributes.available = effectiveStatus === 'available'
       if (session.twilioPhoneNumber) {
         mergedAttributes.phoneNumber = session.twilioPhoneNumber
       }
-      // Only set contact_uri from the email if no custom value already exists
       if (!existingAttrs.contact_uri) {
         mergedAttributes.contact_uri = `client:${session.email}`
       }
@@ -188,7 +160,6 @@ export async function POST(req: Request) {
       })
     }
 
-    // Update database
     const db = await getDb()
     await db
       .update(user)

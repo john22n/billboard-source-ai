@@ -151,7 +151,6 @@ function changeKinds(
       kinds.map((kind) => sql`${kind}`),
       sql`, `,
     )}]::text[]`
-  // Compare as decimals, not JS floats or differently formatted strings.
   return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
     OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
     OR ${JSON.stringify(before.budget ?? null)}::jsonb IS DISTINCT FROM ${JSON.stringify(current.budget ?? null)}::jsonb
@@ -166,7 +165,6 @@ async function fetchLeadSnapshot(leadId: number) {
   return snapshotLead(lead)
 }
 
-/** Re-fetch authoritative state. A webhook's timestamp is NOT the time of this snapshot. */
 export async function refreshTrackedLead(
   leadId: number,
   trigger: Trigger = {},
@@ -194,8 +192,6 @@ export async function refreshTrackedLead(
   const before = previous?.snapshot
   const kinds = changeKinds(before, snapshot)
   const observedAt = new Date().toISOString()
-  // Optimistic fencing: a fetch started against an old version cannot overwrite
-  // a newer observation. State and history commit in ONE statement, also on Neon HTTP.
   const saved = await db.execute(sql`
     WITH saved AS (
       INSERT INTO lead_tracking_state (lead_id, version, snapshot, synced_at)
@@ -220,12 +216,9 @@ export async function refreshTrackedLead(
     throw new Error('Lead tracking observation superseded; retry')
 }
 
-/** Current state plus immutable baseline/stage/status/value observations, oldest first. */
 export async function readTrackedLead(leadId: number) {
   id.parse(leadId)
   const db = await getDb()
-  // One database snapshot prevents a read racing a transition from returning
-  // old current state alongside newer history (or the reverse).
   const rows = await db
     .select({
       current: {
@@ -256,7 +249,6 @@ export async function readTrackedLead(leadId: number) {
   }
 }
 
-/** Reconcile only IDs recorded when this platform created a new Nutshell lead. */
 export async function reconcileLeadPage(page: number) {
   z.number().int().min(1).max(1000000).parse(page)
   completeStage()
@@ -292,7 +284,6 @@ export async function processLeadTracking() {
   const db = await getDb()
   const deadline = Date.now() + 260_000
   await queueStaleLeads(db)
-  // Freeze eligibility so a failed request cannot consume the night in retries.
   const cutoff = (await db.execute(sql`SELECT now()::text AS cutoff`)).rows[0]
     .cutoff
   let processed = 0
@@ -347,7 +338,6 @@ export async function processLeadTracking() {
 }
 
 async function queueStaleLeads(db: Awaited<ReturnType<typeof getDb>>) {
-  // Rotate stale leads regardless of open/closed status, so reopenings are found.
   const stale = await db
     .select({
       leadId: nutshellLeads.nutshellLeadId,
@@ -365,7 +355,6 @@ async function queueStaleLeads(db: Awaited<ReturnType<typeof getDb>>) {
           isNull(leadTrackingState.leadId),
           lte(leadTrackingState.syncedAt, new Date(Date.now() - 3600000)),
         ),
-        // Webhook and retry jobs already refresh the authoritative snapshot.
         sql`NOT EXISTS (SELECT 1 FROM lead_tracking_inbox i
           WHERE i.lead_id = ${nutshellLeads.nutshellLeadId} AND i.processed_at IS NULL)`,
       ),

@@ -20,7 +20,6 @@ import {
   unauthenticatedRateLimitIdentities,
 } from '@/lib/rate-limit'
 
-// define zod schema for signin validation
 const SignInSchema = z.object({
   email: z
     .string()
@@ -32,7 +31,6 @@ const SignInSchema = z.object({
   password: z.string().min(6, 'Password is required').max(128),
 })
 
-// define zod for signup validation
 const SignUpSchema = z
   .object({
     email: z
@@ -66,7 +64,6 @@ const INVALID_CREDENTIALS_RESPONSE: ActionResponse = {
   errors: { email: ['Invalid email or password'] },
 }
 
-// Cost-10 sentinel keeps unknown-account and wrong-password paths comparable.
 const DUMMY_PASSWORD_HASH =
   '$2b$10$vHD9aiVqXpjS7cwiqkJdMeKa0BywYh13fscFrGo5R8YQ6lCK5a8y2'
 
@@ -132,7 +129,6 @@ async function completeSignIn(
 export async function signIn(formData: FormData): Promise<ActionResponse> {
   let stage: AuthenticationStage = 'password.input'
   try {
-    // extract data from form
     const data = {
       email: formData.get('email') as string,
       password: formData.get('password') as string,
@@ -177,21 +173,17 @@ export async function signUp(
       }
     }
 
-    // extract data from form
     const data = {
       email: formData.get('email') as string,
       password: formData.get('password') as string,
       confirmPassword: formData.get('confirmPassword') as string,
     }
 
-    // get admin checkbox value
     const isAdmin = formData.get('isAdmin') === 'on'
     const role = isAdmin ? 'admin' : 'user'
 
-    // get twilio phone number
     const twilioPhoneNumber = formData.get('twilioPhoneNumber') as string | null
 
-    // validate with zod
     const validationResult = SignUpSchema.safeParse(data)
     if (!validationResult.success) {
       return {
@@ -201,7 +193,6 @@ export async function signUp(
       }
     }
 
-    // check if user already exist
     const existingUser = await getUserByEmail(data.email)
     if (existingUser) {
       return {
@@ -213,7 +204,6 @@ export async function signUp(
       }
     }
 
-    // create new user with role and twilio phone number
     const user = await createUser(
       data.email,
       data.password,

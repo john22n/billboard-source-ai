@@ -19,8 +19,6 @@ type CloudSqlConfig = NonNullable<ServerConfig['database']['cloudSql']>
 export async function createCloudSqlPool(config: CloudSqlConfig) {
   const federation = config.federation
   const audience = `https:${federation.audience}`
-  // Shared renewal keeps its initiating deadline and request context. Later
-  // callers have independent checkout deadlines and cannot extend this budget.
   const refreshDeadline = new AsyncLocalStorage<number>()
   const auth = new IdentityPoolClient({
     type: 'external_account',
@@ -40,7 +38,6 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
           deadline,
         )
         const verify = async () => {
-          // Also checks wall time after suspension, before starting more I/O.
           await beforeAcquisitionDeadline(Promise.resolve(), deadline)
           return beforeAcquisitionDeadline(
             verifyVercelOidcToken(token, {
@@ -64,8 +61,6 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
             delay(200 + Math.floor(Math.random() * 100)),
             deadline,
           )
-          // Retry before the connector retains a failed renewal for 30s.
-          // Token exchange, identity failures and SQL are never replayed here.
           return verify()
         })
         if (
@@ -91,8 +86,6 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
   let options: Awaited<ReturnType<Connector['getReadyOptions']>>
   try {
     const deadline = Date.now() + 10_000
-    // Enable on-demand renewal before returning, even if no checkout follows.
-    // Background timers must not inherit this initialization deadline.
     options = await refreshDeadline.run(deadline, () =>
       beforeAcquisitionDeadline(
         connector.getReadyOptions(connection),
@@ -100,7 +93,6 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
       ),
     )
   } catch (error) {
-    // The pinned patch handles rejected and still-pending initial refreshes.
     connector.close()
     throw error
   }
@@ -114,7 +106,6 @@ export async function createCloudSqlPool(config: CloudSqlConfig) {
       connectionTimeoutMillis: 10_000,
       idleTimeoutMillis: 5_000,
       allowExitOnIdle: true,
-      // The connector owns transport encryption and certificate verification.
       ssl: false,
     },
     async () => {

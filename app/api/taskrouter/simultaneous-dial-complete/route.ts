@@ -1,26 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Simultaneous Dial Complete Handler
- *
- * Called by Twilio as the <Dial action> callback when the simultaneous ring
- * attempt finishes — regardless of outcome.
- *
- * Routing logic:
- *   - DialBridged=true            → clean hangup after the bridged call ends
- *   - completed but not bridged   → treat as no-answer (screening did not connect)
- *   - canceled / no-answer        → reset worker to back of queue, re-enqueue with
- *                                   retried=true + excluded_workers so TaskRouter
- *                                   skips cell user on the next attempt
- *   - canceled / no-answer (retried=true) → voicemail (prevent loop)
- *   - busy / failed               → voicemail
- *
- * Query parameters:
- *   taskSid      — TaskRouter Task SID
- *   workspaceSid — TaskRouter Workspace SID
- *   workerSid    — The worker SID that just missed the call (to exclude)
- */
-
 import twilio from 'twilio'
 import {
   recordAcceptedAttempt,
@@ -157,8 +136,6 @@ async function handleGenuineAnswer(options: {
   console.log(
     `📞 DialBridged=true duration=${durationSeconds ?? 'unknown'}s — bridged call ended, hanging up cleanly`,
   )
-  // Simultaneous ring is authoritative here because reservation.accepted fires
-  // early, when Twilio redirects rather than when the rep actually answers.
   await recordAcceptedAttempt({ reservationSid, workerSid })
   await completeAnsweredTask(client, workspaceSid, taskSid)
   await switchWorkerToAvailable(
@@ -281,20 +258,14 @@ export async function POST(req: Request) {
       dialCallStatus,
     )
 
-    // This Sales Rep's Call Attempt did not result in a genuine answer →
-    // record it as Missed (idempotent; suppressed if the rep just rejected).
     await recordMissedAttempt({ reservationSid, workerSid })
 
-    // ── Routing state: have we exhausted the allowed Sales Rep attempts? ──────
     const callSid = (taskAttributes.call_sid as string | undefined) ?? null
     const callerFrom = (taskAttributes.from as string | undefined) ?? null
 
-    // Same two-distinct-reps-then-overflow decision used by the conference path.
     const routing = computeMissedAttemptRouting(taskAttributes, workerSid)
 
-    // ── canceled or no-answer → reset worker, then re-enqueue or overflow ─────
     if (dialCallStatus === 'canceled' || dialCallStatus === 'no-answer') {
-      // Reset worker to back of queue since they missed the call
       await resetWorkerToBack(client, workspaceSid, workerSid, activitySids)
 
       if (routing.shouldOverflow) {
@@ -321,7 +292,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // ── busy / failed → terminal overflow ────────────────────────────────────
     console.log(
       `📤 DialCallStatus="${dialCallStatus}" — redirecting to overflow`,
     )

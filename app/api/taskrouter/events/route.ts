@@ -1,10 +1,3 @@
-/**
- * TaskRouter Event Callback
- *
- * Logs TaskRouter events for debugging and monitoring.
- * Voicemail redirect is handled by the assignment callback using redirect instruction.
- */
-
 import twilio from 'twilio'
 import { getDb } from '@/db'
 import { user } from '@/db/schema'
@@ -78,7 +71,6 @@ async function handleReservationAccepted(
   console.log(`✅ Reservation accepted by worker: ${workerSid}`)
   if (!workerSid) return
 
-  // Skip Busy switch for voicemail worker.
   const workerAttrsRaw = formData.get('WorkerAttributes') as string
   const workerAttrs = JSON.parse(workerAttrsRaw || '{}')
   if (workerAttrs.email === 'voicemail@system') {
@@ -97,8 +89,6 @@ async function handleReservationAccepted(
     })
   }
 
-  // Simultaneous-ring workers accept the reservation before the rep answers,
-  // so simultaneous-dial-complete records their accepted attempt instead.
   if (!workerAttrs.simultaneous_ring) {
     await recordAcceptedAttempt({ reservationSid, workerSid })
   }
@@ -136,7 +126,6 @@ async function handleWorkerActivityUpdate(
   const newStatus = getActivityMap()[activitySid] || 'offline'
   console.log(`   Status: ${newStatus}`)
 
-  // Busy is transient and set automatically, so it is not persisted.
   if (newStatus === 'busy') {
     console.log('   ⏭️ Skipping DB update for Busy activity')
     return
@@ -189,15 +178,11 @@ async function handleTaskRouterEvent(formData: FormData) {
 
     case 'reservation.canceled':
       console.log(`❌ Reservation canceled for worker: ${workerSid}`)
-      // Missed (suppressed if the rep just explicitly rejected this attempt).
       await handleMissedReservation(reservationSid, workerSid, 'cancellation')
       break
 
     case 'reservation.rejected':
       console.log(`🚫 Reservation rejected by worker: ${workerSid}`)
-      // The explicit browser Reject is recorded by the browser endpoint and
-      // stamps last_reject_at, so recordMissedAttempt is suppressed within the
-      // window and the attempt is not double-counted.
       await handleMissedReservation(reservationSid, workerSid, 'rejection')
       break
 
@@ -212,10 +197,6 @@ async function handleTaskRouterEvent(formData: FormData) {
       break
 
     case 'task.wrapup': {
-      // Conference calls enter wrapping when they end. That still consumes
-      // voice capacity even if the worker's activity is already Available.
-      // We have no manual after-call work, so release the slot here rather
-      // than relying on the separate conference-end callback arriving.
       const taskSid = formData.get('TaskSid') as string
       const { accountSid, authToken } =
         serverConfig.twilio.requireAccountCredentials()
@@ -224,7 +205,6 @@ async function handleTaskRouterEvent(formData: FormData) {
         .workspaces(serverConfig.taskRouter.requireWorkspaceSid())
         .tasks(taskSid)
       const current = await task.fetch()
-      // Ignore redeliveries after another callback has completed the task.
       if (current.assignmentStatus === 'wrapping') {
         try {
           await task.update({
@@ -232,7 +212,6 @@ async function handleTaskRouterEvent(formData: FormData) {
             reason: 'Call wrap-up finished; releasing voice capacity',
           })
         } catch (error) {
-          // Conference-end can complete the same task after our initial fetch.
           if ((await task.fetch()).assignmentStatus !== 'completed') throw error
           console.log('Task already completed during wrap-up', { taskSid })
           break

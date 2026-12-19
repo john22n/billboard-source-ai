@@ -1,12 +1,11 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
+import { fromPartial } from '@total-typescript/shoehorn'
 import { createHash } from 'node:crypto'
 import { SignJWT } from 'jose'
 import sharp from 'sharp'
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
-  type TextStreamPart,
-  type ToolSet,
   type UIMessageStreamOptions,
 } from 'ai'
 import { defaultSystemPrompt } from '@/lib/mockup/system-prompt'
@@ -72,11 +71,6 @@ type Options = {
   }>
 }
 
-/**
- * Stands in for streamText: runs the scripted turn (tool calls included) while
- * the response streams, then emits the text and the route's finish metadata as
- * a genuine AI SDK UI message stream.
- */
 const streams =
   (run: (options: Options) => Promise<string>) => (options: Options) => ({
     toUIMessageStreamResponse: (
@@ -94,7 +88,7 @@ const streams =
             writer.write({
               type: 'finish',
               messageMetadata: init.messageMetadata?.({
-                part: { type: 'finish' } as TextStreamPart<ToolSet>,
+                part: fromPartial({ type: 'finish' }),
               }),
             })
           },
@@ -103,7 +97,6 @@ const streams =
   })
 const replies = (text: string) => streams(async () => text)
 
-/** Reads a streamed turn the way the Creative Studio client does. */
 async function readTurn(response: Response) {
   expect(response.status).toBe(200)
   expect(response.headers.get('cache-control')).toBe('no-store')
@@ -284,7 +277,6 @@ it('captures the website logo out of band and signs it for later turns', async (
   expect(typeof data.brand?.receipt).toBe('string')
   expect(JSON.stringify(mocks.streamText.mock.calls[0][0])).not.toContain(png)
 
-  // The signed logo is accepted as the first reference on a later turn.
   mocks.streamText.mockImplementationOnce(
     streams(async ({ tools }) => {
       await tools.generate_billboard.execute({
@@ -385,9 +377,7 @@ it('returns a signed bulletin and matching poster, using the bulletin as the pos
     posterDataUrl: poster,
   })
   expect(data.image?.id).toMatch(/^[0-9a-f-]{36}$/)
-  // An image with no words: the client supplies the ready message.
   expect(data.reply).toBe('')
-  // Neither half of the pair may be replaced or removed under the same receipt.
   for (const changed of [
     { ...data.image, posterDataUrl: jpeg },
     { ...data.image, posterDataUrl: undefined },
@@ -404,7 +394,6 @@ it('returns a signed bulletin and matching poster, using the bulletin as the pos
       ).status,
     ).toBe(400)
   }
-  // The complete pair must verify against the same session.
   mocks.streamText.mockImplementationOnce(
     replies('What would you like changed?'),
   )
@@ -612,7 +601,8 @@ it.each([false, true])(
     expect(posterRequest.get('prompt')).toContain(
       'Mandatory application output contract',
     )
-    const reference = (posterRequest.getAll('image[]') as File[])[0]
+    const reference = posterRequest.get('image[]')
+    assert(reference instanceof File)
     const referenceBytes = Buffer.from(await reference.arrayBuffer())
     expect(await sharp(referenceBytes).metadata()).toMatchObject({
       width: 2304,
@@ -625,12 +615,12 @@ it.each([false, true])(
         .toBuffer(),
     )
     if (revision) {
-      const previous = (await sent[0].formData()).getAll('image[]')[0] as File
+      const previous = (await sent[0].formData()).get('image[]')
+      assert(previous instanceof File)
       expect(
         await sharp(Buffer.from(await previous.arrayBuffer())).metadata(),
       ).toMatchObject({ width: 968, height: 283 })
     }
-    // The complete pair's real receipt is accepted on the next request.
     mocks.streamText.mockImplementationOnce(replies('Ready for changes.'))
     expect(
       (

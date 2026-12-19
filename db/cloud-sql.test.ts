@@ -16,8 +16,6 @@ afterEach(() => {
 })
 
 it('keeps an initialized pool idle without background renewal before its first checkout', async () => {
-  // Keep the installed connector scheduler and readiness implementation. Only
-  // Google API responses are synthetic; no socket or live credentials are used.
   const { SQLAdminFetcher } = await import(
     pathToFileURL(resolve(dist, 'mjs', 'sqladmin-fetcher.js')).href
   )
@@ -51,8 +49,6 @@ it('keeps an initialized pool idle without background renewal before its first c
   })
   try {
     expect(metadata).toHaveBeenCalledTimes(1)
-    // No checkout has occurred to switch the connector to on-demand mode.
-    // Renewal must already be disabled before the initial deadline expires.
     await vi.advanceTimersByTimeAsync(3600000)
     expect(metadata).toHaveBeenCalledTimes(1)
     expect(resource.pool.totalCount).toBe(0)

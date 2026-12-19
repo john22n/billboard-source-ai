@@ -110,7 +110,6 @@ export const schema = z.object({
   reviewer: z.string(),
 })
 
-// Create a separate component for the drag handle
 function DragHandle({ id }: { id: number }) {
   const { attributes, listeners } = useSortable({
     id,
@@ -337,7 +336,6 @@ export function DataTable({
   })
   const sortableId = React.useId()
 
-  // Memoize sensors to prevent recreation on every render
   const sensors = React.useMemo(
     () => [
       { sensor: MouseSensor, options: {} },
@@ -357,9 +355,6 @@ export function DataTable({
     [data],
   )
 
-  // TanStack Table returns non-memoizable functions; React Compiler intentionally
-  // skips this hook per the library's documented compatibility limitation.
-  // eslint-disable-next-line react-hooks/incompatible-library
   const table = useReactTable({
     data,
     columns,

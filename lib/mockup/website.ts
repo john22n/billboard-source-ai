@@ -11,7 +11,6 @@ export function publicAddress(address: string) {
   }
 }
 
-/** DNS is checked AND pinned to the socket. Redirects are checked independently. */
 export async function fetchPublicWebsite(
   input: string,
   maxBytes = 500_000,
@@ -113,22 +112,17 @@ async function findWebsiteLogo($: CheerioAPI, url: URL) {
     if (!src) continue
     try {
       const candidate = new URL(src, url)
-      // Conservative same-origin policy: do not turn site markup into an arbitrary image proxy.
       if (candidate.origin !== url.origin) continue
       const image = await fetchPublicWebsite(candidate.href, 300_000, 0)
       if (!['image/png', 'image/jpeg', 'image/webp'].includes(image.type))
         continue
       return `data:${image.type};base64,${image.bytes.toString('base64')}`
-    } catch {
-      /* Try the next logo explicitly identified by this website. */
-    }
+    } catch {}
   }
   return null
 }
 
 function styleEvidence(css: string) {
-  // Keep palette and typography declarations rather than spending the
-  // evidence budget on unrelated layout rules or font-file data.
   return (
     css.match(
       /(?:^|[;{}])\s*(?:--[\w-]+|[\w-]*color|background(?:-image)?|fill|stroke|font-family|font-weight)\s*:[^;{}]+/gi,
@@ -157,7 +151,6 @@ async function websiteStyles($: CheerioAPI, url: URL) {
   const linked = await Promise.all(
     links.map(async (el) => {
       try {
-        // Each URL and redirect uses the same DNS-pinned public HTTPS checks as the page.
         const css = await fetchPublicWebsite(
           new URL($(el).attr('href')!, url).href,
           100_000,
@@ -167,14 +160,13 @@ async function websiteStyles($: CheerioAPI, url: URL) {
           ? styleEvidence(css.bytes.toString('utf8'))
           : ''
       } catch {
-        return '' // A failed stylesheet must not discard the page's other evidence.
+        return ''
       }
     }),
   )
   return [embedded, ...linked].join('\n')
 }
 
-/** Never searches the web. Logo candidates must be explicitly marked on the supplied site. */
 export async function reviewWebsite(website: string) {
   if (!website)
     return {

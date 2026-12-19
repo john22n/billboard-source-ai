@@ -19,23 +19,15 @@ import { passkey, user } from '@/db/schema'
 import { eq } from 'drizzle-orm'
 import { serverConfig } from '@/lib/config'
 
-// ============================================
-// Configuration
-// ============================================
-
 const rpName = serverConfig.passkey.rpName
 const rpID = serverConfig.passkey.rpId
 const origin = serverConfig.passkey.origin
 
-// ============================================
-// Types
-// ============================================
-
 export interface StoredPasskey {
   id: string
-  viserId: string
-  credentialId: string // Base64URL encoded
-  publicKey: string // Base64 encoded
+  userId: string
+  credentialId: string
+  publicKey: string
   counter: number
   deviceType: CredentialDeviceType | null
   transports: AuthenticatorTransportFuture[] | null
@@ -43,13 +35,6 @@ export interface StoredPasskey {
   createdAt: Date
 }
 
-// ============================================
-// Database Helpers
-// ============================================
-
-/**
- * Get all passkeys for a user
- */
 export async function getPasskeysByUserId(
   userId: string,
 ): Promise<StoredPasskey[]> {
@@ -59,59 +44,58 @@ export async function getPasskeysByUserId(
     .from(passkey)
     .where(eq(passkey.userId, userId))
 
-  return passkeys.map((p) => ({
-    id: p.id,
-    viserId: p.userId,
-    credentialId: p.credentialId,
-    publicKey: p.publicKey,
-    counter: p.counter,
-    deviceType: p.deviceType as CredentialDeviceType | null,
-    transports: p.transports ? JSON.parse(p.transports) : null,
-    name: p.name || 'Passkey',
-    createdAt: p.createdAt,
+  return passkeys.map((passkeyRecord) => ({
+    id: passkeyRecord.id,
+    userId: passkeyRecord.userId,
+    credentialId: passkeyRecord.credentialId,
+    publicKey: passkeyRecord.publicKey,
+    counter: passkeyRecord.counter,
+    deviceType: passkeyRecord.deviceType as CredentialDeviceType | null,
+    transports: passkeyRecord.transports
+      ? JSON.parse(passkeyRecord.transports)
+      : null,
+    name: passkeyRecord.name || 'Passkey',
+    createdAt: passkeyRecord.createdAt,
   }))
 }
 
-/**
- * Get a passkey by credential ID
- */
 export async function getPasskeyByCredentialId(
   credentialId: string,
 ): Promise<StoredPasskey | null> {
   const db = await getDb()
-  const [p] = await db
+  const [passkeyRecord] = await db
     .select()
     .from(passkey)
     .where(eq(passkey.credentialId, credentialId))
     .limit(1)
 
-  if (!p) return null
+  if (!passkeyRecord) return null
 
   return {
-    id: p.id,
-    viserId: p.userId,
-    credentialId: p.credentialId,
-    publicKey: p.publicKey,
-    counter: p.counter,
-    deviceType: p.deviceType as CredentialDeviceType | null,
-    transports: p.transports ? JSON.parse(p.transports) : null,
-    name: p.name || 'Passkey',
-    createdAt: p.createdAt,
+    id: passkeyRecord.id,
+    userId: passkeyRecord.userId,
+    credentialId: passkeyRecord.credentialId,
+    publicKey: passkeyRecord.publicKey,
+    counter: passkeyRecord.counter,
+    deviceType: passkeyRecord.deviceType as CredentialDeviceType | null,
+    transports: passkeyRecord.transports
+      ? JSON.parse(passkeyRecord.transports)
+      : null,
+    name: passkeyRecord.name || 'Passkey',
+    createdAt: passkeyRecord.createdAt,
   }
 }
 
-/**
- * Get user by email (for passkey authentication)
- */
 export async function getUserByEmail(email: string) {
   const db = await getDb()
-  const [u] = await db.select().from(user).where(eq(user.email, email)).limit(1)
-  return u || null
+  const [matchingUser] = await db
+    .select()
+    .from(user)
+    .where(eq(user.email, email))
+    .limit(1)
+  return matchingUser || null
 }
 
-/**
- * Save a new passkey to the database
- */
 export async function savePasskey(data: {
   id: string
   userId: string
@@ -135,9 +119,6 @@ export async function savePasskey(data: {
   })
 }
 
-/**
- * Update passkey counter after successful authentication
- */
 export async function updatePasskeyCounter(
   credentialId: string,
   newCounter: number,
@@ -149,26 +130,15 @@ export async function updatePasskeyCounter(
     .where(eq(passkey.credentialId, credentialId))
 }
 
-/**
- * Delete a passkey
- */
 export async function deletePasskey(passkeyId: string) {
   const db = await getDb()
   await db.delete(passkey).where(eq(passkey.id, passkeyId))
 }
 
-// ============================================
-// Registration (Creating a new passkey)
-// ============================================
-
-/**
- * Generate options for registering a new passkey
- */
 export async function generatePasskeyRegistrationOptions(
   userId: string,
   userEmail: string,
 ): Promise<PublicKeyCredentialCreationOptionsJSON> {
-  // Get existing passkeys to exclude them
   const existingPasskeys = await getPasskeysByUserId(userId)
 
   const options = await generateRegistrationOptions({
@@ -176,15 +146,12 @@ export async function generatePasskeyRegistrationOptions(
     rpID,
     userName: userEmail,
     userDisplayName: userEmail.split('@')[0],
-    // Don't prompt user for additional info
     attestationType: 'none',
-    // Prevent re-registration of existing authenticators
-    excludeCredentials: existingPasskeys.map((p) => ({
-      id: p.credentialId,
-      transports: p.transports || undefined,
+    excludeCredentials: existingPasskeys.map((passkeyRecord) => ({
+      id: passkeyRecord.credentialId,
+      transports: passkeyRecord.transports || undefined,
     })),
     authenticatorSelection: {
-      // Usernameless login requires a discoverable credential.
       residentKey: 'required',
       userVerification: 'preferred',
     },
@@ -193,9 +160,6 @@ export async function generatePasskeyRegistrationOptions(
   return options
 }
 
-/**
- * Verify a registration response and save the passkey
- */
 export async function verifyPasskeyRegistration(
   userId: string,
   response: RegistrationResponseJSON,
@@ -212,10 +176,8 @@ export async function verifyPasskeyRegistration(
   if (verification.verified && verification.registrationInfo) {
     const { credential, credentialDeviceType } = verification.registrationInfo
 
-    // Generate a UUID for the passkey record
     const passkeyId = crypto.randomUUID()
 
-    // Save to database
     await savePasskey({
       id: passkeyId,
       userId,
@@ -231,15 +193,6 @@ export async function verifyPasskeyRegistration(
   return verification
 }
 
-// ============================================
-// Authentication (Signing in with a passkey)
-// ============================================
-
-/**
- * Generate options for authenticating with a passkey
- * If email is provided, only allow that user's passkeys
- * Otherwise, allow any discoverable passkey (usernameless login)
- */
 export async function generatePasskeyAuthenticationOptions(
   email?: string,
 ): Promise<PublicKeyCredentialRequestOptionsJSON> {
@@ -248,12 +201,12 @@ export async function generatePasskeyAuthenticationOptions(
     | undefined
 
   if (email) {
-    const u = await getUserByEmail(email)
-    if (u) {
-      const userPasskeys = await getPasskeysByUserId(u.id)
-      allowCredentials = userPasskeys.map((p) => ({
-        id: p.credentialId,
-        transports: p.transports || undefined,
+    const matchingUser = await getUserByEmail(email)
+    if (matchingUser) {
+      const userPasskeys = await getPasskeysByUserId(matchingUser.id)
+      allowCredentials = userPasskeys.map((passkeyRecord) => ({
+        id: passkeyRecord.credentialId,
+        transports: passkeyRecord.transports || undefined,
       }))
     }
   }
@@ -261,17 +214,12 @@ export async function generatePasskeyAuthenticationOptions(
   const options = await generateAuthenticationOptions({
     rpID,
     userVerification: 'preferred',
-    // If no email provided, don't restrict to specific credentials
-    // This enables "usernameless" authentication with discoverable credentials
     allowCredentials,
   })
 
   return options
 }
 
-/**
- * Verify an authentication response
- */
 export async function verifyPasskeyAuthentication(
   response: AuthenticationResponseJSON,
   expectedChallenge: string,
@@ -279,7 +227,6 @@ export async function verifyPasskeyAuthentication(
   verification: VerifiedAuthenticationResponse
   userId: string
 } | null> {
-  // Find the passkey by credential ID
   const storedPasskey = await getPasskeyByCredentialId(response.id)
 
   if (!storedPasskey) {
@@ -300,16 +247,14 @@ export async function verifyPasskeyAuthentication(
   })
 
   if (verification.verified) {
-    // Update counter to prevent replay attacks
     await updatePasskeyCounter(
       storedPasskey.credentialId,
       verification.authenticationInfo.newCounter,
     )
   }
 
-  // Get the userId from the passkey to identify who logged in
   const db = await getDb()
-  const [p] = await db
+  const [passkeyRecord] = await db
     .select({ userId: passkey.userId })
     .from(passkey)
     .where(eq(passkey.credentialId, response.id))
@@ -317,13 +262,9 @@ export async function verifyPasskeyAuthentication(
 
   return {
     verification,
-    userId: p?.userId || storedPasskey.viserId,
+    userId: passkeyRecord?.userId || storedPasskey.userId,
   }
 }
-
-// ============================================
-// Exports for configuration (used by API routes)
-// ============================================
 
 export const passkeyConfig = {
   rpName,

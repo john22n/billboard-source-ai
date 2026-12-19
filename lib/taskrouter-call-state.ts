@@ -66,8 +66,6 @@ function readConferenceOffer(
   identity: ConferenceAnswerIdentity,
 ) {
   if ('reservationSid' in identity) {
-    // Redirect instructions accept before dialing; only native conference
-    // acceptance proves an answer. Legacy offers need the callback fallback.
     return (
       offerSchema
         .extend({
@@ -105,9 +103,6 @@ async function hasAcceptedReservation(
   )
 }
 
-// Conference-wide URLs retain the first participant's reservation identity.
-// Use the signed acceptance event, or verify the current offer's reservation
-// against Twilio when a matching conference callback arrives first.
 export async function recordConferenceAnswer(
   workspaceSid: string,
   taskSid: string,
@@ -121,7 +116,6 @@ export async function recordConferenceAnswer(
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const current = await task.fetch()
-      // Capture before fetching a reservation, whose response has another ETag.
       const etag = z
         .string()
         .min(1)
@@ -154,8 +148,6 @@ export async function recordConferenceAnswer(
   }
 }
 
-// The task owns the offer's lifetime. Completing/canceling it removes the call
-// from the roster, so a late child-leg callback cannot resurrect an old call.
 export async function recordCallAnswer(
   req: Request,
   formData: FormData,
@@ -164,7 +156,7 @@ export async function recordCallAnswer(
   const query = new URL(req.url).searchParams
   const taskSid = query.get('taskSid')
   const workerSid = query.get('workerSid')
-  if (!taskSid || !workerSid) return // Calls started before this deployment.
+  if (!taskSid || !workerSid) return
 
   const workspaceSid =
     query.get('workspaceSid') ?? serverConfig.taskRouter.requireWorkspaceSid()
@@ -195,8 +187,6 @@ export async function recordCallAnswer(
       })
       return
     } catch (error) {
-      // Re-read after conflicts and transient REST failures, so retries cannot
-      // overwrite a newer reservation or resurrect a completed call.
       if (attempt === 2 || !isRetryableTaskRouterError(error)) throw error
     }
   }

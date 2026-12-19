@@ -3,8 +3,6 @@
 import { Component } from 'react'
 import Spline from '@splinetool/react-spline'
 
-// This decoration must never take down authentication when WebGL or its
-// remote scene is unavailable. The surrounding muted panel is the fallback.
 export class LoginScene extends Component {
   state = { enabled: false }
 

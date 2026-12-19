@@ -36,7 +36,6 @@ export async function updateCellPhone(userId: string, value: string) {
 
 export async function deleteUsers(ids: string[]) {
   try {
-    // Verify user is authenticated
     const session = await getSession()
     if (!session?.userId) {
       return {
@@ -59,7 +58,6 @@ export async function deleteUsers(ids: string[]) {
       }
     }
 
-    // Prevent admin from deleting themselves
     if (ids.includes(session.userId)) {
       return {
         success: false,
@@ -69,7 +67,6 @@ export async function deleteUsers(ids: string[]) {
 
     await deleteUsersByIds(ids)
 
-    // Revalidate the admin page to refresh data
     revalidatePath('/admin')
 
     return { success: true }

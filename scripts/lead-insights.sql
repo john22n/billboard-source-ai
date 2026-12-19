@@ -1,5 +1,3 @@
--- Operator SELECT. Bind creation [start, end), inclusive cutoff (timestamptz),
--- and follow-up days (positive integer). See docs/lead-outcome-tracking.md.
 WITH cohort AS (
   SELECT id, nutshell_lead_id AS lead_id, platform_created_at AS created_at,
          created_by_user_id AS creator_id, intake,
@@ -28,7 +26,6 @@ WITH cohort AS (
   FROM lead_tracking_history h JOIN cohort c USING (lead_id)
   WHERE h.observed_at BETWEEN c.created_at AND $3
   UNION ALL
-  -- Never project a later snapshot backwards, even when earlier checks are known.
   SELECT s.lead_id, NULL, s.synced_at, 'state', NULL, s.snapshot
   FROM lead_tracking_state s JOIN cohort c USING (lead_id)
   WHERE s.synced_at BETWEEN c.created_at AND $3
@@ -52,7 +49,6 @@ WITH cohort AS (
          snapshot @> '{"status":"won","isComplete":true}' AS qualified
   FROM observations o JOIN cohort c USING (lead_id)
 ), conversions AS (
-  -- Simultaneous stage/status rows share a snapshot. Take only the first entry.
   SELECT DISTINCT ON (lead_id) lead_id, observed_at AS first_conversion_at,
          (snapshot->>'value')::numeric AS first_amount, snapshot->>'currency' AS first_currency,
          snapshot->>'closedAt' AS first_crm_closed_at

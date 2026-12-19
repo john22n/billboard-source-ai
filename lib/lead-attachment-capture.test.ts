@@ -6,7 +6,6 @@ import { Pool } from 'pg'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { createAttachmentCapture } from './lead-attachment-capture'
 
-// Public importer/read boundary, synthetic provider responses, real disposable DB.
 const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 let directory: string
 let pool: Pool
@@ -132,6 +131,40 @@ it.skipIf(!enabled)(
     expect(fetcher).not.toHaveBeenCalled()
   },
 )
+
+it
+  .skipIf(!enabled)
+  .each([
+    '2026-12-01T10:00:00+0000',
+    '2026-12-01T10:00:00-0330',
+    '2026-12-01T10:00:00+05:45',
+  ])(
+  'preserves the original review timestamp %s on retry',
+  async (reviewedAt) => {
+    const capture = await importer()
+    const emails = [{ ...scope.emails[0], decision: 'rejected', reviewedAt }]
+    await capture.capture({ leadId: scope.leadId, emails })
+    await capture.capture({ leadId: scope.leadId, emails })
+    const { runs } = await capture.read(scope.leadId)
+    expect(runs.map((run) => run.scope)).toEqual([emails, emails])
+  },
+)
+
+it
+  .skipIf(!enabled)
+  .each([
+    '2026-12-01T10:00:00+0560',
+    '2026-12-01T10:00:00',
+    '2026-02-30T10:00:00+0000',
+  ])('rejects invalid review timestamp %s', async (reviewedAt) => {
+  const capture = await importer()
+  await expect(
+    capture.capture({
+      leadId: scope.leadId,
+      emails: [{ ...scope.emails[0], decision: 'rejected', reviewedAt }],
+    }),
+  ).rejects.toThrow('reviewedAt')
+})
 
 it.skipIf(!enabled)(
   'captures an empty-body PDF with source provenance and preserves its first observation on retry',
@@ -408,12 +441,10 @@ it.skipIf(!enabled)(
       leadId: 106,
       emails: [{ ...scope.emails[0], emailId: '208-emails' }],
     }
-    // The email itself is now retained even though its attachment rows are missing.
     expect((await capture.capture(request)).state).toBe('partial')
     detail = email('311-files', '208-emails')
     detail.meta.instanceId = 'another-account'
     expect((await capture.capture(request)).state).toBe('failed')
-    // 201-emails was already captured for 101, and cannot silently move to 106.
     expect((await capture.capture({ ...scope, leadId: 106 })).state).toBe(
       'failed',
     )

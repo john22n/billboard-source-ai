@@ -2,13 +2,10 @@ import { Duplex } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { RecoveringPool } from './connection-recovery'
 
-// Keep promise-based backoff on the same fake clock as pg's timeout timers.
 vi.mock('node:timers/promises', () => ({
   setTimeout: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
 }))
 
-// Only the server transport is simulated. pg still owns handshake parsing,
-// client timeouts, eviction, and release; assertions use the pool's public API.
 class Handshake extends Duplex {
   constructor(private readonly respond: (socket: Handshake) => void) {
     super()
@@ -29,7 +26,6 @@ class Handshake extends Duplex {
     return this
   }
   ready() {
-    // PostgreSQL AuthenticationOk followed by ReadyForQuery (idle).
     this.push(Buffer.from('5200000008000000005a0000000549', 'hex'))
   }
 }
@@ -62,7 +58,6 @@ it('shares the checkout deadline across admission, readiness, handshake and retr
               1000,
             )
           } else if (handshake !== 3) stream.ready()
-          // Third handshake stalls; its remaining budget is only 1800ms.
         })
         sockets.push(socket)
         return socket
@@ -124,7 +119,6 @@ it('removes expired admission waiters and discards a handshake completed after s
     })
     await vi.advanceTimersByTimeAsync(0)
     expect(sockets).toHaveLength(2)
-    // Wall clock advances while timers are suspended, then a late success arrives.
     vi.setSystemTime(Date.now() + 10001)
     sockets[1].ready()
     await late

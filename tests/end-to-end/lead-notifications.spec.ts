@@ -238,8 +238,6 @@ for (const throttle of ['lead', 'history'] as const)
       )
     try {
       await pool.query('DELETE FROM lead_discovery_state')
-      // PostgreSQL assigns enqueue timestamps. Due work must not depend on the
-      // application's clock being ahead of the database's higher precision clock.
       mock.timers.enable({ apis: ['Date'], now: Date.now() - 1000 })
       try {
         await processLeadNotifications({ config, fetcher, scheduled: true })
@@ -255,15 +253,12 @@ for (const throttle of ['lead', 'history'] as const)
         throttle === 'lead' ? 7100_000 : 3500_000,
       )
       await (await import('../../db')).closeDb()
-      // Listing is due, but the longer vendor cooldown must still block it.
       await pool.query('UPDATE lead_discovery_state SET next_attempt_at=now()')
       await dueInbox()
       await processLeadNotifications({ config, fetcher, scheduled: true })
       await dueInbox()
       await processLeadNotifications({ config, fetcher, leadIds: ids })
       expect(requests).toHaveLength(stoppedAt)
-      // Conversely, an expired API cooldown permits hydration while the scan
-      // itself is paused. Twelve queued rows exceed the ten-item work budget.
       await pool.query(
         "UPDATE lead_discovery_state SET api_cooldown_until=now()-interval '1 second', next_attempt_at=now()+interval '1 day'",
       )
@@ -455,7 +450,6 @@ for (const race of [false, true])
         ),
         page.goto('/issues'),
       ])
-      // Discovery must be explicitly scheduled, never an immediate webhook side effect.
       await processLeadNotifications({
         config,
         fetcher,
@@ -499,7 +493,6 @@ for (const race of [false, true])
         (await (await other.request.get('/api/lead-notifications')).json())
           .notifications,
       ).toEqual([])
-      // A later real event must not upgrade a recovered snapshot into a banner.
       expect((await webhook('79001-leads')).status()).toBe(202)
       await processLeadNotifications({
         config,
@@ -578,7 +571,6 @@ test('discovery resumes pagination, backs off without skipping, and fences overl
       pages.push(url.searchParams.get('page[page]')!)
       return listing(url)
     }
-    // Listing is not authority for eligibility: these candidates are non-web sources.
     return Response.json({
       leads: [
         {
@@ -654,7 +646,6 @@ test('discovery resumes pagination, backs off without skipping, and fences overl
       900_001,
     )
     await due()
-    // A database write failure must roll back both the work and checkpoint.
     await pool.query(
       "ALTER TABLE nutshell_webhook_inbox ADD CONSTRAINT discovery_test_failure CHECK (lead_id <> '79998-leads')",
     )
@@ -685,7 +676,6 @@ test('discovery resumes pagination, backs off without skipping, and fences overl
     expect(await run()).toMatchObject({
       discovery: { page: 1, reason: 'leased' },
     })
-    // Simulate an interrupted invocation whose lease expires before its IO returns.
     await pool.query(
       "UPDATE lead_discovery_state SET lease_until = now() - interval '1 second'",
     )
@@ -1133,15 +1123,14 @@ test('local SSE keeps recovery silent and synchronizes Clear across real tabs', 
     alerts.push(title),
   )
   await context.addInitScript(() => {
-    const callbacks = window as unknown as {
-      recordSseAlert: (title: string) => void
-    }
     Object.defineProperty(window, 'Notification', {
       configurable: true,
       value: class {
         static permission = 'granted'
         constructor(title: string) {
-          callbacks.recordSseAlert(title)
+          const recordSseAlert: (title: string) => Promise<number> =
+            Reflect.get(window, 'recordSseAlert')
+          recordSseAlert(title)
         }
         close() {}
       },
@@ -1214,7 +1203,6 @@ test('local SSE keeps recovery silent and synchronizes Clear across real tabs', 
       reopened.getByRole('link', { name: /SSE live arrival/ }),
     ).toHaveCount(0)
     expect(alerts).toEqual(['SSE live arrival', 'SSE after recovery'])
-    // Reconnecting without a session must discard the previous account's cards.
     await context.setOffline(true)
     await context.clearCookies()
     await context.setOffline(false)
@@ -1354,23 +1342,22 @@ test('desktop alerts require opt-in, deduplicate tabs, and do not replay on relo
     permissionRequests++
   })
   await context.addInitScript(() => {
-    const callbacks = window as unknown as {
-      recordLeadAlert: (alert: {
-        title: string
-        icon?: string
-        body?: string
-      }) => void
-      recordPermissionRequest: () => void
-    }
     class TestNotification {
       static permission = 'default'
       static async requestPermission() {
-        callbacks.recordPermissionRequest()
+        const recordPermissionRequest: () => Promise<void> = Reflect.get(
+          window,
+          'recordPermissionRequest',
+        )
+        recordPermissionRequest()
         this.permission = 'granted'
         return 'granted'
       }
       constructor(title: string, options?: NotificationOptions) {
-        callbacks.recordLeadAlert({
+        const recordLeadAlert: (
+          alert: (typeof alerts)[number],
+        ) => Promise<void> = Reflect.get(window, 'recordLeadAlert')
+        recordLeadAlert({
           title,
           icon: options?.icon,
           body: options?.body,
@@ -1432,7 +1419,6 @@ test('desktop alerts require opt-in, deduplicate tabs, and do not replay on relo
     })
   })
   time += 1000
-  // A transaction may commit after a snapshot with an earlier createdAt.
   notifications.push({
     ...item('2'),
     createdAt: new Date(time - 1000).toISOString(),
@@ -1488,9 +1474,11 @@ for (const choice of ['Not now', 'denied', 'default'] as const) {
         class TestNotification {
           static permission = 'default'
           static async requestPermission() {
-            await (
-              window as unknown as { permissionRequested: () => Promise<void> }
-            ).permissionRequested()
+            const permissionRequested: () => Promise<void> = Reflect.get(
+              window,
+              'permissionRequested',
+            )
+            await permissionRequested()
             this.permission = result
             return result
           }
@@ -1799,7 +1787,6 @@ test('urgency boundaries tick without refresh and the inbox handles denied permi
     path: testInfo.outputPath('empty.png'),
     animations: 'disabled',
   })
-  // When an active lead arrives while blocked, guidance reappears and clears once granted.
   notifications = [
     {
       id: '5',
@@ -1889,7 +1876,6 @@ test('real processor delivers only to the initial recipient and Clear survives r
         },
         ...(assignmentReady
           ? [
-              // The API can list a same-second replacement before its predecessor.
               {
                 id: `${number}3-events`,
                 createdTime: created + 1,
@@ -2049,7 +2035,6 @@ test('real processor delivers only to the initial recipient and Clear survives r
     await expect(
       page.getByRole('region', { name: 'Web leads' }).getByRole('listitem'),
     ).toHaveCount(0)
-    // Clearing one account never clears another account's backlog.
     await other.clearCookies()
     expect((await other.request.get('/api/lead-notifications')).status()).toBe(
       401,

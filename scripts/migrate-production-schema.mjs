@@ -81,7 +81,6 @@ async function applyPendingMigrations(client, pending) {
   }
 }
 
-/** Dedicated, idle connection only. The CLI pins the Cloud SQL transport. */
 export async function migrateProductionSchema(client) {
   await assertProductionIdentity(client, owner)
   const migrations = readMigrationFiles({ migrationsFolder })
@@ -91,7 +90,6 @@ export async function migrateProductionSchema(client) {
     await client.query(
       "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'; SET LOCAL search_path=public",
     )
-    // Same namespace as the cutover importer; released on commit or rollback.
     const {
       rows: [lock],
     } = await client.query(
@@ -126,8 +124,6 @@ export async function migrateProductionSchema(client) {
       ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO "${runtime}";
       ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE,SELECT ON SEQUENCES TO "${runtime}";
     `)
-    // GRANT can emit only a warning for objects owned by another role.
-    // Verify effective access before committing any schema or journal changes.
     const missingGrants = await client.query(
       `
       SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

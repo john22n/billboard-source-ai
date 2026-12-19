@@ -1,12 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Voicemail TwiML Handler
- *
- * Plays a voicemail greeting and records the caller's message.
- * Called via redirect instruction when voicemail worker is assigned.
- */
-
 export async function POST(req: Request) {
   if (!(await isValidTwilioWebhook(req)))
     return new Response('Forbidden', { status: 403 })
@@ -20,11 +13,9 @@ export async function POST(req: Request) {
     console.log('📼 VOICEMAIL HANDLER')
     console.log('═══════════════════════════════════════════')
 
-    // Build callback URLs
     const appUrl = `${url.protocol}//${url.host}`
     const actionUrl = `${appUrl}/api/taskrouter/voicemail-complete?taskSid=${taskSid}&workspaceSid=${workspaceSid}`
     const transcribeCallbackUrl = `${appUrl}/api/taskrouter/voicemail-transcription`
-    // Helper to escape XML special characters in attribute values
     const escapeXml = (str: string) =>
       str.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 

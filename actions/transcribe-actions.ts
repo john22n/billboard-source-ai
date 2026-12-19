@@ -59,10 +59,6 @@ function getOpenAIClient() {
   return openaiClient
 }
 
-/**
- * Create a Realtime transcription session for sales calls
- * Uses the configured transcription model for high-accuracy transcription
- */
 export async function createTranscriptionSession(options?: {
   language?: string
   speakerLabels?: boolean
@@ -87,8 +83,8 @@ export async function createTranscriptionSession(options?: {
         },
         body: JSON.stringify({
           model: aiModels.transcription,
-          voice: 'alloy', // Required but not used for transcription-only
-          modalities: ['text'], // Transcription only, no audio output
+          voice: 'alloy',
+          modalities: ['text'],
           instructions:
             input.data?.customInstructions ||
             'Transcribe the sales call accurately. Identify different speakers. Include timestamps.',
@@ -96,7 +92,7 @@ export async function createTranscriptionSession(options?: {
           input_audio_transcription: {
             model: aiModels.fileTranscription,
           },
-          turn_detection: null, // Disable turn detection for continuous transcription
+          turn_detection: null,
         }),
       },
     )
@@ -124,10 +120,6 @@ export async function createTranscriptionSession(options?: {
   }
 }
 
-/**
- * Transcribe an uploaded audio file (for pre-recorded sales calls)
- * Uses standard Whisper API for file uploads
- */
 export async function transcribeAudioFile(
   audioBase64: string,
   filename: string = 'sales_call.mp3',
@@ -168,10 +160,6 @@ export async function transcribeAudioFile(
   }
 }
 
-/**
- * Analyze transcribed sales call with the configured sales analysis model
- * Extract key insights, action items, and sentiment
- */
 export async function analyzeSalesCall(transcript: string) {
   try {
     const denied = await authorizeAIAction()

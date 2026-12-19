@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { NoteDelivery } from '@/types/note-delivery'
 import {
   claimLeadNoteRetry,
   finishLeadNoteRetry,
@@ -7,13 +8,6 @@ import {
 } from './dal'
 import { scheduleTranscriptCapture } from './lead-transcript-capture'
 import { nutshellRequest } from './nutshell'
-
-export type NoteDelivery = {
-  state: 'attempting' | 'verified' | 'rejected' | 'unknown'
-  noteId: number | null
-  contentHash: string
-  checkedAt: string
-}
 
 export const noteHash = (text: string) =>
   createHash('sha256').update(text).digest('hex')
@@ -66,7 +60,6 @@ async function createAndVerifyNote(
   await reconcileLeadNote(leadId, text, credentials, result)
 }
 
-/** Internal transport reconciliation: only sends when allowWrite is true. */
 async function deliverLeadNote(
   leadId: number,
   text: string,
@@ -81,8 +74,6 @@ async function deliverLeadNote(
     checkedAt: new Date().toISOString(),
   }
   try {
-    // Never resend after a timeout or an interrupted attempt: absence from a
-    // possibly delayed listing does not prove the original write failed.
     if (previous) {
       if (previous.contentHash !== result.contentHash) return result
       if (await reconcileLeadNote(leadId, text, credentials, result))
@@ -90,9 +81,7 @@ async function deliverLeadNote(
     }
     if (!allowWrite) return result
     await createAndVerifyNote(leadId, text, credentials, result)
-  } catch {
-    // A lost response may still have written the note. Leave recovery read-only.
-  }
+  } catch {}
   return result
 }
 
@@ -129,7 +118,6 @@ export async function deliverInitialLeadNote(options: {
         nextAttemptAt: new Date().toISOString(),
       },
     }
-    // Retry only the atomic local write with the same verified lead and inquiry IDs.
     await upsertNutshellLead(creation).catch(() => upsertNutshellLead(creation))
     persisted = true
     if (noteDelivery) {
@@ -184,7 +172,6 @@ export async function recoverLeadNote(options: {
     previous,
     !!claim,
   )
-  // A read-only check must not overwrite an in-flight attempt's result.
   if (claim || noteDelivery.state === 'verified') {
     const updated = await finishLeadNoteRetry(
       leadId,

@@ -12,7 +12,6 @@ import {
   type AuthenticationStage,
 } from '@/lib/auth-diagnostics'
 
-//JWT types
 interface JWTPayload {
   userId: string
   email?: string
@@ -27,21 +26,16 @@ export class SessionUnavailableError extends Error {
 
 const JWT_SECRET = new TextEncoder().encode(serverConfig.auth.jwtSecret)
 
-// A work session lasts ten hours. Calls renew this window when
-// accepted so their post-call Nutshell submission remains authenticated.
 const JWT_EXPIRATION = '10h'
 
-// hash a password
 export async function hashPassword(password: string) {
   return hash(password, 10)
 }
 
-//verify password
 export async function verifyPassword(password: string, hashedPassword: string) {
   return compare(password, hashedPassword)
 }
 
-// create a new user
 export async function createUser(
   email: string,
   password: string,
@@ -67,7 +61,6 @@ export async function createUser(
   }
 }
 
-//generate a jwt token
 export async function generateJWT(payload: JWTPayload) {
   return await new jose.SignJWT(payload)
     .setProtectedHeader({ alg: 'HS256' })
@@ -76,13 +69,11 @@ export async function generateJWT(payload: JWTPayload) {
     .sign(JWT_SECRET)
 }
 
-//verify jwt token
 export async function verifyJWT(token: string): Promise<JWTPayload | null> {
   try {
     const { payload } = await jose.jwtVerify(token, JWT_SECRET)
     return payload as JWTPayload
   } catch (error: unknown) {
-    // Check if it's an expired token error
     if (
       error &&
       typeof error === 'object' &&
@@ -97,7 +88,6 @@ export async function verifyJWT(token: string): Promise<JWTPayload | null> {
   }
 }
 
-// helper to set auth cookie (SESSION COOKIE - no maxAge means it dies when browser closes)
 async function setAuthCookie(token: string) {
   const cookieStore = await cookies()
   cookieStore.set({
@@ -105,23 +95,19 @@ async function setAuthCookie(token: string) {
     value: token,
     httpOnly: true,
     secure: serverConfig.auth.secureCookies,
-    // NO maxAge - this makes it a session cookie that's deleted when browser closes
     path: '/',
     sameSite: 'lax',
   })
 }
 
-// create a session using jwt
 export async function createSession(
   userId: string,
   email: string,
   role: string = 'user',
 ) {
   try {
-    //create jwt with user data
     const token = await generateJWT({ userId, email, role })
 
-    //store jwt in a cookie
     await setAuthCookie(token)
 
     return true
@@ -157,7 +143,6 @@ export async function extendSessionForCall(
   }
 }
 
-/** Returns the current session without extending its lifetime. */
 export const getSession = cache(async () => {
   let stage: AuthenticationStage = 'session.cookies'
   try {
@@ -213,16 +198,12 @@ export const getSession = cache(async () => {
       return null
     }
     logAuthenticationFailure(stage, error)
-    // A failed lookup is not evidence of an invalid login. Fail closed without
-    // redirecting to login or telling background clients the session expired.
     throw new SessionUnavailableError()
   }
 })
 
-// Retain the existing API name for background callers.
 export const getSessionWithoutRefresh = getSession
 
-// delete session by clearing the JWT cookie
 export async function deleteSession() {
   const cookieStore = await cookies()
   cookieStore.delete('auth_token')

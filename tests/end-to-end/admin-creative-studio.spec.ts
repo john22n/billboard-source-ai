@@ -16,7 +16,6 @@ test('admin edits the wizard system prompt and restores the original in one clic
   context,
 }, testInfo) => {
   test.setTimeout(60_000)
-  // Other admin widgets are unrelated; prompt reads/writes use the real API and disposable DB.
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/admin/art-wizard') return route.continue()

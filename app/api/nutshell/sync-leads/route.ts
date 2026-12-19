@@ -91,7 +91,6 @@ export async function POST() {
         try {
           send({ type: 'status', message: 'Finding lead source...' })
 
-          // Get the "Call (GPP2)" source ID
           const sourceResult = await nutshellRequest(
             'newSource',
             { name: 'Call (GPP2)' },
@@ -109,7 +108,6 @@ export async function POST() {
 
           send({ type: 'status', message: 'Fetching leads from Nutshell...' })
 
-          // Fetch leads with pagination
           const since = new Date()
           since.setDate(since.getDate() - 90)
           const sinceDate = since.toISOString().split('T')[0]
@@ -161,7 +159,6 @@ export async function POST() {
           let synced = 0
           let errors = 0
 
-          // Fetch full details and upsert in concurrent batches
           await processInBatches(
             leads,
             async (lead) => {

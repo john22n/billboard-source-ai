@@ -4,8 +4,6 @@ import type { VoicemailAIDetail } from './voicemail-ai-log-types'
 type TwilioClient = ReturnType<typeof twilio>
 export const VOICEMAIL_AI_SERVICE = 'weekend-voicemail-ai'
 
-// Twilio permits one Intelligence transcript per Recording SID. The lookup
-// handles callback retries; the second lookup handles concurrent callbacks.
 export async function transcribeVoicemailAIRecording(
   client: TwilioClient,
   callSid: string,

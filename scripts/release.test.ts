@@ -27,7 +27,6 @@ function run(command: string, overrides = {}, stageFirst = false) {
     )
   }
   try {
-    // Exercise the CLI's full retry budget without waiting a minute in CI.
     writeFileSync(
       `${dir}/clock.mjs`,
       `import timers from 'node:timers/promises'

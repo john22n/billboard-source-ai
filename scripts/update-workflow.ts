@@ -1,11 +1,3 @@
-/**
- * Update TaskRouter Workflow
- *
- * Updates the workflow configuration to match current routing logic.
- * Matches setup from setup-taskrouter.ts
- *
- * Run with: npx dotenv -e .env.prod -- tsx scripts/update-workflow.ts
- */
 import twilio from 'twilio'
 
 const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID!
@@ -36,7 +28,6 @@ async function updateWorkflow() {
   console.log('🔄 UPDATING TASKROUTER WORKFLOW')
   console.log('═══════════════════════════════════════════')
 
-  // Get current queue SIDs
   const queues = await client.taskrouter.v1
     .workspaces(WORKSPACE_SID)
     .taskQueues.list()
@@ -48,7 +39,6 @@ async function updateWorkflow() {
     throw new Error('Required queues not found (Main Random Queue, Voicemail)')
   }
 
-  // Build direct queue mapping
   const directQueues: Record<string, string> = {}
   for (const num of DIRECT_NUMBERS) {
     const queue = queues.find((q) => q.friendlyName === `Direct ${num}`)
@@ -59,67 +49,50 @@ async function updateWorkflow() {
     }
   }
 
-  // Worker exclusion expression — skips Sales Reps already offered this call.
-  // excluded_workers is appended on every offer by the assignment callback and
-  // by simultaneous-dial-complete, guaranteeing two DISTINCT Sales Reps and
-  // never re-ringing the same rep (Feature 3).
   const workerExclusionExpression = 'worker.sid NOT IN task.excluded_workers'
 
-  // Direct (Sales Rep Number) fallback: a distinct rep that is NOT the owner.
   const directFallbackExpression =
     'worker.sid NOT IN task.excluded_workers AND worker.email != task.primary_owner'
 
-  // Sales Rep Call Attempts ring for 15 seconds (was 20). After two failed
-  // attempts the call reaches the terminal Voicemail target, whose assignment
-  // now redirects to the external Overflow Number (Feature 3).
-  const RING_TIMEOUT = 15
-  // Terminal target timeout: long enough for the overflow worker to be assigned.
-  const TERMINAL_TIMEOUT = 120
+  const RING_TIMEOUT_SECONDS = 15
+  const VOICEMAIL_TIMEOUT_SECONDS = 120
 
   const workflowConfig = {
     task_routing: {
       filters: [
-        // Direct numbers — owner first, then ONE other distinct rep, then overflow.
         ...DIRECT_NUMBERS.filter((num) => directQueues[num]).map((num) => ({
           filter_friendly_name: `Direct ${num}`,
           expression: `callTo == "${num}"`,
           targets: [
-            // 1st: the Sales Rep who owns this number.
             {
               queue: directQueues[num],
               expression: workerExclusionExpression,
-              timeout: RING_TIMEOUT,
+              timeout: RING_TIMEOUT_SECONDS,
             },
-            // 2nd: one other distinct rep (not the owner).
             {
               queue: mainQueue.sid,
               expression: directFallbackExpression,
-              timeout: RING_TIMEOUT,
+              timeout: RING_TIMEOUT_SECONDS,
             },
-            // Terminal: overflow (assignment redirects voicemail worker → /overflow).
-            { queue: voicemailQueue.sid, timeout: TERMINAL_TIMEOUT },
+            { queue: voicemailQueue.sid, timeout: VOICEMAIL_TIMEOUT_SECONDS },
           ],
         })),
 
-        // Company Routing Number — two distinct Sales Reps, then overflow.
         {
           filter_friendly_name: 'Main Number',
           expression: `callTo == "${MAIN_ROUTING_NUMBER}"`,
           targets: [
-            // 1st attempt — skip any rep already offered the call.
             {
               queue: mainQueue.sid,
               expression: workerExclusionExpression,
-              timeout: RING_TIMEOUT,
+              timeout: RING_TIMEOUT_SECONDS,
             },
-            // 2nd attempt — skip again, guaranteeing a distinct rep.
             {
               queue: mainQueue.sid,
               expression: workerExclusionExpression,
-              timeout: RING_TIMEOUT,
+              timeout: RING_TIMEOUT_SECONDS,
             },
-            // Terminal: overflow.
-            { queue: voicemailQueue.sid, timeout: TERMINAL_TIMEOUT },
+            { queue: voicemailQueue.sid, timeout: VOICEMAIL_TIMEOUT_SECONDS },
           ],
         },
       ],

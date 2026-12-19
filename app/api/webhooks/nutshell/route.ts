@@ -37,7 +37,6 @@ function reportValidationFailure(
   error?: z.ZodError,
   eventIndex?: number,
 ) {
-  // Never serialize Zod messages, inputs, unknown keys, or the request itself.
   const fields = [
     'events',
     'payloadType',
@@ -66,7 +65,6 @@ function reportValidationFailure(
 }
 
 async function readEnvelope(request: Request) {
-  // Bound streamed bodies too; Content-Length is not trustworthy or required.
   const reader = request.body?.getReader()
   if (!reader) {
     reportValidationFailure('empty_body')
@@ -146,7 +144,6 @@ function scheduleNotifications(rows: LeadReference[]) {
           leadIds: rows.map(({ leadId }) => leadId),
         })
       } catch {
-        // Intake remains durable; the protected scheduled retry recovers it.
         console.error('Lead notification processing unavailable')
       }
     })
@@ -189,8 +186,6 @@ async function acceptReferences(
           .filter((id) => eligible.has(id)),
       ),
     ]
-    // Both inserts are replay-safe; acknowledge only after both are durable.
-    // Do not trust embedded customer state, URLs, actors, or owners.
     const inserted = rows.length
       ? await db
           .insert(nutshellWebhookInbox)
@@ -212,8 +207,6 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    // Nightly capture reads these requests even if the lead is on cooldown.
-    // Do not touch capture leases, checkpoints, or failure backoff here.
     if (emailLeadIds.length)
       await db
         .update(nutshellLeads)
@@ -242,7 +235,6 @@ async function acceptReferences(
       { status: 202 },
     )
   } catch {
-    // Never log the request URL, token, payload, or a DB error with bind values.
     return Response.json({ error: 'Webhook unavailable' }, { status: 503 })
   }
 }

@@ -3,7 +3,6 @@
 .scratch/
 .agents/
 .fallow/
-# Git deployments need .git for ignore-preview.sh. The CLI already excludes it.
 .github/
 .husky/
 .vercel/

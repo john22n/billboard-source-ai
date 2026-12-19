@@ -213,7 +213,6 @@ function StatusIndicators({
   )
 }
 
-// Dynamic imports for heavy map components
 const GoogleMapPanel = dynamic(
   () =>
     import('@/components/sales-call/GoogleMapPanel').then(
@@ -649,7 +648,6 @@ function useProposalNavigation() {
   })
   const handleCreateTypical = useCallback(
     (url: string) => {
-      // Reload even when the URL is unchanged: GPP's session has new boards.
       setProposal((previous) => ({ url, revision: previous.revision + 1 }))
       setActiveTab('proposal')
     },
@@ -670,8 +668,6 @@ function TabbedBody(props: TabbedBodyProps) {
     {},
   )
   const activeView = activeTab === 'form' ? `form:${sidePanel}` : activeTab
-  // Hidden frames must not start competing GPP login redirects. Once visited,
-  // keep them mounted so switching tabs preserves drafts and map selections.
   if (!openedViews[activeView]) {
     setOpenedViews({ ...openedViews, [activeView]: true })
   }
@@ -913,17 +909,21 @@ function TabbedBody(props: TabbedBodyProps) {
 function useCallerPhone(incomingCall: TwilioState['incomingCall']) {
   const { currentCall } = useAvailableWorkers()
   const routedFrom = currentCall?.callerFrom
-  const [callerPhone, setCallerPhone] = useState<string>('')
+  const from =
+    incomingCall?.customParameters?.get('callerFrom') ||
+    incomingCall?.parameters?.From ||
+    routedFrom ||
+    ''
+  const [source, setSource] = useState({ incomingCall, routedFrom })
+  const [callerPhone, setCallerPhone] = useState<string>(from)
 
-  useEffect(() => {
-    const customFrom = incomingCall?.customParameters?.get('callerFrom')
-    const from =
-      customFrom || incomingCall?.parameters?.From || routedFrom || ''
-    if (!from) return
-    // The Twilio call object is external state; preserve the last captured number.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setCallerPhone(from)
-  }, [incomingCall, routedFrom])
+  if (
+    source.incomingCall !== incomingCall ||
+    source.routedFrom !== routedFrom
+  ) {
+    setSource({ incomingCall, routedFrom })
+    if (from) setCallerPhone(from)
+  }
 
   return { callerPhone, setCallerPhone }
 }
@@ -955,7 +955,6 @@ function useCallLifecycle(
       stopTranscription()
       resetStatus()
 
-      // A deferred session logout owns the final offline status update.
       if (isAutoLogoutDue(sessionIssuedAt)) return
 
       fetch('/api/taskrouter/worker-status', {
@@ -1054,50 +1053,31 @@ function useTranscriptExtraction(
   callActive: boolean,
   scrollRef: React.RefObject<HTMLDivElement | null>,
 ) {
-  const updateFromAI = useFormStore((s) => s.updateFromAI)
   const extraction = useBillboardFormExtraction()
-  const {
-    cleanup,
-    clearError,
-    extractFields,
-    extractionCount,
-    formData,
-    isExtracting,
-  } = extraction
+  const { cleanup, clearError, extractFields, isExtracting } = extraction
   const hasDoneFinalExtractionRef = useRef<boolean>(false)
-  const fullTranscriptRef = useRef<string>('')
   const fullTranscript = useMemo(
     () => formatTranscript(transcripts),
     [transcripts],
   )
 
   useEffect(() => {
-    if (!formData) return
-    updateFromAI(formData)
-  }, [formData, extractionCount, updateFromAI])
-  useEffect(() => {
-    fullTranscriptRef.current = fullTranscript
-  }, [fullTranscript])
-  useEffect(() => {
     if (callActive) hasDoneFinalExtractionRef.current = false
-  }, [callActive])
-  useEffect(() => {
-    if (callActive || hasDoneFinalExtractionRef.current) return
-    if (fullTranscriptRef.current.length <= 50) return
-    hasDoneFinalExtractionRef.current = true
-    console.log('📞 Call ended - running final extraction')
-    extractFields(fullTranscriptRef.current)
-  }, [callActive, extractFields])
+    if (
+      isExtracting ||
+      fullTranscript.length <= 50 ||
+      hasDoneFinalExtractionRef.current
+    )
+      return
+    if (callActive) extractFields(fullTranscript)
+    else
+      hasDoneFinalExtractionRef.current = extractFields(fullTranscript, 'final')
+  }, [callActive, extractFields, fullTranscript, isExtracting])
   useEffect(() => () => cleanup(), [cleanup])
   useEffect(() => {
     if (!scrollRef.current) return
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight
   }, [transcripts, interimTranscript, scrollRef])
-  useEffect(() => {
-    if (fullTranscript.length > 50 && !isExtracting && callActive) {
-      extractFields(fullTranscript)
-    }
-  }, [fullTranscript, extractFields, isExtracting, callActive])
 
   const retry = useCallback(() => {
     clearError()

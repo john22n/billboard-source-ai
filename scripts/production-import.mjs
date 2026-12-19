@@ -80,8 +80,6 @@ export async function assertIdentities(source, destination) {
   )
 }
 
-// These controls survive this process exiting. Only an administrator may reopen
-// connections/login after independent post-copy checks and callback preparation.
 export async function assertWriteFences(source, destination) {
   const sourceFence = (
     await source.query(`SELECT NOT datallowconn AS fenced,
@@ -205,9 +203,6 @@ function reconcile(from, to, table) {
 function reconcileConstraintsAndIndexes(from, to, table) {
   for (const category of ['constraints', 'indexes']) {
     const select = (item) => item.table_name.replaceAll('"', '') === table
-    // These checks apply only to nullable checkpoint and intake columns, which
-    // stay NULL during the historical import. All source constraints and
-    // indexes must still match exactly; do not relax reconciliation globally.
     const addedChecks =
       {
         'nutshell_leads.constraints': [
