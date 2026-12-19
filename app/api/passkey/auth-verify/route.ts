@@ -25,7 +25,7 @@ const requestSchema = z.object({
         signature: z.string().min(1).max(16_384),
         userHandle: z.string().max(2048).optional(),
       }),
-      clientExtensionResults: z.record(z.unknown()).optional(),
+      clientExtensionResults: z.record(z.string(), z.unknown()).optional(),
       authenticatorAttachment: z.string().max(64).optional(),
     })
     .passthrough(),

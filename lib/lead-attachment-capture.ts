@@ -22,11 +22,20 @@ import {
 const origin = 'https://app.nutshell.com'
 const maxBytes = 10 * 1024 * 1024
 const leadIdSchema = z.number().int().positive().max(2147483647)
+const normalizedTimestamp = z
+  .string()
+  .transform((value) => value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
+  .pipe(z.string().datetime({ offset: true }))
 const reviewedSource = z.object({
   decision: z.enum(['confirmed', 'uncertain', 'rejected']),
   reviewer: z.string().trim().min(1).max(200),
   reason: z.string().trim().min(1).max(1000),
-  reviewedAt: z.string().datetime({ offset: true }),
+  reviewedAt: z
+    .string()
+    .refine(
+      (value) => normalizedTimestamp.safeParse(value).success,
+      'Invalid ISO datetime',
+    ),
 })
 const scopeSchema = z
   .object({
@@ -63,10 +72,7 @@ const scopeSchema = z
     (s) => new Set(s.emails.map((e) => e.emailId)).size === s.emails.length,
   )
   .refine((s) => new Set(s.notes.map((n) => n.noteId)).size === s.notes.length)
-const rpcTime = z
-  .string()
-  .transform((value) => value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
-  .pipe(z.string().datetime({ offset: true }))
+const rpcTime = normalizedTimestamp
   .transform((value) => new Date(value))
   .nullable()
   .default(null)
@@ -145,14 +151,14 @@ const emailSchema = z.object({
       to: emailContentSchema.shape.to,
       cc: emailContentSchema.shape.cc,
       bcc: emailContentSchema.shape.bcc,
-      files: z.unknown(),
+      files: z.unknown().optional(),
     })
-    .default({}),
+    .prefault({}),
 })
 const detailSchema = z.object({
   meta: z.object({ instanceId: z.string() }),
   emails: z.array(emailSchema).length(1),
-  files: z.unknown(),
+  files: z.unknown().optional(),
 })
 type File = z.infer<typeof fileSchema>
 type ManifestEntry = {
