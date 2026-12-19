@@ -7,7 +7,7 @@ module.exports = {
     {
       name: 'entrypoint-boundary-from-app',
       severity: 'error',
-      from: { pathNot: `^${packagesRoot}/` },
+      from: { pathNot: `^${packagesRoot}/[^/]+/` },
       to: { path: packageInternals },
     },
     {

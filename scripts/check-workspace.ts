@@ -1,4 +1,7 @@
-import { taskRouterWorkspace } from './taskrouter-client'
+import {
+  reportDiagnosticFailure,
+  taskRouterWorkspace,
+} from './taskrouter-client'
 
 async function checkWorkspace() {
   console.log('═══════════════════════════════════════════')
@@ -46,9 +49,4 @@ async function checkQueueWorkers() {
   }
 }
 
-checkWorkspace()
-  .then(checkQueueWorkers)
-  .catch((error) => {
-    console.error('❌ Error:', error.message)
-    process.exitCode = 1
-  })
+checkWorkspace().then(checkQueueWorkers).catch(reportDiagnosticFailure)
