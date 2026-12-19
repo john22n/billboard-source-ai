@@ -9,8 +9,8 @@ import type {
 export const AI_HOSTNAME = 'voicemail-agent.john22n-iii.com'
 export const CALL_SID = /^CA[0-9a-fA-F]{32}$/
 export const RECORDING_SID = /^RE[0-9a-fA-F]{32}$/
-const CHILD_LIMIT = 100
-const WINDOW_MS = 21 * 24 * 60 * 60 * 1000
+const TWILIO_CHILD_RECORD_LIMIT = 100
+const CALL_LOOKBACK_MS = 21 * 24 * 60 * 60 * 1000
 const AVAILABILITY_WARNING =
   'Twilio Call Events can take up to 15 minutes after a call ends to appear and are retained for only 30 days; recent or unavailable events can cause calls to be omitted.'
 
@@ -46,8 +46,6 @@ const centralHour = new Intl.DateTimeFormat('en-US', {
 const DAY_MS = 24 * 60 * 60 * 1000
 
 function centralMidnight(date: Date) {
-  // At 06:00 UTC Chicago is either midnight (CST) or 01:00 (CDT).
-  // Resolve each boundary separately so DST weekends can be 47 or 49 hours.
   const sixUTC = new Date(date.getTime() + 6 * 60 * 60 * 1000)
   return new Date(
     sixUTC.getTime() - Number(centralHour.format(sixUTC)) * 60 * 60 * 1000,
@@ -58,7 +56,6 @@ function weekendRanges(since: Date, until: Date) {
   const ranges: Array<{ start: Date; end: Date }> = []
   const day = new Date(since)
   day.setUTCHours(0, 0, 0, 0)
-  // Include the Saturday before a range that starts partway through a weekend.
   day.setUTCDate(day.getUTCDate() - 7)
   for (; day <= until; day.setUTCDate(day.getUTCDate() + 1)) {
     if (day.getUTCDay() !== 6) continue
@@ -101,12 +98,10 @@ export async function listVoicemailAICalls(
     timeout: 8_000,
   }),
 ): Promise<VoicemailAIPage> {
-  const since = new Date(now.getTime() - WINDOW_MS)
+  const since = new Date(now.getTime() - CALL_LOOKBACK_MS)
   const until = now
   const ranges = weekendRanges(since, until)
   const weekends = await mapConcurrent(ranges, 3, async ({ start, end }) => {
-    // The SDK follows every provider page on the server. Do not cap the total
-    // records: non-AI calls must never hide AI calls on a later Twilio page.
     const calls = await client.calls.list({
       startTimeAfter: new Date(Math.max(start.getTime(), since.getTime())),
       startTimeBefore: new Date(Math.min(end.getTime(), until.getTime())),
@@ -132,10 +127,10 @@ export async function listVoicemailAICalls(
     try {
       const events = await client
         .calls(call.sid)
-        .events.list({ limit: CHILD_LIMIT })
-      if (events.length === CHILD_LIMIT) {
+        .events.list({ limit: TWILIO_CHILD_RECORD_LIMIT })
+      if (events.length === TWILIO_CHILD_RECORD_LIMIT) {
         warnings.push(
-          `Only the first ${CHILD_LIMIT} events were checked for ${call.sid}; AI identification may be incomplete.`,
+          `Only the first ${TWILIO_CHILD_RECORD_LIMIT} events were checked for ${call.sid}; AI identification may be incomplete.`,
         )
       }
       return hasAIEvent(events) ? call : null
@@ -179,10 +174,12 @@ async function eligibleCall(client: TwilioClient, callSid: string, now: Date) {
     call.direction !== 'inbound' ||
     !startedAt ||
     startedAt > now ||
-    startedAt < new Date(now.getTime() - WINDOW_MS)
+    startedAt < new Date(now.getTime() - CALL_LOOKBACK_MS)
   )
     throw new CallNotEligibleError('Call is outside the voicemail AI log')
-  const events = await client.calls(callSid).events.list({ limit: CHILD_LIMIT })
+  const events = await client
+    .calls(callSid)
+    .events.list({ limit: TWILIO_CHILD_RECORD_LIMIT })
   if (!hasAIEvent(events))
     throw new CallNotEligibleError('Call is outside the voicemail AI log')
   return call
@@ -199,19 +196,21 @@ export async function getVoicemailAIDetail(
   await eligibleCall(client, callSid, now)
   const warnings = [AVAILABILITY_WARNING]
   const [notificationResult, recordingResult] = await Promise.allSettled([
-    client.calls(callSid).notifications.list({ limit: CHILD_LIMIT }),
-    client.calls(callSid).recordings.list({ limit: CHILD_LIMIT }),
+    client
+      .calls(callSid)
+      .notifications.list({ limit: TWILIO_CHILD_RECORD_LIMIT }),
+    client.calls(callSid).recordings.list({ limit: TWILIO_CHILD_RECORD_LIMIT }),
   ])
   const notifications =
     notificationResult.status === 'fulfilled' ? notificationResult.value : []
   const recordings =
     recordingResult.status === 'fulfilled' ? recordingResult.value : []
   if (
-    notifications.length === CHILD_LIMIT ||
-    recordings.length === CHILD_LIMIT
+    notifications.length === TWILIO_CHILD_RECORD_LIMIT ||
+    recordings.length === TWILIO_CHILD_RECORD_LIMIT
   ) {
     warnings.push(
-      `Only the first ${CHILD_LIMIT} notifications and recordings are shown; this call may have additional records in Twilio.`,
+      `Only the first ${TWILIO_CHILD_RECORD_LIMIT} notifications and recordings are shown; this call may have additional records in Twilio.`,
     )
   }
   if (notificationResult.status === 'rejected')
@@ -229,10 +228,10 @@ export async function getVoicemailAIDetail(
       try {
         const rows = await client
           .recordings(recording.sid)
-          .transcriptions.list({ limit: CHILD_LIMIT })
-        if (rows.length === CHILD_LIMIT) {
+          .transcriptions.list({ limit: TWILIO_CHILD_RECORD_LIMIT })
+        if (rows.length === TWILIO_CHILD_RECORD_LIMIT) {
           warnings.push(
-            `Only the first ${CHILD_LIMIT} transcripts are shown for ${recording.sid}.`,
+            `Only the first ${TWILIO_CHILD_RECORD_LIMIT} transcripts are shown for ${recording.sid}.`,
           )
         }
         transcriptions = rows.map((row) => ({

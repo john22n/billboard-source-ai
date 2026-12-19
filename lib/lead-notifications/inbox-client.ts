@@ -1,5 +1,3 @@
-// Unified page-owned client inbox: polling and SSE share one lifecycle,
-// one cross-tab sync, one desktop-alert lock, and silent recovery rules.
 import { z } from 'zod'
 import { createNotificationSync } from './cross-tab'
 import { createDesktopAlerts } from './desktop'
@@ -98,16 +96,14 @@ export function createLeadInboxClient({
     serverOffset: 0,
   }
 
-  const cleared = new Set<string>()
-  let known = new Set<string>()
+  const clearedNotificationIds = new Set<string>()
+  let knownNotificationIds = new Set<string>()
 
-  // Polling state
   let pollBusy = false
   let hasPollingBaseline = false
   let pollInterval: ReturnType<typeof setInterval> | undefined
   let pollController = new AbortController()
 
-  // SSE state
   let source: EventSource | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined
@@ -116,14 +112,14 @@ export function createLeadInboxClient({
   let focusRequest: AbortController | undefined
   let revalidatingSession = false
   let pendingFocusFrames: { frame: Frame; opened: number }[] = []
-  let retryDelay = 1_000
+  let reconnectDelayMs = 1_000
   let streamEpoch = 0
   let connectionId = ''
   let sequence = -1
-  let wall = 0
-  let monotonic = 0
-  let streamOffset = 0
-  let uncertainty = Infinity
+  let lastSnapshotWallTimeMs = 0
+  let lastSnapshotTickMs = 0
+  let serverClockOffsetMs = 0
+  let clockUncertaintyMs = Infinity
   const candidates = new Map<string, { epoch: number; expires: number }>()
 
   function emit(next: LeadInboxState) {
@@ -131,19 +127,21 @@ export function createLeadInboxClient({
     onStateChange(state)
   }
 
-  function clockIsContinuous(now: number, tick: number, maxGap = 30_000) {
+  function clockIsContinuous(now: number, tick: number, maxGapMs = 30_000) {
     return (
-      now - wall < maxGap &&
-      tick - monotonic < maxGap &&
-      now >= wall &&
-      Math.abs(now - wall - (tick - monotonic)) <= 2_000
+      now - lastSnapshotWallTimeMs < maxGapMs &&
+      tick - lastSnapshotTickMs < maxGapMs &&
+      now >= lastSnapshotWallTimeMs &&
+      Math.abs(now - lastSnapshotWallTimeMs - (tick - lastSnapshotTickMs)) <=
+        2_000
     )
   }
 
   const desktopAlerts = createDesktopAlerts(userId, (id) => {
     const candidate = candidates.get(id)
     candidates.delete(id)
-    if (cleared.has(id) || !known.has(id)) return true
+    if (clearedNotificationIds.has(id) || !knownNotificationIds.has(id))
+      return true
     return (
       !candidate ||
       candidate.epoch !== streamEpoch ||
@@ -168,7 +166,7 @@ export function createLeadInboxClient({
   ) {
     if (disposed) return
     const notifications = snapshot.notifications.filter(
-      (item) => !cleared.has(item.id),
+      (item) => !clearedNotificationIds.has(item.id),
     )
     emit({
       notifications,
@@ -241,21 +239,23 @@ export function createLeadInboxClient({
     stopStream()
     stopFallback()
     hasPollingBaseline = false
-    known = new Set(snapshot.notifications.map((item) => item.id))
+    knownNotificationIds = new Set(
+      snapshot.notifications.map((item) => item.id),
+    )
     publish(snapshot, 'connected')
     startPollingInterval()
     void poll()
   }
 
   function frameIsContinuous(frame: Frame, now: number, tick: number) {
-    const age = now + streamOffset - Date.parse(frame.serverTime)
+    const age = now + serverClockOffsetMs - Date.parse(frame.serverTime)
     return (
       sequence >= 0 &&
       frame.connectionId === connectionId &&
       frame.sequence === sequence + 1 &&
       clockIsContinuous(now, tick) &&
-      age >= -uncertainty &&
-      age <= 20_000 - uncertainty
+      age >= -clockUncertaintyMs &&
+      age <= 20_000 - clockUncertaintyMs
     )
   }
 
@@ -263,27 +263,26 @@ export function createLeadInboxClient({
     arrivals: LeadNotification[],
     serverTime: number,
   ) {
-    if (uncertainty > 2_500) return
+    if (clockUncertaintyMs > 2_500) return
     for (const item of arrivals) {
       candidates.set(item.id, {
         epoch: streamEpoch,
-        expires: serverTime - streamOffset + 20_000 - uncertainty,
+        expires: serverTime - serverClockOffsetMs + 20_000 - clockUncertaintyMs,
       })
       void desktopAlerts.show(item)
     }
   }
 
   function announcePollingArrivals(items: LeadNotification[]) {
-    // First/recovery snapshots are silent, including after a suspended tab.
     const now = Date.now()
     const tick = performance.now()
-    const arrivals = items.filter((item) => !known.has(item.id))
+    const arrivals = items.filter((item) => !knownNotificationIds.has(item.id))
     const canAlert = hasPollingBaseline && clockIsContinuous(now, tick, 45_000)
     if (!canAlert) invalidateAlerts()
-    known = new Set(items.map((item) => item.id))
+    knownNotificationIds = new Set(items.map((item) => item.id))
     hasPollingBaseline = true
-    wall = now
-    monotonic = tick
+    lastSnapshotWallTimeMs = now
+    lastSnapshotTickMs = tick
     if (canAlert) {
       for (const item of arrivals) {
         candidates.set(item.id, { epoch: streamEpoch, expires: now + 45_000 })
@@ -301,7 +300,9 @@ export function createLeadInboxClient({
       switchToPolling(snapshot)
       return
     }
-    known = new Set(snapshot.notifications.map((item) => item.id))
+    knownNotificationIds = new Set(
+      snapshot.notifications.map((item) => item.id),
+    )
     publish(snapshot, 'disconnected')
   }
 
@@ -325,7 +326,6 @@ export function createLeadInboxClient({
       )
       if (!request.signal.aborted && !disposed) applyFallbackSnapshot(snapshot)
     } catch {
-      // Keep the last cards and disconnected status on fallback failure.
     } finally {
       if (fallbackRequest === request) {
         fallbackRequest = undefined
@@ -339,8 +339,8 @@ export function createLeadInboxClient({
     if (disposed || mode !== 'sse') return
     markDisconnected()
     void refreshFallback()
-    retryTimer = setTimeout(connectStream, retryDelay)
-    retryDelay = Math.min(30_000, retryDelay * 2)
+    retryTimer = setTimeout(connectStream, reconnectDelayMs)
+    reconnectDelayMs = Math.min(30_000, reconnectDelayMs * 2)
   }
 
   function applyStreamFrame(frame: Frame, opened: number) {
@@ -351,19 +351,21 @@ export function createLeadInboxClient({
     if (baseline) {
       invalidateAlerts()
       connectionId = frame.connectionId
-      uncertainty = (now - opened) / 2
-      streamOffset = serverTime - (opened + now) / 2
+      clockUncertaintyMs = (now - opened) / 2
+      serverClockOffsetMs = serverTime - (opened + now) / 2
     } else if (!frameIsContinuous(frame, now, tick)) {
       markDisconnected()
       connectStream()
       return
     }
-    const arrivals = frame.notifications.filter((item) => !known.has(item.id))
-    known = new Set(frame.notifications.map((item) => item.id))
+    const arrivals = frame.notifications.filter(
+      (item) => !knownNotificationIds.has(item.id),
+    )
+    knownNotificationIds = new Set(frame.notifications.map((item) => item.id))
     sequence = frame.sequence
-    wall = now
-    monotonic = tick
-    retryDelay = 1_000
+    lastSnapshotWallTimeMs = now
+    lastSnapshotTickMs = tick
+    reconnectDelayMs = 1_000
     stopFallback()
     clearTimeout(watchdogTimer)
     watchdogTimer = setTimeout(recoverStream, 30_000)
@@ -387,7 +389,6 @@ export function createLeadInboxClient({
       return
     }
     if (revalidatingSession) {
-      // Hold frames silently until cookie revalidation confirms the session.
       pendingFocusFrames.push({ frame, opened })
       return
     }
@@ -414,7 +415,6 @@ export function createLeadInboxClient({
     })
     current.onerror = () => {
       if (source !== current) return
-      // Retry timers may be delayed while hidden; recovery always stays silent.
       recoverStream()
     }
   }
@@ -432,12 +432,12 @@ export function createLeadInboxClient({
     }
     publish(snapshot, 'connected')
     if (!source) {
-      known = new Set(snapshot.notifications.map((item) => item.id))
+      knownNotificationIds = new Set(
+        snapshot.notifications.map((item) => item.id),
+      )
       connectStream()
       return
     }
-    // HTTP refreshes cards, not the healthy stream's arrival frontier.
-    // Replay every held frame through the same continuity/freshness checks.
     const current = source
     for (const { frame, opened } of buffered) {
       if (source !== current) break
@@ -450,7 +450,6 @@ export function createLeadInboxClient({
     const request = new AbortController()
     focusRequest = request
     revalidatingSession = true
-    // Cancel any pre-focus queued banners while verifying the cookie session.
     invalidateAlerts()
     return request
   }
@@ -488,7 +487,9 @@ export function createLeadInboxClient({
       hasPollingBaseline = false
       stopPolling()
       invalidateAlerts()
-      known = new Set(snapshot.notifications.map((item) => item.id))
+      knownNotificationIds = new Set(
+        snapshot.notifications.map((item) => item.id),
+      )
       publish(snapshot, 'connected')
       connectStream()
       return
@@ -519,7 +520,7 @@ export function createLeadInboxClient({
     userId,
     (id) => {
       if (disposed) return
-      cleared.add(id)
+      clearedNotificationIds.add(id)
       candidates.delete(id)
       emit({
         ...state,
@@ -541,7 +542,12 @@ export function createLeadInboxClient({
   const handleResume = () => {
     if (disposed) return
     if (mode === 'sse') {
-      if (!source || (wall && Date.now() - wall >= 30_000)) connectStream()
+      if (
+        !source ||
+        (lastSnapshotWallTimeMs &&
+          Date.now() - lastSnapshotWallTimeMs >= 30_000)
+      )
+        connectStream()
     } else {
       void poll()
     }

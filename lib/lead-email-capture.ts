@@ -155,7 +155,6 @@ async function selectPendingEmails(
   discovered: DiscoveredEmail[],
 ) {
   const pool = await getPgPool()
-  // A stored body alone is not completion: retry missing content/files too.
   const existing = await pool.query<{ emailId: string }>(
     `SELECT DISTINCT entry->>'emailId' AS "emailId"
      FROM lead_capture_runs runs
@@ -362,7 +361,6 @@ async function saveEmailCaptureOutcome(
     .update(nutshellLeads)
     .set({
       emailCapture: updatedState,
-      // A newer webhook request must survive completion of this worker's sweep.
       emailCaptureRequestId:
         options.failed || !options.paginationComplete
           ? nutshellLeads.emailCaptureRequestId
@@ -448,7 +446,6 @@ async function executeEmailSync(options: {
     scan.paginationComplete = timeline.paginationComplete
     scan.pending = timeline.emails
   }
-  // Interrupted attempts may have stored some originals before the lease ended.
   scan.pending = await selectPendingEmails(options.crmLeadId, scan.pending)
   const batch = scan.pending.slice(0, MAX_EMAILS_PER_RUN)
   const captured = batch.length
@@ -547,7 +544,6 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
   }
 }
 
-/** Captures new timeline emails & PDF attachments for one due platform-created lead. */
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
@@ -602,7 +598,6 @@ export async function processEmailCapture(
   return captureSummary(result)
 }
 
-/** One shared deadline across the batch, including in-flight provider requests. */
 export async function processEmailCaptureBatch() {
   if (!serverConfig.emailCapture.enabled) return { state: 'disabled' }
   const signal = AbortSignal.timeout(270_000)

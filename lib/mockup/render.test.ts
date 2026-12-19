@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
+import { fromAny, fromPartial } from '@total-typescript/shoehorn'
 import { generateText } from 'ai'
 import sharp from 'sharp'
 import { renderBillboard } from './render'
@@ -64,7 +65,8 @@ it.each([[], [png, jpeg]])(
       expect(form.get('prompt')).toContain('Alpine billboard')
       expect(form.get('prompt')).toContain('crop it to 2304×672')
       expect(form.get('output_compression')).toBe('80')
-      const images = form.getAll('image[]') as File[]
+      const images = form.getAll('image[]')
+      assert(images.every((image) => image instanceof File))
       expect(images.map((image) => image.type)).toEqual([
         'image/png',
         'image/jpeg',
@@ -147,7 +149,6 @@ it('sends crop pixels through the real AI SDK without deprecation warnings', asy
 })
 
 it('returns a 2304×672 bulletin using the AI-selected off-center crop without stretching', async () => {
-  // Asymmetric markers: centering, reversing the offset or resizing loses them.
   const source = await sharp(
     Buffer.from(`<svg width="2304" height="768">
     <rect width="2304" height="768" fill="white"/>
@@ -184,9 +185,9 @@ it('returns a 2304×672 bulletin using the AI-selected off-center crop without s
 it.each([0, 96])(
   'accepts crop boundary %s with exact decoded dimensions',
   async (top) => {
-    vi.mocked(generateText).mockResolvedValueOnce({
-      output: { top },
-    } as Awaited<ReturnType<typeof generateText>>)
+    vi.mocked(generateText).mockResolvedValueOnce(
+      fromPartial({ output: { top } }),
+    )
     const output = await renderBillboard('Alpine', [jpeg])
     expect(
       await sharp(Buffer.from(output.split(',')[1], 'base64')).metadata(),
@@ -197,9 +198,7 @@ it.each([0, 96])(
 it.each([{ top: -1 }, { top: 97 }, { top: 48.5 }, { top: '80' }, {}, null])(
   'rejects invalid AI crop %j without falling back to center or returning a wrong ratio',
   async (object) => {
-    vi.mocked(generateText).mockResolvedValueOnce({ output: object } as Awaited<
-      ReturnType<typeof generateText>
-    >)
+    vi.mocked(generateText).mockResolvedValueOnce(fromAny({ output: object }))
     await expect(renderBillboard('Alpine', [])).rejects.toThrow(
       'Invalid bulletin crop position',
     )
@@ -250,7 +249,6 @@ it.each([
   async (format, shift, exceedsBudget) => {
     const width = format === 'bulletin' ? 2304 : 2496
     const height = format === 'bulletin' ? 768 : 1152
-    // Deterministic high-frequency texture: requires recompression, not just a size check.
     let seed = 17
     const pixels = Buffer.alloc(width * height * 3)
     for (let index = 0; index < pixels.length; index++) {

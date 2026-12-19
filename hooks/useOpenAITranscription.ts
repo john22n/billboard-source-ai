@@ -84,13 +84,10 @@ export function useOpenAITranscription(
 
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([])
   const [rawPartials, setPartials] = useState<TranscriptItem[]>([])
-  // Append deltas to the original text: later words may change a tentative match.
   const partials = rawPartials.flatMap((item) => {
     const text = cleanTranscript(item.text)
     return text.trim() ? [{ ...item, text }] : []
   })
-  // History and extraction still use the latest partial as an activity signal.
-  // The transcript view receives every pending utterance in speech-start order.
   const interim = partials.at(-1)
   const interimTranscript = interim?.text ?? ''
   const interimSpeaker = interim?.speaker ?? null
@@ -167,8 +164,6 @@ export function useOpenAITranscription(
             const timestamp = startedAt.get(id) ?? Date.now()
 
             if (message.type === 'input_audio_buffer.speech_started') {
-              // The two sessions have separate audio clocks. Use the local
-              // speech-start notification time, not completion arrival time.
               startedAt.set(id, timestamp)
             }
 
@@ -305,9 +300,6 @@ export function useOpenAITranscription(
             createTrackedTranscriptionSession(stream, speaker, generation),
         )
 
-        // A short-lived Twilio leg can disconnect while token/session setup is
-        // in flight. Discard those late sessions instead of reviving a stopped
-        // transcription after the call has already ended.
         if (generation !== transcriptionGeneration.current) {
           newSessions.forEach((session) => {
             session.dc?.close()
@@ -334,7 +326,6 @@ export function useOpenAITranscription(
     const logsToUpdate = costLogs.current
     costLogs.current = []
 
-    // Close all sessions
     sessions.current.forEach((session) => {
       session.dc?.close()
       session.pc.close()

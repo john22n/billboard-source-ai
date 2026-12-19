@@ -67,7 +67,6 @@ function matchPrecision(
     : 'broader'
 }
 
-// Select one card from the matched row, never from a neighboring result or details text.
 export function marketPricing(
   target: string,
   row?: CatalogPrice,

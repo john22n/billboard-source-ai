@@ -8,7 +8,6 @@ export function mainCiPath(sha) {
   return `/actions/workflows/ci-cd.yml/runs?branch=main&event=push&head_sha=${sha}&per_page=1`
 }
 
-// GitHub exposes the upstream attempt via the schema workflow's run-name.
 export function matchesCiAttempt(schema, ci) {
   return (
     schema?.display_title ===
@@ -77,11 +76,9 @@ export async function verifyProductionBuild({
   assert.equal(run.status, 'completed', retry)
   assert.equal(run.conclusion, 'success', retry)
 
-  // A workflow can be green with a skipped job, or target a different upstream SHA.
   const { jobs } = await get(
     `/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
   )
-  // GitHub can skip a job before expanding its needs-based display name.
   const migration =
     jobs.find((job) => job.name === `Approve schema for ${sha}`) ??
     jobs.find(

@@ -18,12 +18,10 @@ const contentSecurityPolicy = [
 ].join('; ')
 
 const nextConfig: NextConfig = {
-  /* config options here */
   reactStrictMode: false,
   outputFileTracingIncludes: {
     '/api/mockup/chat': ['./public/mockup/*-template.png'],
   },
-  // Keep browser tests independent of an already-running local dev server.
   distDir: process.env.PLAYWRIGHT_TEST === '1' ? '.next/playwright' : '.next',
   ...(process.env.PLAYWRIGHT_TEST === '1'
     ? { devIndicators: false as const }
@@ -33,7 +31,6 @@ const nextConfig: NextConfig = {
       bodySizeLimit: '35mb',
     },
   },
-  // ✅ Add empty turbopack config to silence the warning
   turbopack: {
     root: process.cwd(),
   },
@@ -58,10 +55,8 @@ const nextConfig: NextConfig = {
       },
     ]
   },
-  // Exclude server-side packages from client bundle
   webpack: (config, { isServer }) => {
     if (!isServer) {
-      // Don't bundle these Node.js modules in client-side code
       config.resolve.fallback = {
         ...config.resolve.fallback,
         fs: false,

@@ -1,6 +1,3 @@
-// app/api/twilio/usage/route.ts
-// Fetches Twilio usage/costs for current month and last month
-
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import {
@@ -31,11 +28,9 @@ export async function GET() {
   try {
     const now = new Date()
 
-    // Current month: 1st of current month to today
     const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1)
     const currentMonthEnd = now
 
-    // Last month: 1st of last month to last day of last month
     const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1)
     const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0)
 
@@ -44,7 +39,6 @@ export async function GET() {
       `${credentials.accountSid}:${credentials.authToken}`,
     ).toString('base64')
 
-    // Fetch current month usage
     const currentMonthResponse = await fetch(
       `https://api.twilio.com/2010-04-01/Accounts/${credentials.accountSid}/Usage/Records.json?StartDate=${formatDate(currentMonthStart)}&EndDate=${formatDate(currentMonthEnd)}`,
       {
@@ -54,7 +48,6 @@ export async function GET() {
       },
     )
 
-    // Fetch last month usage
     const lastMonthResponse = await fetch(
       `https://api.twilio.com/2010-04-01/Accounts/${credentials.accountSid}/Usage/Records.json?StartDate=${formatDate(lastMonthStart)}&EndDate=${formatDate(lastMonthEnd)}`,
       {
@@ -75,7 +68,6 @@ export async function GET() {
     const currentMonthData = await currentMonthResponse.json()
     const lastMonthData = await lastMonthResponse.json()
 
-    // Calculate costs for each month
     const calculateTotal = (records: { price: string }[]) => {
       return records.reduce(
         (sum, record) => sum + (parseFloat(record.price) || 0),
@@ -88,7 +80,6 @@ export async function GET() {
     )
     const lastMonthCost = calculateTotal(lastMonthData.usage_records || [])
 
-    // Get month names
     const monthNames = [
       'January',
       'February',

@@ -21,7 +21,6 @@ it.each(['bulletin', 'poster'] as const)(
       .clone()
       .raw()
       .toBuffer({ resolveWithObject: true })
-    // No untouched green placeholder, including antialiased edge pixels.
     let green = 0
     for (let i = 0; i < data.length; i += info.channels)
       if (data[i] < 180 && data[i + 1] > 220 && data[i + 2] < 60) green++
@@ -33,7 +32,6 @@ it.each(['bulletin', 'poster'] as const)(
       .toBuffer()
     for (const [channel, expected] of [160, 32, 96].entries())
       expect(Math.abs(facePixel[channel] - expected)).toBeLessThan(3)
-    // Header, sky and footer remain the original template, allowing JPEG loss.
     for (const region of [
       { left: 0, top: 0, width: 1224, height: 210 },
       { left: 200, top: 250, width: 800, height: 150 },
@@ -62,7 +60,6 @@ it.each(['bulletin', 'poster'] as const)(
       const stats = await sharp(
         Buffer.from(reference.split(',')[1], 'base64'),
       ).stats()
-      // Cropping the whole page or the poster's rectangle includes sky/branding.
       expect(stats.channels.every((channel) => channel.stdev < 10)).toBe(true)
     }
     const legacy = `data:image/jpeg;base64,${artwork.toString('base64')}`

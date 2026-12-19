@@ -2,11 +2,6 @@ import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { getPasskeysByUserId } from '@/lib/passkey'
 
-/**
- * GET /api/passkey/list
- *
- * Lists all passkeys for the current user.
- */
 export async function GET() {
   try {
     const session = await getSession()
@@ -16,7 +11,6 @@ export async function GET() {
 
     const passkeys = await getPasskeysByUserId(session.userId)
 
-    // Return sanitized passkey info (no sensitive data)
     const safePasskeys = passkeys.map((p) => ({
       id: p.id,
       name: p.name,

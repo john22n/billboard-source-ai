@@ -166,7 +166,7 @@ rotation tests do not establish what happens across Vercel suspension. Real
 warm-instance refresh/suspension must pass separately approved Vercel testing before
 enabling the dev deployment; this is an explicit deployment prerequisite.
 
-Use the Node.js runtime with Node.js 22 or newer. The in-process connector manages
+Use Node.js 26 LTS. The in-process connector manages
 TLS to the public IP without authorized networks; do not apply URL SSL rewriting
 to connector sockets or disable certificate verification globally. There is no new
 HTTP health endpoint. `pnpm db:check:dev` runs an operator-controlled read-only

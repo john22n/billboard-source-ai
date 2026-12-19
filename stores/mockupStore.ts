@@ -13,9 +13,7 @@ type Store = {
   pdfSource: File | null
   draft: string
   error: string
-  /** A message the wizard should send on the rep's behalf, such as "Start". */
   opening: string | null
-  /** The turn in flight: the rep's message and the reply streamed so far. */
   pending: { text: string; reply: string } | null
   setDraft: (draft: string) => void
   storageWarning: string
@@ -42,7 +40,6 @@ const idle = {
   pending: null,
 }
 
-/** Restore only this login's saved mockup, tolerating unavailable browser storage. */
 function restoreSession(key: string) {
   let state = restart()
   try {
@@ -50,9 +47,7 @@ function restoreSession(key: string) {
     if (saved?.key === key && Array.isArray(saved.state?.messages))
       state = { ...state, ...saved.state }
     else sessionStorage.removeItem(STORAGE)
-  } catch {
-    // update() reports the persistence warning if storage is unavailable.
-  }
+  } catch {}
   state.attachments = state.attachments.slice(0, 1)
   return state
 }
@@ -105,7 +100,6 @@ export const useMockupStore = create<Store>((set, get) => ({
       attachmentFailed,
     })
   },
-  /** "Start" always discards the previous advertiser, image and references. */
   start() {
     set({ epoch: get().epoch + 1, ...idle, opening: 'Start' })
     get().update(restart())
@@ -113,9 +107,7 @@ export const useMockupStore = create<Store>((set, get) => ({
   clear() {
     try {
       sessionStorage.removeItem(STORAGE)
-    } catch {
-      // Always clear the active state, including when browser storage is unavailable.
-    }
+    } catch {}
     set({
       state: restart(),
       sessionKey: null,

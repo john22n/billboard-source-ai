@@ -1,5 +1,3 @@
-// app/api/twilio-inbound/route.ts
-// Weekend AI coverage bypasses TaskRouter; other incoming calls are enqueued.
 import { getDb } from '@/db'
 import { user } from '@/db/schema'
 import { eq } from 'drizzle-orm'
@@ -86,8 +84,6 @@ async function POST(req: Request) {
     const companyRoutingNumber =
       serverConfig.twilio.mainNumber ?? '+18338547126'
 
-    // Main and direct-number callers go straight to AI during weekend coverage.
-    // Do not look up reps or require TaskRouter configuration in this path.
     if (isVoiceAgentWindow(new Date())) {
       if (To === companyRoutingNumber) await countMainCall(isProduction)
       return voiceAgentResponse(req.url)
@@ -107,9 +103,6 @@ async function POST(req: Request) {
       callType,
       phoneNumber,
       primary_owner: primaryOwner,
-      // Routing state (Feature 3): Sales Reps already offered this call, the
-      // number of distinct attempts made, and whether a non-owner fallback rep
-      // has been offered for a direct (Sales Rep Number) call.
       excluded_workers: [],
       attempt_count: 0,
       direct_fallback_offered: false,

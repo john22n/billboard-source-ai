@@ -2,6 +2,9 @@ never push changes to main branch
 never commit changes to main branch
 always create a new branch and never skip the precommit hook
 
+- Never add code comments or comment out code. Use descriptive names to make the intent clear.
+- Before adding, importing, or testing a package, read the [deep module rules](./packages/README.md).
+
 <!-- VERCEL BEST PRACTICES START -->
 
 ## Best practices for developing on Vercel

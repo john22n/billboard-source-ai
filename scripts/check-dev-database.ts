@@ -2,8 +2,6 @@ import { sql } from 'drizzle-orm'
 import { closeDb, getDb } from '../db'
 import { serverConfig } from '../lib/config'
 
-// Run only with separately approved app-identity dev configuration. No schema or
-// application data is read or written, and errors never print credentials.
 try {
   const driver = serverConfig.database.driver
   if (driver === 'neon' || serverConfig.runtime.isProductionDeployment) {

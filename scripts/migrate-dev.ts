@@ -8,7 +8,6 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 const database = 'billboard_dev'
 const user = 'amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam'
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url))
-// Stable database-local lock namespace and rollout key; all dev runners must share these.
 const devMigrationLock = [181818, 15432]
 
 async function assertMigrationHistory(client: Client) {
@@ -48,7 +47,6 @@ async function assertMigrationHistory(client: Client) {
   }
 }
 
-/** Only call with a dedicated, idle connection through the dev Auth Proxy. */
 export async function migrateDev(client: Client) {
   const {
     rows: [identity],
@@ -92,10 +90,7 @@ export async function migrateDev(client: Client) {
   try {
     await assertMigrationHistory(client)
     await client.query('SET search_path TO public')
-    // Drizzle applies all pending migrations in a transaction; do not replace it with push.
     await migrate(drizzle(client), { migrationsFolder })
-    // Separate, repeatable grant transaction. If it fails, rerun after correcting the cause;
-    // the verified journal prevents replaying already-applied migrations.
     await client.query('BEGIN')
     try {
       await client.query(`
@@ -123,7 +118,6 @@ if (
       'No changes made. After explicit dev rollout approval, run: pnpm db:migrate:dev --apply-dev',
     )
   }
-  // Never load dotenv or DATABASE_URL: that may select Neon or production.
   const client = new Client({
     host: '127.0.0.1',
     port: 15432,

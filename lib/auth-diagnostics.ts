@@ -22,8 +22,6 @@ export type AuthenticationStage =
   | 'passkey.account'
   | 'passkey.session'
 
-// Do not accept arbitrary names/codes, even if they look identifier-shaped.
-// Dependency errors can carry credentials in messages, stacks, SQL and config.
 const names = new Map<unknown, string>(
   [
     'Error',
@@ -177,7 +175,6 @@ function safeErrorMetadata(value: DiagnosticError) {
   return { name, code, status: safeHttpStatus(value) }
 }
 
-/** One bounded JSON event containing only static labels and HTTP status codes. */
 export function logAuthenticationFailure(
   stage: AuthenticationStage,
   error: unknown,

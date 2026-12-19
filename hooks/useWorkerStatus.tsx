@@ -59,9 +59,6 @@ interface WorkerStatusContextType {
 
 const WorkerStatusContext = createContext<WorkerStatusContextType | null>(null)
 
-/**
- * Hook to access worker status - must be used within WorkerStatusProvider
- */
 export function useWorkerStatus(): WorkerStatusContextType {
   const context = useContext(WorkerStatusContext)
   if (!context) {
@@ -74,9 +71,6 @@ interface WorkerStatusProviderProps {
   children: ReactNode
 }
 
-/**
- * Provider that manages worker status state via polling
- */
 export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
   const [status, setStatusState] = useState<WorkerActivity>('offline')
   const [isLoading, setIsLoading] = useState(true)
@@ -87,9 +81,6 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
   const updatingRef = useRef(false)
   const channelRef = useRef<BroadcastChannel | null>(null)
 
-  /* ---------------------------------------------------- */
-  /* Handle session expiration                            */
-  /* ---------------------------------------------------- */
   const handleSessionExpired = useCallback(() => {
     if (authFailedRef.current) return
     authFailedRef.current = true
@@ -97,48 +88,38 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     setError('Session expired - please log in again')
     setIsLoading(false)
     clearPersistedIssueReport()
-    // This tab cannot authenticate. It must not change another tab's worker.
     setStatusState('offline')
   }, [])
 
-  /* ---------------------------------------------------- */
-  /* Load current status                                  */
-  /* ---------------------------------------------------- */
   const refresh = useCallback(async () => {
     if (authFailedRef.current || updatingRef.current) return
     const version = ++requestVersion.current
 
-    try {
-      const newStatus = await fetchWorkerStatus()
-      if (version !== requestVersion.current) return
+    return fetchWorkerStatus()
+      .then((newStatus) => {
+        if (version !== requestVersion.current) return
+        if (newStatus === null) return handleSessionExpired()
 
-      if (newStatus === null) {
-        handleSessionExpired()
-        return
-      }
-
-      clearIssueReportWhenOffline(newStatus)
-      setStatusState(newStatus)
-      setError(null)
-    } catch (err) {
-      if (version !== requestVersion.current) return
-      console.error('Failed to fetch worker status:', err)
-      setError(err instanceof Error ? err.message : 'Unknown error')
-    } finally {
-      if (version === requestVersion.current) setIsLoading(false)
-    }
+        clearIssueReportWhenOffline(newStatus)
+        setStatusState(newStatus)
+        setError(null)
+      })
+      .catch((err: unknown) => {
+        if (version !== requestVersion.current) return
+        console.error('Failed to fetch worker status:', err)
+        setError(err instanceof Error ? err.message : 'Unknown error')
+      })
+      .finally(() => {
+        if (version === requestVersion.current) setIsLoading(false)
+      })
   }, [handleSessionExpired])
 
-  /* ---------------------------------------------------- */
-  /* Update status                                        */
-  /* ---------------------------------------------------- */
   const updateStatus = useCallback(
     async (newStatus: WorkerActivity) => {
       if (authFailedRef.current) {
         throw new Error('Session expired - please log in again')
       }
 
-      // Ignore reads started before this explicit choice; do not poll mid-write.
       ++requestVersion.current
       updatingRef.current = true
       try {
@@ -176,9 +157,6 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     [handleSessionExpired],
   )
 
-  /* ---------------------------------------------------- */
-  /* Manual reconnect                                     */
-  /* ---------------------------------------------------- */
   const reconnect = useCallback(() => {
     authFailedRef.current = false
     setIsSessionExpired(false)
@@ -188,9 +166,6 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
     void refresh()
   }, [refresh])
 
-  /* ---------------------------------------------------- */
-  /* Availability belongs to the rep, not a mounted tab.  */
-  /* ---------------------------------------------------- */
   useEffect(() => {
     const requests = requestVersion
     const refreshVisible = () => {
@@ -208,7 +183,6 @@ export function WorkerStatusProvider({ children }: WorkerStatusProviderProps) {
         setError(null)
       }
     }
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh()
     const interval = setInterval(refreshVisible, 60_000)
     window.addEventListener('focus', refreshVisible)

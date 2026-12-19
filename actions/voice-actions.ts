@@ -60,7 +60,6 @@ async function authorizeAIAction() {
   return null
 }
 
-// Initialize OpenAI client for Realtime API (not yet in Vercel AI SDK)
 let openaiClient: OpenAI | null = null
 
 function getOpenAIClient() {
@@ -76,7 +75,6 @@ function getOpenAIProvider() {
   })
 }
 
-// Create Realtime Session (using native OpenAI client)
 export async function createRealtimeSession() {
   try {
     const denied = await authorizeAIAction()
@@ -121,7 +119,6 @@ export async function createRealtimeSession() {
   }
 }
 
-// Generate text response using Vercel AI SDK
 export async function generateTextResponse(prompt: string) {
   try {
     const denied = await authorizeAIAction()
@@ -146,7 +143,6 @@ export async function generateTextResponse(prompt: string) {
   }
 }
 
-// Stream text response using Vercel AI SDK
 export async function streamTextResponse(prompt: string) {
   try {
     const denied = await authorizeAIAction()
@@ -165,7 +161,6 @@ export async function streamTextResponse(prompt: string) {
   }
 }
 
-// Generate structured output using Vercel AI SDK
 export async function generateStructuredResponse(prompt: string) {
   try {
     const denied = await authorizeAIAction()
@@ -202,7 +197,6 @@ export async function generateStructuredResponse(prompt: string) {
   }
 }
 
-// Transcribe audio using OpenAI Whisper (native client)
 export async function transcribeAudio(
   audioBase64: string,
   filename: string = 'audio.wav',
@@ -232,7 +226,6 @@ export async function transcribeAudio(
   }
 }
 
-// Generate speech using OpenAI TTS (native client)
 export async function generateSpeech(
   text: string,
   voice: 'alloy' | 'echo' | 'fable' | 'onyx' | 'nova' | 'shimmer' = 'alloy',
@@ -264,7 +257,6 @@ export async function generateSpeech(
   }
 }
 
-// Chat completion with conversation history using Vercel AI SDK
 export async function chatCompletion(
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
 ) {
@@ -277,8 +269,6 @@ export async function chatCompletion(
     }
     const { text } = await generateText({
       model: getOpenAIProvider()(aiModels.text),
-      // This generic chat action already accepts caller-supplied system roles;
-      // preserve their ordering. It has no privileged server prompt or tools.
       allowSystemInMessages: true,
       messages: input.map((msg) => ({
         role: msg.role,

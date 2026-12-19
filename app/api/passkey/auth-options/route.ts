@@ -52,26 +52,15 @@ async function enforceSourceLimit() {
   }
 }
 
-/**
- * POST /api/passkey/auth-options
- *
- * Generates usernameless WebAuthn authentication options. Not accepting an
- * email here prevents the options response from becoming an account oracle.
- *
- * Body: {}
- */
 export async function POST(request: NextRequest) {
   let stage: AuthenticationStage = 'passkey.input'
   try {
-    // An empty body is valid for discoverable-credential authentication.
     await validateRequestBody(request)
     stage = 'passkey.source-limit'
     await enforceSourceLimit()
-    // Generate authentication options
     stage = 'passkey.options'
     const options = await generatePasskeyAuthenticationOptions()
 
-    // Store challenge in cookie for verification
     stage = 'passkey.challenge'
     const cookieStore = await cookies()
     cookieStore.set({
@@ -79,7 +68,7 @@ export async function POST(request: NextRequest) {
       value: options.challenge,
       httpOnly: true,
       secure: serverConfig.auth.secureCookies,
-      maxAge: 60 * 5, // 5 minutes
+      maxAge: 60 * 5,
       path: '/',
       sameSite: 'strict',
     })

@@ -173,9 +173,6 @@ export function parseMarketDataCsv(csv: string): ParsedMarketData {
       throw new Error('Market data CSV contains a record without city or state')
     }
 
-    // The database contract is one record per city/state. The source currently
-    // contains a small number of duplicates, so preserve its last value just as
-    // the previous sequential upsert flow did.
     recordsByLocation.set(`${record.city}\0${record.state}`, record)
   }
 

@@ -29,7 +29,6 @@ export function verifyDeployment(get, sha) {
 
 export function verifyRelease(get, release) {
   const sha = get('/git/ref/heads/staging').object.sha
-  // GitHub creates a new merge SHA even when every file is identical.
   const staged = get(`/git/commits/${sha}`).tree.sha
   assert.match(staged, /^[0-9a-f]{40}$/)
   assert.equal(

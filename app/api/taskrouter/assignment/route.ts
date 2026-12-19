@@ -1,10 +1,3 @@
-/**
- * TaskRouter Assignment Callback
- *
- * Called when TaskRouter needs to assign a task to a worker.
- * Returns instructions to dial the worker's browser client.
- */
-
 import { serverConfig } from '@/lib/config'
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 import { getUserCellPhoneByEmail } from '@/lib/dal'
@@ -27,7 +20,6 @@ function overflowResponse(
   if (task.from) overflowUrl.searchParams.set('callerFrom', task.from)
   serverConfig.app.addVercelBypassToken(overflowUrl)
 
-  // The overflow handler completes the task after fetching its attributes.
   return Response.json({
     instruction: 'redirect',
     call_sid: task.call_sid,
@@ -126,11 +118,6 @@ export async function POST(req: Request) {
     const availableActivitySid =
       serverConfig.taskRouter.requireActivitySid('available')
 
-    // ── OVERFLOW (TERMINAL) WORKER ───────────────────────────────────────────
-    // The "voicemail@system" worker is the workflow's terminal target reached
-    // after the allowed Sales Rep Call Attempts are exhausted. Per Feature 3 it
-    // now hands the caller off to the external Overflow Number instead of the
-    // Billboard Source AI voicemail flow.
     if (workerAttrs.email === 'voicemail@system') {
       console.log('📤 Terminal worker assigned - redirecting to overflow')
       return overflowResponse(
@@ -142,13 +129,8 @@ export async function POST(req: Request) {
       )
     }
 
-    // Persist the actual dialing mode with the offer. Redirect acceptance is
-    // early; native conference acceptance means the worker has connected.
     const cellPhone = await getUserCellPhoneByEmail(workerAttrs.email)
 
-    // ── MARK SALES REP AS OFFERED ────────────────────────────────────────────
-    // Append this worker to excluded_workers so the next routing target
-    // (Feature 3) tries a DISTINCT Sales Rep and never re-rings the same one.
     {
       const attemptedWorkers = Array.isArray(taskAttrs.excluded_workers)
         ? taskAttrs.excluded_workers
@@ -157,8 +139,6 @@ export async function POST(req: Request) {
         ...new Set([...attemptedWorkers, workerSid]),
       ]
 
-      // For a direct (Sales Rep Number) call, the owner is offered first; any
-      // other rep offered afterward is the single allowed fallback.
       const isDirectFallback =
         taskAttrs.callType === 'direct' &&
         !!taskAttrs.primary_owner &&
@@ -196,9 +176,6 @@ export async function POST(req: Request) {
       }
     }
 
-    // ── SIMULTANEOUS RING ────────────────────────────────────────────────────
-    // Read the account on each offer so saving/removing a cell takes effect
-    // without syncing TaskRouter attributes. Legacy worker flags are ignored.
     const simultaneous = simultaneousRingResponse(
       appUrl,
       {
@@ -213,9 +190,7 @@ export async function POST(req: Request) {
       cellPhone,
     )
     if (simultaneous) return simultaneous
-    // ── END SIMULTANEOUS RING ────────────────────────────────────────────────
 
-    // ── NORMAL CONFERENCE ────────────────────────────────────────────────────
     const callCompleteUrl = new URL(`${appUrl}/api/taskrouter/call-complete`)
     callCompleteUrl.searchParams.set('taskSid', taskSid)
     callCompleteUrl.searchParams.set('workspaceSid', workspaceSid)

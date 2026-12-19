@@ -1,11 +1,6 @@
 import 'dotenv/config'
 import { createServerConfig, isConfigError } from '@/lib/config-core'
 
-// Verifies that the issue-report Vercel log collection is configured and that
-// the request-logs API answers with the credentials in the environment.
-// Usage: pnpm vercel-logs:check:prod [lookbackMinutes]
-// Never prints token values; only variable names and response metadata.
-
 type RuntimeLogCredentials = ReturnType<
   ReturnType<
     typeof createServerConfig

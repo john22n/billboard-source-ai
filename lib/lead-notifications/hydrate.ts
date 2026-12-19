@@ -85,7 +85,6 @@ const historyResponse = z.object({
     .default([]),
 })
 
-// Eligible for web-lead notification, not platform-only outcome/evidence capture.
 export type NotificationEligibleWebLead = {
   status: 'eligible'
   companyName: string
@@ -117,7 +116,6 @@ type History = {
 type HistoryBoundary = { id: bigint; time: number }
 type RestReader = (path: string) => Promise<unknown>
 
-// Expected evidence failures carry only a non-PII reason to the public boundary.
 class PendingEvidence extends Error {
   constructor(readonly reason: HydrationPendingReason) {
     super(reason)
@@ -294,8 +292,6 @@ async function retrieveHistory(
   let path = `events?entity_id=${leadId}&events=assignments&limit=30`
   const cursors = new Set<string>()
   let oldest: HistoryBoundary | null = null
-  // Only walk older pages, stopping at creation. The observed API's `next`
-  // points toward newer events and is not a completeness signal.
   for (let page = 0; page < 5; page++) {
     if (cursors.has(path)) throw new PendingEvidence('history_cursor_loop')
     cursors.add(path)
@@ -368,7 +364,6 @@ function validateReplacementChains(
       )
       if (
         predecessors.length !== 1 ||
-        // Explicit predecessor links order assignments within the same second.
         predecessors[0].event.createdTime > current.event.createdTime
       )
         throw new PendingEvidence('assignment_chain_invalid')
@@ -386,8 +381,6 @@ function resolveInitialAssignment(
   if (anchors.length !== 1 || anchors[0].createdTime !== createdTime)
     throw new PendingEvidence('creation_anchor_missing')
   const assignments = joinAssignments(history, leadId, createdTime)
-  // Observed contract: creation anchor + one original (null replacement)
-  // identifies initial assignment. Retention/visibility remain vendor gates.
   const roots = assignments.filter(
     ({ payload }) => payload.links.replacedEntityAssignment === null,
   )
@@ -415,7 +408,6 @@ function resolveInitialAssignment(
   }
 }
 
-/** Authoritative REST boundary. No callback URLs, actors, or current owners. */
 export async function hydrateLead(
   leadId: string,
   options: HydrationOptions,

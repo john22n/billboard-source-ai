@@ -52,7 +52,6 @@ const revisedImage = {
   ),
 }
 
-/** Exercise duplicate commentary/final text and finish metadata from the AI SDK stream. */
 function wizardStream(turn: {
   reply: string
   image?: unknown
@@ -133,7 +132,6 @@ const test = base.extend<{ wizard: Wizard }>({
       unexpected.push(new URL(route.request().url()).pathname)
       return route.abort()
     })
-    // Real local authentication/session; only external services are mocked.
     await page.route('**/api/mockup/session', (route) => route.continue())
     await page.route('**/api/lead-notifications', (route) => route.continue())
     for (const [path, response] of Object.entries({
@@ -238,7 +236,6 @@ test('wizard generates both formats, downloads, recovers a revision, survives re
   page,
   wizard,
 }) => {
-  // Cold compilation is included only once; individual assertion budgets stay unchanged.
   test.setTimeout(120_000)
   wizard.replies.push(
     ...questions.map((reply) => ({ reply })),
@@ -613,8 +610,9 @@ test('PDF search retries, selects the matching page, sends it to the wizard, and
   await query.fill('mountain background')
   await search.click()
   await expect(preview).toBeVisible()
-  const colors = await preview.evaluate((element) => {
-    const image = element as HTMLImageElement
+  const colors = await preview.evaluate((image) => {
+    if (!(image instanceof HTMLImageElement))
+      throw new Error('Expected the artwork preview to be an image')
     const canvas = document.createElement('canvas')
     canvas.width = image.naturalWidth
     canvas.height = image.naturalHeight
@@ -625,7 +623,6 @@ test('PDF search retries, selects the matching page, sends it to the wizard, and
       [...context.getImageData(5, canvas.height - 5, 1, 1).data].slice(0, 3),
     ]
   })
-  // Independently known page-two colors distinguish it from the cover and logo page.
   for (const [index, pixel] of [
     [200, 229, 245],
     [69, 133, 90],
@@ -651,7 +648,6 @@ test('PDF search retries, selects the matching page, sends it to the wizard, and
     attachments: references,
   })
 
-  // The PDF controls must remain usable in the narrow composer, not just desktop.
   await page.setViewportSize({ width: 390, height: 844 })
   await preview.evaluate((element) =>
     element.scrollIntoView({ block: 'center' }),
@@ -770,7 +766,6 @@ test('lead attachment recovery retries the original files after revision and ref
   })
   expect(createdLeads).toBe(1)
 
-  // Simulate a legacy persisted session: never guess an unverified attachment target.
   await page.evaluate(() => {
     const saved = JSON.parse(sessionStorage.getItem('billboard-active-mockup')!)
     delete saved.state.lastLead.receipt

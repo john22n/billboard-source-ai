@@ -17,7 +17,6 @@ export function isAutoLogoutDue(sessionIssuedAt: number, now = new Date()) {
   return now >= sessionCutoff
 }
 
-/** Logs out after 10 hours unless a call still needs its Nutshell submission. */
 export function useAutoLogout(sessionIssuedAt: number, logoutBlocked = false) {
   const router = useRouter()
   const hasLoggedOutRef = useRef(false)

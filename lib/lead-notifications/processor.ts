@@ -41,7 +41,6 @@ async function claimInboxEntry(
   id: number,
   due: ReturnType<typeof and>,
 ) {
-  // Atomic lease; an interrupted invocation becomes due again automatically.
   const [claimed] = await db
     .update(nutshellWebhookInbox)
     .set({
@@ -72,7 +71,6 @@ async function deliverSnapshot(
     const reason = matches.length
       ? 'app_identity_ambiguous'
       : 'app_identity_unmatched'
-    // Actionable non-PII diagnostic for operators without exposing emails.
     console.warn(
       JSON.stringify({
         event: 'lead_notification_identity_pending',
@@ -98,7 +96,6 @@ async function deliverSnapshot(
 }
 
 async function readDeliveryState(db: Database, claimed: InboxEntry) {
-  // Read the snapshot and its replacement marker in the same database snapshot.
   const [state] = await db
     .select({
       notification: leadNotifications,
@@ -148,9 +145,6 @@ async function processClaimedLead(
     ),
   })
   if (result.status !== 'eligible') return result
-  // Freeze CRM identity before matching an app account. A later retry cannot
-  // replace an unmatched initial recipient with a later owner. Read back the
-  // winning snapshot after a concurrent insert; never deliver our losing one.
   await db
     .insert(leadNotifications)
     .values({
@@ -201,9 +195,6 @@ async function recordProcessingOutcome(
     )
 }
 
-/** Production entry point; fetcher is the integration seam for isolated DB tests.
- * No alternative URLs, fixture endpoints, or simulation flags exist in routes.
- */
 export async function processLeadNotifications(
   options: {
     config?: ServerConfig
@@ -253,7 +244,6 @@ export async function processLeadNotifications(
         fetcher: options.fetcher,
       })
     } catch {
-      // No raw CRM payloads, email addresses, request URLs, or DB bind values.
       outcome = { status: 'pending', reason: 'processing_unavailable' }
     }
     await recordProcessingOutcome(db, claimed, outcome)

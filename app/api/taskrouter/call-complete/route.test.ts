@@ -125,7 +125,6 @@ beforeEach(() => {
     mocks.httpClient.lastResponse.headers.etag = String(version)
     return { assignmentStatus: status, attributes: JSON.stringify(attributes) }
   })
-  // Twilio disallows changing attributes and completing a task in one request.
   mocks.updateTask.mockImplementation(async (update) => {
     if (update.ifMatch !== undefined && update.ifMatch !== String(version))
       throw { status: 412 }
@@ -141,7 +140,6 @@ beforeEach(() => {
   })
   mocks.participants.mockResolvedValue([])
   mocks.fetchReservation.mockImplementation(async (sid) => {
-    // Reservation responses have their own version, not the task's ETag.
     mocks.httpClient.lastResponse.headers.etag = 'reservation-version'
     return sid === 'WRaccepted'
       ? { sid, workerSid: 'WKaccepted', reservationStatus: 'accepted' }
@@ -202,7 +200,6 @@ it.each(['conference-start', 'conference-end'])(
   'reconciles %s from the current accepted reservation, not the stale callback URL',
   async (event) => {
     normalConference()
-    // Offers already in flight when the mode tag is deployed still reconcile.
     attributes.call_offer = {
       workerSid: 'WKaccepted',
       reservationSid: 'WRaccepted',

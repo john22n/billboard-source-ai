@@ -1,4 +1,3 @@
-// app/api/transcribe-file/route.ts
 import { NextRequest, NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import { generateText, Output } from 'ai'
@@ -25,7 +24,6 @@ function getOpenAIClient() {
   return openaiClient
 }
 
-// Combined analysis schema - single LLM call instead of 4 parallel calls
 const fullAnalysisSchema = z.object({
   summary: z
     .string()
@@ -77,7 +75,6 @@ const fullAnalysisSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    // ✅ SECURITY: Require authentication
     const session = await getSession()
     if (!session?.userId) {
       return NextResponse.json(
@@ -121,7 +118,6 @@ export async function POST(req: NextRequest) {
       apiKey: serverConfig.openai.requireApiKey(),
     })
 
-    // Step 1: Transcribe the audio file using OpenAI Whisper
     const transcription = await getOpenAIClient().audio.transcriptions.create({
       file: file,
       model: aiModels.fileTranscription,
@@ -141,7 +137,6 @@ export async function POST(req: NextRequest) {
     })
     console.log('✅ Transcription complete, analyzing...')
 
-    // Step 2: Single LLM call for all analysis (4x more efficient than parallel calls)
     const analysisResult = await generateText({
       model: openaiProvider(aiModels.text),
       output: Output.object({ schema: fullAnalysisSchema }),

@@ -3,7 +3,6 @@ import { expect, test } from 'playwright/test'
 import { baseUrl, jwtSecret, userId } from './environment'
 
 test.beforeEach(async ({ page, context }) => {
-  // The first navigation compiles the dashboard on a cold dev server.
   test.setTimeout(120_000)
   const token = await new SignJWT({ userId })
     .setProtectedHeader({ alg: 'HS256' })
@@ -111,7 +110,6 @@ for (const firstTab of ['Proposals', 'Inventory Explorer']) {
       .click()
     await expect(leadFrame.getByLabel('Draft')).toHaveValue('Keep lead filters')
 
-    // Both embedded explorers must open the generator in the outer Proposals tab.
     for (const inventory of [
       leadFrame,
       page

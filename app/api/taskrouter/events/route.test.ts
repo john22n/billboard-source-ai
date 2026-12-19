@@ -75,7 +75,6 @@ describe('TaskRouter wrap-up completion', () => {
   it('completes wrap-up so the voice slot is released, including duplicate delivery', async () => {
     expect((await POST(request())).status).toBe(204)
     expect(state.status).toBe('completed')
-    // A redelivery must not try to complete the already completed task again.
     state.failUpdate = true
     expect((await POST(request())).status).toBe(204)
     expect(state.status).toBe('completed')

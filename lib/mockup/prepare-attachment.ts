@@ -8,7 +8,6 @@ import {
 } from './attachments'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 
-/** Decode locally; only the bounded visual reference leaves the browser. */
 export async function prepareAttachment(
   file: File,
   pageNumber = 1,
@@ -38,7 +37,6 @@ export async function prepareAttachment(
         bitmap.close()
       }
     }
-    // Preserve transparency for uploaded PNG logos. PDFs have an opaque page.
     const type = file.type === 'image/png' ? 'image/png' : 'image/jpeg'
     const dataUrl = encodeCanvas(canvas, type, MAX_REFERENCE_LENGTH)
     return attachmentSchema.parse({

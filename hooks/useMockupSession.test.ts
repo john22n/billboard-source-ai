@@ -62,7 +62,6 @@ it('clears drafts and stops polling after a confirmed 401 response', async () =>
   expect(useMockupStore.getState().draft).toBe('')
   expect(fetchMock).toHaveBeenCalledTimes(2)
 
-  // No further interval or focus requests fire after confirmed session expiry.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(180_000)
     window.dispatchEvent(new Event('focus'))

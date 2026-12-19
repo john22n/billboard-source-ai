@@ -5,7 +5,6 @@ import { databaseUrl, userId } from '../tests/end-to-end/environment'
 
 const [mode, id, label] = process.argv.slice(2)
 if (mode === 'serve') {
-  // Reuse the credential-stripped Playwright server environment and disposable DB.
   mkdirSync('.amp/in/orb-backup', { recursive: true })
   process.env.TMPDIR = `${process.cwd()}/.amp/in/orb-backup`
   const { default: setup } = await import('../tests/end-to-end/setup')
@@ -19,8 +18,6 @@ if (mode === 'serve') {
   )
   const stop = () => {
     child.kill('SIGTERM')
-    // Attempt setup's exit cleanup without waiting on the pnpm wrapper.
-    // A supervisor may terminate the group before cleanup finishes.
     process.exit(0)
   }
   process.once('SIGTERM', stop)
@@ -35,7 +32,6 @@ if (mode === 'serve') {
     throw new Error(
       'seed requires a numeric ID and unique letters/digits/hyphens label',
     )
-  // No environment override: this port/database is owned by the local test setup.
   const pool = new Pool({ connectionString: databaseUrl })
   try {
     const title = `AMP MAC TEST — ${label}`

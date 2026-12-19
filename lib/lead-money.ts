@@ -23,7 +23,6 @@ function minorUnits(amount: string) {
   return BigInt(whole + fraction.padEnd(2, '0'))
 }
 
-// Retain only complete monetary expressions. Free-form notes belong in evidence.
 export function money(text?: string): MoneyRange | undefined {
   if (!text) return undefined
   const match =
@@ -54,7 +53,6 @@ export function money(text?: string): MoneyRange | undefined {
   }
 }
 
-// Only a caller's explicit statement qualifies. Never retain surrounding speech.
 export function spokenBudget(transcript?: string | null) {
   if (!transcript) return undefined
   const statement =

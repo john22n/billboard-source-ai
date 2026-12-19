@@ -45,7 +45,6 @@ function leadTarget(lead: NutshellLead): LeadTarget {
   }
 }
 
-/** Retry only missing files under deterministic names; never create another lead. */
 export async function attachMockup(
   leadId: number,
   image: MockupImage,
@@ -96,7 +95,6 @@ async function uploadImage(
 ) {
   if (!uri) throw new Error('Nutshell did not provide an upload destination.')
   const url = new URL(uri)
-  // Never leak CRM credentials to a redirect or arbitrary upload host.
   if (
     url.origin !== 'https://app.nutshell.com' ||
     !/^\/file\/api\/\d+$/.test(url.pathname) ||

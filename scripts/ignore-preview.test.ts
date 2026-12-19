@@ -88,7 +88,6 @@ test('skips ordinary preview branches while keeping production, staging, main, a
     commit('scripts/verify-staging.mjs')
     commit('scripts/release-policy.mjs')
 
-    // Ordinary branches skip preview builds even on first push or app changes.
     for (const branch of [
       'feature',
       'fix/login',
@@ -101,14 +100,12 @@ test('skips ordinary preview branches while keeping production, staging, main, a
       expect(decision('a'.repeat(40), branch), `${branch} missing sha`).toBe(0)
     }
 
-    // Production, staging, main, and unset refs always build.
     expect(decision(base, 'staging')).toBe(1)
     expect(decision(base, 'main')).toBe(1)
     expect(decision(base, '')).toBe(1)
     expect(decision(base, 'release', 'production')).toBe(1)
     expect(decision(base, 'feature', 'production')).toBe(1)
 
-    // Opt-in preview/* branches skip non-deployable repeats and build real changes.
     expect(decision(base, 'preview/demo')).toBe(0)
     expect(decision('', 'preview/demo')).toBe(1)
     expect(decision('a'.repeat(40), 'preview/demo')).toBe(1)

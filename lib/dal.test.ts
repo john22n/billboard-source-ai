@@ -102,7 +102,7 @@ it.runIf(enabled)(
     serverConfig.runtime.isProductionDeployment = true
     dbMocks.getDb.mockResolvedValue(drizzle(client))
     vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(new Date('2026-01-05T18:00:00Z')) // Noon Central
+    vi.setSystemTime(new Date('2026-01-05T18:00:00Z'))
     try {
       await client.query('BEGIN')
       await client.query(`SET LOCAL TIME ZONE 'Asia/Tokyo'`)
@@ -353,8 +353,6 @@ it.runIf(enabled)(
         inquiry,
       })),
     )
-    // Another call retained the same catalog quote before deletion, but the
-    // rep submitted it afterwards. Even concurrent retries must save it once.
     const inquiry = { ...primary, id: crypto.randomUUID() }
     const late = { ...creation, nutshellLeadId: 402, inquiries: [inquiry] }
     const [first, second] = await Promise.all([

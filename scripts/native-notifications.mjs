@@ -4,7 +4,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-// Fixed local fixture endpoints: this harness must never target a deployment.
 const origin = 'http://localhost:3100'
 const debugging = 'http://localhost:9333'
 const output = '.amp/in/orb-backup/native-notifications'
@@ -65,7 +64,6 @@ async function state() {
 }
 
 async function prepare() {
-  // Load Playwright only for preparation; state/watch need only Node and macOS.
   const { chromium, expect } = await import('playwright/test')
   const browser = await chromium.connectOverCDP(debugging)
   try {
@@ -93,8 +91,6 @@ async function prepare() {
         sameSite: 'Lax',
       },
     ])
-    // CDP grantPermissions is revoked on disconnect. Persist the permission in
-    // the dedicated Chrome profile so the detached interval is a real test.
     const settings = await context.newPage()
     await settings.goto(
       `chrome://settings/content/siteDetails?site=${encodeURIComponent(origin)}`,
@@ -163,7 +159,6 @@ async function prepare() {
     await blank.goto('about:blank')
     await blank.bringToFront()
   } finally {
-    // Disconnect; do not launch with Playwright's background-timer overrides.
     await browser.close()
   }
   const result = await state()
@@ -182,7 +177,6 @@ async function watch(title) {
     throw new Error('Native banner capture requires macOS')
   const samples = []
   for (let i = 0; i < 60; i++) {
-    // Fail rather than silently treating missing Accessibility access as no banner.
     const text = execFileSync(
       'osascript',
       [

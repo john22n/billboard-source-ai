@@ -48,7 +48,6 @@ export function AttachMockup() {
       const result = await response.json()
       if (!response.ok) throw new Error(result.error)
       const current = useMockupStore.getState()
-      // Only clear the submitted snapshot, never a newer pending attachment.
       if (current.epoch !== epoch || current.state.lastLead !== target) return
       update({
         attachmentFailed: false,

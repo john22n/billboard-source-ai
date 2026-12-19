@@ -2,7 +2,6 @@ import { z } from 'zod'
 import type { ModelMessage } from 'ai'
 import { referenceLabelInstructions } from './instructions'
 
-// Leave room for the selected image (2.8 MB) below Vercel's 4.5 MB request limit.
 export const MAX_ATTACHMENTS = 1
 export const MAX_REFERENCE_LENGTH = 400_000
 export const MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -22,7 +21,6 @@ export const attachmentSchema = z.object({
       const match =
         /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value)
       if (!match || match[2].length % 4 !== 0) return false
-      // Reject renamed files, arbitrary URLs and non-image payloads at both API boundaries.
       const bytes = atob(match[2])
       return match[1] === 'png'
         ? bytes.startsWith('\x89PNG\r\n\x1a\n')

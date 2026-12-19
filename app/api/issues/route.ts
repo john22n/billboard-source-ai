@@ -23,7 +23,6 @@ export const maxDuration = 60
 
 const MAX_REPORT_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
-// Preserve active buckets while shortening new report windows from 24 to 16 hours.
 const REPORT_RATE_LIMIT_SCOPE = 'issue-report-daily'
 const REPORT_RATE_LIMIT_WINDOW_SECONDS = 16 * 60 * 60
 

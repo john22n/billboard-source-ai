@@ -60,7 +60,6 @@ const inputSchema = z.object({
 type Input = z.infer<typeof inputSchema>
 const headers = { 'Cache-Control': 'no-store' }
 
-/** Artifacts live in the rep's browser tab; every use re-checks their receipts. */
 async function verifyArtifacts(session: MockupSession, input: Input) {
   if (input.image) await verifyImage(session, input.image)
   if (input.brand?.logo)
@@ -94,10 +93,6 @@ function conversation(input: Input): ModelMessage[] {
   ]
 }
 
-/**
- * Renders a new mockup from the brand logo and attachments, or edits the
- * previous image when revising (the revision keeps that image's advertiser).
- */
 async function renderMockup(
   session: MockupSession,
   job: {
@@ -153,7 +148,6 @@ async function renderMockup(
   }
 }
 
-/** Tools capture the logo and image out of band; the model only sees whether they exist. */
 function wizardTools(
   session: MockupSession,
   input: Input,
@@ -281,8 +275,6 @@ export async function POST(request: Request) {
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(570_000),
     })
-    // Text streams as it is written; the captured image and brand are attached
-    // to the final chunk so the client commits them together with the reply.
     return result.toUIMessageStreamResponse<WizardReply>({
       headers,
       messageMetadata: ({ part }) =>
@@ -301,7 +293,6 @@ export async function POST(request: Request) {
 }
 
 function logFailure(stage: string, error: unknown) {
-  // Log only provider metadata, never prompts, messages, credentials, or images.
   const provider = APICallError.isInstance(error) ? error : undefined
   const details = z
     .object({

@@ -119,7 +119,6 @@ const emailContentSchema = z.object({
   failedToSend: z.boolean().nullable().default(null),
   isAutomatedReply: z.boolean().nullable().default(null),
   isEmailAutomation: z.boolean().nullable().default(null),
-  // Optional for legacy encrypted originals, which did not record availability.
   replyProvenance: z
     .object({
       state: z.literal('not_exposed'),
@@ -288,7 +287,6 @@ async function downloadFile(
   if (file.mimetype !== 'application/pdf') return { state: 'unsupported' }
   const expectedUrl = `${origin}/rest/emails/${emailId}/files/${file.id}`
   try {
-    // Exact provider path, no query, userinfo, redirects or alternate origins.
     if (file.href !== expectedUrl) throw new CaptureFailure('quarantined')
     const download = await requestBytes(
       expectedUrl,
@@ -320,8 +318,6 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
-/** Server/operator capability, not an HTTP authorization mechanism. Scope and
- * credentials must come from reviewed input or the platform's durable intent. */
 export function createAttachmentCapture(options: {
   pool: Pool
   accountId: string
@@ -460,7 +456,6 @@ export function createAttachmentCapture(options: {
     emailId: string,
   ) {
     const listed = z.array(z.string()).parse(detail.emails[0].links.files)
-    // Nutshell omits the related collection when explicit file links are empty.
     const files = z
       .array(fileSchema)
       .max(500)
@@ -468,7 +463,6 @@ export function createAttachmentCapture(options: {
         detail.files === undefined && listed.length === 0 ? [] : detail.files,
       )
     const ids = files.map((f) => f.id)
-    // Missing related rows are a listing gap, never a successful empty listing.
     if (
       new Set(ids).size !== ids.length ||
       new Set(listed).size !== listed.length ||
@@ -488,8 +482,6 @@ export function createAttachmentCapture(options: {
     const payload = emailContentSchema.parse({
       ...email,
       ...email.links,
-      // The verified REST/RPC contracts expose neither RFC reply headers nor
-      // thread IDs. A provider email ID is not an RFC Message-ID or reply link.
       replyProvenance: {
         state: 'not_exposed',
         source: 'nutshell-rest-email',
@@ -533,8 +525,6 @@ export function createAttachmentCapture(options: {
     return { emailVersionId: version.id, versionHash, contentState }
   }
   async function listNotes(crmLeadId: number) {
-    // RPC does not expose the account ID. Verify the same credential's REST
-    // account/lead before reading the explicitly requested lead's RPC notes.
     const identity = await requestBytes(
       `${origin}/rest/leads/${crmLeadId}-leads`,
       credentials,
@@ -621,7 +611,6 @@ export function createAttachmentCapture(options: {
           eq(leadNoteVersions.versionHash, versionHash),
         ),
       )
-    // Retain changed observations, but do not label them as the verified transcript.
     return {
       state: sourceChanged ? 'source_changed' : 'captured',
       noteVersionId: version.id,
@@ -636,7 +625,6 @@ export function createAttachmentCapture(options: {
     let runId: string | undefined
     let locked = false
     try {
-      // Serverless work retries rather than spending its deadline waiting.
       await acquireCaptureLock(client, options.waitForLock)
       locked = true
       const otherAccounts = await database
@@ -712,7 +700,6 @@ export function createAttachmentCapture(options: {
           return
         }
         pagesRetrieved++
-        // Save the complete message independently of attachment availability.
         Object.assign(
           entry,
           await storeEmail(database, record.id, run.id, detail.emails[0]),
@@ -733,7 +720,6 @@ export function createAttachmentCapture(options: {
           state: 'pending',
         }))
         entry.state = 'listed'
-        // Persist discovered metadata before any document fetch can fail.
         await save()
         for (let i = 0; i < files.length; i++) {
           options.signal?.throwIfAborted()

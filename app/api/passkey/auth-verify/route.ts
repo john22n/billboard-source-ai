@@ -31,13 +31,6 @@ const requestSchema = z.object({
     .passthrough(),
 })
 
-/**
- * POST /api/passkey/auth-verify
- *
- * Verifies a WebAuthn authentication response and creates a session.
- *
- * Body: { response: AuthenticationResponseJSON }
- */
 export async function POST(request: NextRequest) {
   let stage: AuthenticationStage = 'passkey.input'
   try {
@@ -55,7 +48,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Get the stored challenge before consuming an attempt.
     stage = 'passkey.challenge'
     const cookieStore = await cookies()
     const challenge = cookieStore.get('passkey_auth_challenge')?.value
@@ -86,11 +78,9 @@ export async function POST(request: NextRequest) {
 
     const response = body.data.response as unknown as AuthenticationResponseJSON
 
-    // Verify the authentication
     stage = 'passkey.verify'
     const result = await verifyPasskeyAuthentication(response, challenge)
 
-    // Clear the challenge cookie
     stage = 'passkey.clear-challenge'
     cookieStore.delete('passkey_auth_challenge')
 
@@ -105,7 +95,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Get user info to create session
     stage = 'passkey.account'
     const db = await getDb()
     const [userData] = await db
@@ -118,7 +107,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'User not found' }, { status: 400 })
     }
 
-    // Create session (sets the auth cookie)
     stage = 'passkey.session'
     await createSession(userData.id, userData.email, userData.role ?? 'user')
 

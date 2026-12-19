@@ -30,12 +30,18 @@ let pool: Pool
 let directory: string
 let started = false
 
-const state = vi.hoisted(() => ({
+const state = vi.hoisted<{
+  enabled: boolean
+  accountId: string | null
+  encryptionKey: string | null
+  cronSecret: string | null
+  tasks: Array<() => Promise<unknown>>
+}>(() => ({
   enabled: true,
-  accountId: 'synthetic-account' as string | null,
-  encryptionKey: Buffer.alloc(32, 9).toString('base64') as string | null,
-  cronSecret: 'test-cron-secret' as string | null,
-  tasks: [] as (() => Promise<unknown>)[],
+  accountId: 'synthetic-account',
+  encryptionKey: Buffer.alloc(32, 9).toString('base64'),
+  cronSecret: 'test-cron-secret',
+  tasks: [],
 }))
 
 vi.mock('@/db', () => ({
@@ -272,9 +278,7 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   )
   const page2 = [
     { id: 7002, entityType: 'Emails', leads: [{ id: 501 }] },
-    // Shared across two leads -> must be recorded as uncertain, not copied into confirmed emails.
     { id: 7003, entityType: 'Emails', leads: [{ id: 501 }, { id: 999 }] },
-    // Missing direct lead link -> must be recorded as uncertain.
     { id: 7004, entityType: 'Emails', leads: [] },
   ]
 
@@ -379,20 +383,14 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   const pdf = await reader.original(501, trace.attachments[0].documentId!)
   expect(pdf.equals(samplePdf)).toBe(true)
 
-  // Verify uncertain emails were logged in run manifest without entering lead_email_versions.
   const latestRun = trace.runs.at(-1)!
-  const manifest = latestRun.manifest as Array<{
-    emailId?: string
-    state: string
-  }>
-  expect(manifest).toEqual(
+  expect(latestRun.manifest).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ emailId: '7003-emails', state: 'uncertain' }),
       expect.objectContaining({ emailId: '7004-emails', state: 'uncertain' }),
     ]),
   )
 
-  // Make lead immediately due again and verify already-captured emails are skipped.
   await pool.query(
     `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 501`,
     [new Date(Date.now() - 1000).toISOString()],
@@ -471,7 +469,6 @@ test('drains >20 uncaptured emails in bounded batches, handles concurrency, and 
       .rows[0].n,
   ).toBe(20)
 
-  // Force next batch due and drain the remaining 3 emails.
   await pool.query(
     `UPDATE nutshell_leads SET email_capture = jsonb_set(email_capture, '{nextAttemptAt}', to_jsonb($1::text)) WHERE nutshell_lead_id = 601`,
     [new Date(Date.now() - 1000).toISOString()],
@@ -496,7 +493,6 @@ test('drains >20 uncaptured emails in bounded batches, handles concurrency, and 
     )
   ).rows[0].email_capture
   expect(afterBatch2.state).toBe('idle')
-  // Closed >30 days ago -> next refresh scheduled ~24 hours out (>20h).
   const delayMs = Date.parse(afterBatch2.nextAttemptAt) - Date.now()
   expect(delayMs).toBeGreaterThan(20 * 60 * 60 * 1000)
 })

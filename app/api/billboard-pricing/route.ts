@@ -1,4 +1,3 @@
-// app/api/billboard-pricing/route.ts
 import { NextRequest, NextResponse } from 'next/server'
 import { getDb } from '@/db'
 import { sql } from 'drizzle-orm'
@@ -43,7 +42,6 @@ function lookupInput(body: { inquiry?: unknown; transcript?: unknown }) {
     )
   }
   const inquiry = parsed.data
-  // Never sign a result selected by a transcript unrelated to the submitted target.
   const transcript = inquiry
     ? `The customer is interested in billboard advertising in ${pricingLocation(inquiry)}.`
     : body.transcript
@@ -82,7 +80,6 @@ export async function POST(req: NextRequest) {
       apiKey: serverConfig.openai.requireApiKey(),
     })
 
-    // Extract location information from transcript using AI
     const locationResult = await generateText({
       model: openaiProvider(aiModels.text),
       prompt: `Extract the geographic location from this conversation transcript.
@@ -117,7 +114,6 @@ Transcript: ${transcript}`,
     }
     const [city, state] = extractedLocation.split(',').map((s) => s.trim())
 
-    // ⭐ Generate 512-dimension embedding using OpenAI SDK directly
     const embeddingResponse = await getOpenAIClient().embeddings.create({
       model: aiModels.embedding,
       input: extractedLocation,
@@ -130,7 +126,6 @@ Transcript: ${transcript}`,
       sessionId: 'billboard-pricing:embedding',
     })
     const embedding = embeddingResponse.data[0].embedding
-    // ✅ STRICT HYBRID SEARCH: Require both city AND state to match
     const db = await getDb()
     const results = await db.execute(sql`
       SELECT

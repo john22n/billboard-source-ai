@@ -1,16 +1,3 @@
-/**
- * Retry-or-Overflow TwiML Handler (Feature 3 — normal conference path)
- *
- * The conference assignment instruction ACCEPTS the reservation, so TaskRouter
- * will not advance to the workflow's second target on a worker no-answer. When
- * a conference ends unanswered, call-complete completes that accepted task and
- * redirects the caller's live leg here. This handler decides — using the same
- * rule as the simultaneous-ring path — whether to re-enqueue for a distinct
- * Sales Rep or hand off to the terminal Overflow Number.
- *
- * The caller leg reaches this endpoint via a Twilio call redirect, so it must
- * return TwiML (not a TaskRouter assignment instruction).
- */
 import twilio from 'twilio'
 import {
   buildOverflowRedirectTwiml,
@@ -42,7 +29,6 @@ async function handle(req: Request): Promise<Response> {
   console.log('🔁 RETRY-OR-OVERFLOW')
   console.log('═══════════════════════════════════════════')
 
-  // Can't identify the task → fail terminally to overflow rather than strand.
   if (!taskSid) {
     console.error('❌ retry-or-overflow: missing taskSid — routing to overflow')
     return new Response(

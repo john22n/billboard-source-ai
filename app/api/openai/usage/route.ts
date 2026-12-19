@@ -1,6 +1,3 @@
-// app/api/openai/usage/route.ts
-// Fetches OpenAI API usage for the last 30 days using Admin API
-
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 

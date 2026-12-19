@@ -109,12 +109,10 @@ test('the site follows a cell call from ringing through answer and back to the q
   await expect(page.getByText('Browser calling is reconnecting.')).toHaveCount(
     0,
   )
-  // A disconnected browser must not display an Accept button that cannot work.
   await expect(
     page.getByRole('button', { name: 'Accept', exact: true }),
   ).toHaveCount(0)
 
-  // Other viewers see who is ringing, without receiving the rep's caller details.
   isRecipient = false
   await expect(
     page.getByRole('status', { name: 'Your routed call' }),
@@ -141,7 +139,6 @@ test('the site follows a cell call from ringing through answer and back to the q
     page.getByRole('button', { name: 'Clear', exact: true }),
   ).toBeDisabled()
 
-  // Mobile retains call status without the redundant routed-call notice.
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(
     page.getByRole('status', { name: 'Your routed call' }),
@@ -213,8 +210,6 @@ test('availability survives reloads and closing another tab, and explicit change
   await context.route('**/api/workers/available', (route) =>
     route.fulfill({ json: { workers: [], currentCall: null } }),
   )
-  // GET uses the real session and SQL. Replace only the Twilio-writing POST
-  // with a write to this disposable database, shared by both browser tabs.
   await context.route('**/api/taskrouter/worker-status', async (route) => {
     if (route.request().method() !== 'POST') return route.continue()
     const { status } = route.request().postDataJSON()
@@ -229,7 +224,6 @@ test('availability survives reloads and closing another tab, and explicit change
       'available',
       userId,
     ])
-    // The first status request can compile its route on a cold dev server.
     const initialStatus = page.waitForResponse(
       (response) =>
         response.url().endsWith('/api/taskrouter/worker-status') &&

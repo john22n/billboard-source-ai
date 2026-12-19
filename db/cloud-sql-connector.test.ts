@@ -26,14 +26,12 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  delete (globalThis as Record<symbol, unknown>)[requestContextSymbol]
+  vi.unstubAllGlobals()
 })
 
 it.each(['cjs', 'mjs'])(
   '%s rejects stale streams and failed renewal, then recovers after throttled refresh',
   async (build) => {
-    // Exercise the installed patched distributions, not a mock Connector. Only
-    // Google's API boundary is replaced; cache, scheduler, and readiness are real.
     const load = (file: string) =>
       import(pathToFileURL(resolve(dist, build, file)).href)
     const { Connector } = await load('connector.js')
@@ -77,7 +75,6 @@ it.each(['cjs', 'mjs'])(
     try {
       const driver = await connector.getReadyOptions(options)
       expect(metadataCalls).toBe(1)
-      // Advance wall time without running timers, as after container freeze.
       vi.setSystemTime(start + 3600000 - 30000)
       expect(() => driver.stream()).toThrow(
         'Connector credentials are not ready',
@@ -95,20 +92,16 @@ it.each(['cjs', 'mjs'])(
       certificate = new Promise<void>((resolve) => {
         announceCertificate = resolve
       })
-      // Failed renewal stays throttled for 30s without calling Google again.
       vi.setSystemTime(Date.now() + 29998)
       await expect(connector.getReadyOptions(options)).rejects.toMatchObject({
         code: '403',
       })
       expect(metadataCalls).toBe(2)
-      // Once the throttle window passes (even across a freeze), the next
-      // caller recovers on demand.
       vi.setSystemTime(Date.now() + 2)
       const recovered = await connector.getReadyOptions(options)
       await certificate
       expect(metadataCalls).toBe(3)
       expect(recovered.stream).toBeTypeOf('function')
-      // The recovered factory also checks freshness at use, not just acquisition.
       vi.setSystemTime(Date.now() + 3600000 - 30000)
       expect(() => recovered.stream()).toThrow(
         'Connector credentials are not ready',
@@ -136,9 +129,9 @@ it.each(['cjs', 'mjs'])(
       label: string
       headers: Record<string, string>
     }>()
-    ;(globalThis as Record<symbol, unknown>)[requestContextSymbol] = {
+    vi.stubGlobal(requestContextSymbol, {
       get: () => contexts.getStore(),
-    }
+    })
     const observed: Array<{
       context: string | undefined
       outcome: string
@@ -184,8 +177,6 @@ it.each(['cjs', 'mjs'])(
       },
     })
 
-    // Scenario A: after cold start + first ready checkout, no background timer
-    // replays request-1's expired OIDC token; request-2 renews with its own.
     const steady = new Connector()
     try {
       await contexts.run(requestContext('request-1', 1800), async () => {
@@ -207,10 +198,6 @@ it.each(['cjs', 'mjs'])(
       steady.close()
     }
 
-    // Scenario B: use real Node timers so setTimeout propagates AsyncLocalStorage
-    // exactly as in production. Even if an initial getOptions() background timer
-    // fires with cold-init's expired OIDC token before the first getReadyOptions
-    // call, a fresh request recovers immediately under its own context.
     vi.useRealTimers()
     observed.length = 0
     let backgroundFailure!: () => void
@@ -244,8 +231,6 @@ it.each(['cjs', 'mjs'])(
       'getEphemeralCertificate',
     ).mockImplementation(async () => {
       certCalls++
-      // First cert expires 1.5s past the 4-minute refresh margin so scheduleRefresh
-      // fires at ~1.5s on real timers, right after cold-init's 1s OIDC token expires.
       const lifetimeMs = certCalls === 1 ? 241500 : 3600000
       return {
         cert: 'unused-test-certificate',

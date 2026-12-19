@@ -8,7 +8,6 @@ export async function POST(req: Request) {
   try {
     const formData = await req.formData()
 
-    // Parse callback
     const CallStatus = formData.get('CallStatus') as string
     const CallDuration = formData.get('CallDuration') as string
 

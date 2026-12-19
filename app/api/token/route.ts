@@ -66,14 +66,12 @@ export async function GET() {
     const data = await response.json()
     const sessionId = data.session?.id || data.id || 'unknown'
 
-    // Create pending log entry
     const logEntry = await createPendingLog(
       session.userId,
       sessionId,
       callTranscriptionOptions.model,
     )
 
-    // Return the correct structure
     return NextResponse.json({
       value: data.value,
       session_id: sessionId,

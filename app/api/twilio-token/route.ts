@@ -1,6 +1,3 @@
-// app/api/twilio-token/route.ts
-// Generates Twilio access token for Voice SDK
-//
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
@@ -19,7 +16,6 @@ const VoiceGrant = AccessToken.VoiceGrant
 const LOGIN_SESSION_SECONDS = 60 * 60 * 10
 
 export async function GET() {
-  // ✅ SECURITY: Require authentication
   const session = await getSession()
   if (!session?.userId) {
     return NextResponse.json(
@@ -38,7 +34,6 @@ export async function GET() {
     )
   }
 
-  // Use authenticated user's email instead of query param
   const email = session.email
 
   if (!email) {
@@ -61,21 +56,18 @@ export async function GET() {
   const sessionExpiresAt = session.issuedAt + LOGIN_SESSION_SECONDS
   const tokenTtl = Math.max(1, Math.floor(sessionExpiresAt - Date.now() / 1000))
 
-  // Create access token
   const token = new AccessToken(
     credentials.accountSid,
     credentials.apiKeySid,
     credentials.apiKeySecret,
     {
-      identity: email, // Use authenticated user's email
-      // Reloads may issue a replacement token, but it cannot outlive the login.
+      identity: email,
       ttl: tokenTtl,
     },
   )
 
-  // Create a Voice grant
   const voiceGrant = new VoiceGrant({
-    incomingAllow: true, // Allow incoming calls
+    incomingAllow: true,
   })
 
   token.addGrant(voiceGrant)

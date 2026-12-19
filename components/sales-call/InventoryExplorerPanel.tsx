@@ -37,7 +37,6 @@ export function InventoryExplorerPanel({
       const message = createTypicalSchema.safeParse(event.data)
       if (!message.success) return
 
-      // Acknowledge synchronously, before React renders or the generator loads.
       event.source.postMessage(
         { type: 'gpp:create-typical-ack', version: 1 },
         event.origin,

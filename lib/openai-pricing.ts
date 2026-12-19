@@ -1,5 +1,3 @@
-// lib/openai-pricing.ts
-
 export const REALTIME_TRANSCRIPTION_MODEL = 'gpt-realtime-whisper'
 
 interface TokenPricing {
@@ -32,8 +30,6 @@ export interface NormalizedTokenUsage {
   totalTokens: number
 }
 
-// Prices are USD per 1M tokens unless noted. Keep this list small and aligned
-// with the models this app actually calls.
 const TOKEN_PRICING: Record<string, TokenPricing> = {
   'gpt-4o': { inputPerMillion: 2.5, outputPerMillion: 10 },
   'gpt-4o-mini': { inputPerMillion: 0.15, outputPerMillion: 0.6 },
@@ -136,7 +132,6 @@ export function calculateOpenAIDurationCost(
   return (durationSeconds / 60) * pricing.perMinute
 }
 
-// Backwards-compatible wrapper for older imports.
 export function calculateOpenAICost(
   promptTokens: number,
   completionTokens: number,

@@ -1,24 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { EnvSource } from '@/lib/config-core'
 
-const { getSession, twilioClient, selectUsers, configEnv, task } = vi.hoisted(
-  () => ({
-    getSession: vi.fn(),
-    twilioClient: vi.fn(),
-    selectUsers: vi.fn(),
-    configEnv: {
-      TWILIO_ACCOUNT_SID: 'AC-test',
-      TWILIO_AUTH_TOKEN: 'test-token',
-      TASKROUTER_WORKSPACE_SID: 'WS-test',
-      TASKROUTER_ACTIVITY_AVAILABLE_SID: 'WA-available',
-      TASKROUTER_ACTIVITY_BUSY_SID: undefined as string | undefined,
-    },
-    task: {
-      sid: 'WT-call',
-      assignmentStatus: 'assigned',
-      attributes: '',
-    },
-  }),
-)
+const configEnv = vi.hoisted<EnvSource>(() => ({
+  TWILIO_ACCOUNT_SID: 'AC-test',
+  TWILIO_AUTH_TOKEN: 'test-token',
+  TASKROUTER_WORKSPACE_SID: 'WS-test',
+  TASKROUTER_ACTIVITY_AVAILABLE_SID: 'WA-available',
+}))
+
+const { getSession, twilioClient, selectUsers, task } = vi.hoisted(() => ({
+  getSession: vi.fn(),
+  twilioClient: vi.fn(),
+  selectUsers: vi.fn(),
+  task: {
+    sid: 'WT-call',
+    assignmentStatus: 'assigned',
+    attributes: '',
+  },
+}))
 
 vi.mock('@/lib/auth', () => ({ getSessionWithoutRefresh: getSession }))
 vi.mock('@/db', () => {
@@ -228,7 +227,6 @@ describe('call status shared by the cell and site', () => {
         },
       )
 
-    // Carrier answer and the wrong screening digit must both remain ringing.
     expect(
       (
         await legStatus(
@@ -244,7 +242,6 @@ describe('call status shared by the cell and site', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect((await (await GET()).json()).currentCall.status).toBe('ringing')
 
-    // Acceptance must survive transient failures reading and writing the offer.
     const response = await acceptCell(
       new Request(
         'https://app.example/api/taskrouter/cell-screen-accept?taskSid=WT-call&workspaceSid=WS-test&workerSid=WK-rep',
@@ -294,7 +291,6 @@ describe('call status shared by the cell and site', () => {
       status: 'available',
     })
 
-    // Late callbacks cannot resurrect a completed offer.
     await acceptCell(callback('cell-screen-accept', { Digits: '1' }))
     await legStatus(
       callback('client-status', { CallStatus: 'in-progress' }, '&leg=browser'),
@@ -302,7 +298,6 @@ describe('call status shared by the cell and site', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect((await (await GET()).json()).currentCall).toBeNull()
 
-    // A subsequent browser-answered call must not inherit the old cell state.
     task.assignmentStatus = 'assigned'
     task.attributes = JSON.stringify({
       call_sid: 'CA-next-parent',

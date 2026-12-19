@@ -3,6 +3,7 @@ import { simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
 import { openai } from '@ai-sdk/openai'
 import { logOpenAITokenUsage } from '@/lib/dal'
+import { billboardLeadSchema } from '@/lib/schemas'
 import { POST } from './route'
 
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ userId: 'rep' }) }))
@@ -34,7 +35,9 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
         const json = JSON.stringify({
           ...fields,
           targetCity: 'Austin',
-          confidence: { overall: 90, fieldsExtracted: 1, totalFields: 25 },
+          campaignLength: ['3 Mo', '6 Mo'],
+          hasMediaExperience: 'Radio',
+          confidence: { overall: 90, fieldsExtracted: 3, totalFields: 25 },
         })
         return {
           stream: simulateReadableStream({
@@ -66,10 +69,17 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
   const response = await POST(
     new Request('https://app.example/api/extract-billboard-fields', {
       method: 'POST',
-      body: JSON.stringify({ transcript: 'Looking in Austin' }),
+      body: JSON.stringify({
+        transcript:
+          'Looking in Austin for three to six months. We advertise on radio.',
+      }),
     }),
   )
-  expect(await response.json()).toMatchObject({ targetCity: 'Austin' })
+  expect(billboardLeadSchema.parse(await response.json())).toMatchObject({
+    targetCity: 'Austin',
+    campaignLength: ['3 Mo', '6 Mo'],
+    hasMediaExperience: 'Radio',
+  })
   expect(logOpenAITokenUsage).toHaveBeenCalledWith(
     expect.objectContaining({
       usage: expect.objectContaining({ inputTokens: 20, outputTokens: 10 }),

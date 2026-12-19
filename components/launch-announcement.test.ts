@@ -48,7 +48,7 @@ it('cancels the dashboard timer when dismissed early', () => {
   act(() => vi.advanceTimersByTime(1000))
   act(() => container.querySelector('button')!.click())
   expect(container.querySelector('aside')).toBeNull()
-  expect(vi.getTimerCount()).toBe(1) // Only the launch-date expiry timer remains.
+  expect(vi.getTimerCount()).toBe(1)
 })
 
 it('expires an open login announcement at midnight after October 20 in Denver', () => {

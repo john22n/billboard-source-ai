@@ -51,7 +51,6 @@ export function NavUser({
   const handleLogout = () => {
     announceNotificationSessionChange()
     startTransition(async () => {
-      // Set worker status to offline before logout
       try {
         const response = await fetch('/api/taskrouter/worker-status', {
           method: 'POST',
@@ -66,7 +65,6 @@ export function NavUser({
         console.error('❌ Failed to set worker status to offline:', error)
       }
 
-      // Stop token refreshes and destroy the Voice SDK connection before logout.
       clearPersistedIssueReport()
       clearMockupSession()
       destroyDevice()
@@ -151,7 +149,6 @@ export function NavUser({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {/* Passkey Management Dialog */}
         <Dialog open={passkeyDialogOpen} onOpenChange={setPasskeyDialogOpen}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>

@@ -431,7 +431,6 @@ it('propagates acknowledged Clear across tabs and cancels queued banners', async
   expect(await client.clear('clear-me')).toBe(true)
   pending.forEach((run) => run())
   expect(banners).toEqual([])
-  // An already in-flight snapshot cannot resurrect the acknowledged card.
   streamB.send(frame(2, ['clear-me']))
   expect(statesB.at(-1)?.notifications).toEqual([])
 })
@@ -581,13 +580,11 @@ it('stops scheduled polling after 401 while keeping transient failures recoverab
   await vi.advanceTimersByTimeAsync(0)
   expect(fetchMock).toHaveBeenCalledTimes(1)
 
-  // Transient 503 keeps polling alive and recovers on the next interval.
   await vi.advanceTimersByTimeAsync(15_000)
   expect(states.at(-1)?.connection).toBe('disconnected')
   await vi.advanceTimersByTimeAsync(15_000)
   expect(states.at(-1)?.connection).toBe('connected')
 
-  // Confirmed 401 stops the 15-second interval so idle expired tabs make zero calls.
   await vi.advanceTimersByTimeAsync(15_000)
   expect(states.at(-1)?.connection).toBe('signed-out')
   expect(states.at(-1)?.notifications).toEqual([])
@@ -595,7 +592,6 @@ it('stops scheduled polling after 401 while keeping transient failures recoverab
   await vi.advanceTimersByTimeAsync(60_000)
   expect(fetchMock).toHaveBeenCalledTimes(callsAfter401)
 
-  // Returning focus after signing in elsewhere revalidates and resumes polling.
   window.dispatchEvent(new Event('focus'))
   await vi.advanceTimersByTimeAsync(0)
   expect(states.at(-1)?.connection).toBe('connected')
@@ -618,17 +614,14 @@ it('skips visibilitychange fetch when hiding while keeping hidden-tab interval a
   await vi.advanceTimersByTimeAsync(0)
   expect(fetchMock).toHaveBeenCalledTimes(1)
 
-  // Transitioning to hidden must not trigger an extra fetch.
   hidden = true
   document.dispatchEvent(new Event('visibilitychange'))
   await vi.advanceTimersByTimeAsync(0)
   expect(fetchMock).toHaveBeenCalledTimes(1)
 
-  // Signed-in hidden tabs still poll on the 15-second schedule for desktop alerts.
   await vi.advanceTimersByTimeAsync(15_000)
   expect(fetchMock).toHaveBeenCalledTimes(2)
 
-  // Returning to visible triggers an immediate catch-up refresh.
   hidden = false
   document.dispatchEvent(new Event('visibilitychange'))
   await vi.advanceTimersByTimeAsync(0)

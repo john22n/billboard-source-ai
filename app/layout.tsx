@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
   variable: '--font-geist-mono',
   subsets: ['latin'],
   display: 'swap',
-  preload: false, // Mono font less critical, load async
+  preload: false,
 })
 
 const metadataUrl =

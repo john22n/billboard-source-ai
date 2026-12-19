@@ -1,20 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
-/**
- * Overflow TwiML Handler (Feature 3)
- *
- * Terminal handoff after the allowed Sales Rep Call Attempts are exhausted.
- * Redirects to the voice agent Saturday/Sunday 6am–10pm Central (DST-aware).
- * Otherwise dials the configured Overflow Number (TWILIO_OVERFLOW_NUMBER).
- *
- * The Overflow Number is terminal and external to Billboard Source AI:
- *  - The app does NOT enforce a ring window here (no <Dial timeout>); the
- *    external destination owns final call handling.
- *  - The app does NOT route the caller to its voicemail flow after this.
- *
- * See docs/adr/0002-terminal-overflow-number-after-two-call-attempts.md
- */
-
 import twilio from 'twilio'
 import { recordOverflowAttempt } from '@/lib/call-attempt-outcomes'
 import { serverConfig } from '@/lib/config'
@@ -30,8 +15,6 @@ const escapeXml = (s: string): string =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
 
-// Complete the terminal task and recover the original call for attribution.
-// A cleanup failure must not prevent the live caller from being handed off.
 async function completeOverflowTask(
   taskSid: string | null,
   workspaceSid: string | null,
@@ -98,14 +81,10 @@ export async function POST(req: Request) {
         : 'Routed to overflow number',
     )
 
-    // Redirect the live call to external TwiML, not an assignment callback or
-    // the media WebSocket. Task cleanup above still runs for either destination.
     if (useVoiceAgent) {
       return voiceAgentResponse(req.url)
     }
 
-    // Record the terminal overflow attempt (production-only, attributed only if
-    // the Overflow Number maps to exactly one Sales Rep Number).
     await recordOverflowAttempt({ callSid, taskSid })
 
     if (!overflowNumber) {
@@ -116,7 +95,6 @@ export async function POST(req: Request) {
       )
     }
 
-    // Terminal external dial — no timeout, no voicemail fallback.
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Dial callerId="${escapeXml(callerId)}">${escapeXml(overflowNumber)}</Dial>

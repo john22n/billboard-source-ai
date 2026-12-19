@@ -6,7 +6,6 @@ import { Pool } from 'pg'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { createAttachmentCapture } from './lead-attachment-capture'
 
-// Public importer/read boundary, synthetic provider responses, real disposable DB.
 const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 let directory: string
 let pool: Pool
@@ -408,12 +407,10 @@ it.skipIf(!enabled)(
       leadId: 106,
       emails: [{ ...scope.emails[0], emailId: '208-emails' }],
     }
-    // The email itself is now retained even though its attachment rows are missing.
     expect((await capture.capture(request)).state).toBe('partial')
     detail = email('311-files', '208-emails')
     detail.meta.instanceId = 'another-account'
     expect((await capture.capture(request)).state).toBe('failed')
-    // 201-emails was already captured for 101, and cannot silently move to 106.
     expect((await capture.capture({ ...scope, leadId: 106 })).state).toBe(
       'failed',
     )
