@@ -1,4 +1,7 @@
-import { taskRouterWorkspace } from './taskrouter-client'
+import {
+  reportDiagnosticFailure,
+  taskRouterWorkspace,
+} from './taskrouter-client'
 
 async function simulate() {
   console.log('═══════════════════════════════════════════')
@@ -63,7 +66,4 @@ async function simulate() {
   }
 }
 
-simulate().catch((error) => {
-  console.error('❌ Error:', error.message)
-  process.exitCode = 1
-})
+simulate().catch(reportDiagnosticFailure)

@@ -1,4 +1,7 @@
-import { taskRouterWorkspace } from './taskrouter-client'
+import {
+  reportDiagnosticFailure,
+  taskRouterWorkspace,
+} from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')
@@ -63,4 +66,4 @@ async function check() {
   }
 }
 
-check().catch(console.error)
+check().catch(reportDiagnosticFailure)

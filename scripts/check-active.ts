@@ -1,4 +1,8 @@
-import { taskRouterWorkspace, voiceCalls } from './taskrouter-client'
+import {
+  reportDiagnosticFailure,
+  taskRouterWorkspace,
+  voiceCalls,
+} from './taskrouter-client'
 
 async function check() {
   console.log('═══════════════════════════════════════════')
@@ -59,4 +63,4 @@ async function check() {
   }
 }
 
-check().catch(console.error)
+check().catch(reportDiagnosticFailure)
