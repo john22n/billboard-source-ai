@@ -132,6 +132,40 @@ it.skipIf(!enabled)(
   },
 )
 
+it
+  .skipIf(!enabled)
+  .each([
+    '2026-12-01T10:00:00+0000',
+    '2026-12-01T10:00:00-0330',
+    '2026-12-01T10:00:00+05:45',
+  ])(
+  'preserves the original review timestamp %s on retry',
+  async (reviewedAt) => {
+    const capture = await importer()
+    const emails = [{ ...scope.emails[0], decision: 'rejected', reviewedAt }]
+    await capture.capture({ leadId: scope.leadId, emails })
+    await capture.capture({ leadId: scope.leadId, emails })
+    const { runs } = await capture.read(scope.leadId)
+    expect(runs.map((run) => run.scope)).toEqual([emails, emails])
+  },
+)
+
+it
+  .skipIf(!enabled)
+  .each([
+    '2026-12-01T10:00:00+0560',
+    '2026-12-01T10:00:00',
+    '2026-02-30T10:00:00+0000',
+  ])('rejects invalid review timestamp %s', async (reviewedAt) => {
+  const capture = await importer()
+  await expect(
+    capture.capture({
+      leadId: scope.leadId,
+      emails: [{ ...scope.emails[0], decision: 'rejected', reviewedAt }],
+    }),
+  ).rejects.toThrow('reviewedAt')
+})
+
 it.skipIf(!enabled)(
   'captures an empty-body PDF with source provenance and preserves its first observation on retry',
   async () => {
