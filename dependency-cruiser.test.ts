@@ -9,6 +9,8 @@ test('package tests use public entry points and type imports cannot form cycles'
   const files = {
     'tsconfig.json': '{}',
     'app.ts': "import './packages/a/lib/private'",
+    'packages/shared.ts': "import './a/lib/private'",
+    'packages/public.ts': "import './a/index'",
     'packages/a/index.ts': "import './lib/private'",
     'packages/a/lib/private.ts': 'export const value = 1',
     'packages/a/index.test.ts': "import './lib/private'",
@@ -49,6 +51,7 @@ test('package tests use public entry points and type imports cannot form cycles'
         }),
         ...[
           'app.ts',
+          'packages/shared.ts',
           'packages/a/index.test.ts',
           'packages/a/lib/unit.spec.tsx',
           'packages/b/index.ts',
@@ -57,7 +60,7 @@ test('package tests use public entry points and type imports cannot form cycles'
         ].map((from) => expect.objectContaining({ from })),
       ]),
     )
-    expect(violations).toHaveLength(7)
+    expect(violations).toHaveLength(8)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
