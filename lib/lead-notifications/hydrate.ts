@@ -67,7 +67,7 @@ const historyResponse = z.object({
         .object({
           id,
           type: z.string(),
-          links: z.record(z.unknown()).optional(),
+          links: z.record(z.string(), z.unknown()).optional(),
         })
         .passthrough(),
     )
