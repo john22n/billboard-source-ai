@@ -336,17 +336,30 @@ test.each([
   expect(result.calls).not.toContain('vercel deploy')
 })
 
-test('a stale live page or public passkey list fails verification without another deploy', () => {
-  for (const override of [
-    { LIVE_ID: 'dpl_previous' },
-    { PROTECTED_STATUS: '200' },
-  ]) {
+test.each([
+  {
+    override: { LIVE_ID: 'dpl_previous' },
+    probe: '/login',
+    diagnostic: `Production login is not serving ${staged.id}`,
+  },
+  {
+    override: { PROTECTED_STATUS: '200' },
+    probe: '/api/passkey/list',
+    diagnostic: 'Expected passkey access denied',
+  },
+])(
+  'rejects a failed $probe check without redeploying',
+  ({ override, probe, diagnostic }) => {
     const result = run('promote-ci', { ...promotion, ...override })
     expect(result.status).toBe(1)
+    expect(result.stdout).toContain(
+      `GET https://billboard-source-ai.vercel.app${probe}`,
+    )
+    expect(result.stderr).toContain(diagnostic)
     expect(result.calls.match(/vercel promote /g)).toHaveLength(1)
     expect(result.calls).not.toContain('vercel deploy')
-  }
-})
+  },
+)
 
 test('owner can confirm the exact automatic build for this schema attempt', () => {
   const env = { RECEIPT: staged.id, ANSWERS: 'y' }
