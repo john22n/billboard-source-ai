@@ -225,7 +225,7 @@ async function confirm(question) {
   }
 }
 
-async function checkLiveProduction(id) {
+async function checkLiveProduction(id, parseHtml) {
   const origin = `https://${productionHost}`
   const get = (path) =>
     fetch(origin + path, {
@@ -234,11 +234,11 @@ async function checkLiveProduction(id) {
     })
   for (let attempt = 1; ; attempt++) {
     const login = await get('/login')
-    const html = await login.text()
-    if (login.ok && html.includes(`data-dpl-id="${id}"`)) {
-      const forms = html.matchAll(/<form\b[^>]*>.*?<\/form>/gis)
+    const $ = parseHtml(await login.text())
+    if (login.ok && $('html').attr('data-dpl-id') === id) {
+      $('template, noscript, [hidden], [inert]').remove()
       assert(
-        forms.some(([form]) => /<input\b[^>]*\stype="email"/i.test(form)),
+        $('form input[type="email"]').length,
         'Missing production login form',
       )
       break
@@ -263,6 +263,7 @@ async function checkLiveProduction(id) {
 }
 
 async function promoteCi(sha) {
+  const { load } = await import('cheerio')
   const { GITHUB_WORKFLOW_REF, DEPLOYMENT_ID: id, SCHEMA_RUN } = process.env
   assert.equal(
     GITHUB_WORKFLOW_REF,
@@ -275,7 +276,7 @@ async function promoteCi(sha) {
   console.log('Production before promotion:', current.id)
   await verify(sha, SCHEMA_RUN)
   if (current.id !== id) console.log(vercel(['promote', id, '--yes']))
-  await checkLiveProduction(id)
+  await checkLiveProduction(id, load)
 }
 
 async function releaseCi(action, sha) {
