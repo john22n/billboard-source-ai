@@ -283,11 +283,16 @@ test('CI rejects stale or untrusted promotions before switching traffic', () => 
   }
 })
 
-test('a missing email form fails verification even when the login heading is present', () => {
+test.each([
+  '<h1>Login to your account</h1><form></form><input type="email">',
+  '<template><form><input type="email"></form></template>',
+  '<!-- <form><input type="email"></form> -->',
+  '<div hidden><form><input type="email"></form></div>',
+  '<form inert><input type="email"></form>',
+])('rejects inactive or missing login markup: %s', (markup) => {
   const result = run('promote-ci', {
     ...promotion,
-    LOGIN_HTML:
-      '<h1>Login to your account</h1><form></form><input type="email">',
+    LOGIN_HTML: markup,
   })
   expect(result.status).toBe(1)
   expect(result.stderr).toContain('Missing production login form')
