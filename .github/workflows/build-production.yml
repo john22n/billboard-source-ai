@@ -12,6 +12,7 @@ permissions:
   actions: read
 
 env:
+  PROD_MIGRATIONS_ENABLED: ${{ vars.PROD_MIGRATIONS_ENABLED }}
   VERCEL_CLI_VERSION: '69.2.0'
 
 jobs:

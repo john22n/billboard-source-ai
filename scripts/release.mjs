@@ -13,7 +13,7 @@ import { homedir } from 'node:os'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ownerId } from './release-policy.mjs'
+import { assertProductionReleaseEnabled, ownerId } from './release-policy.mjs'
 import {
   mainCiPath,
   matchesCiAttempt,
@@ -280,6 +280,7 @@ async function promoteCi(sha) {
 }
 
 async function releaseCi(action, sha) {
+  assertProductionReleaseEnabled(process.env)
   assert.equal(process.env.GITHUB_SHA, sha, 'Main advanced before release')
   assert(process.env.SCHEMA_RUN, 'Missing triggering schema attempt')
   assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
