@@ -11,6 +11,9 @@ permissions:
   contents: read
   actions: read
 
+env:
+  VERCEL_CLI_VERSION: '69.2.0'
+
 jobs:
   build:
     if: >-
@@ -30,7 +33,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
-      - run: npm install --global vercel@69.2.0
+      - run: npm install --global "vercel@$VERCEL_CLI_VERSION"
       - id: stage
         run: node scripts/release.mjs build-ci
         env:
@@ -53,7 +56,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
-      - run: npm install --global vercel@69.2.0
+      - run: npm install --global "vercel@$VERCEL_CLI_VERSION"
       - name: Promote and verify production without rebuilding
         run: node scripts/release.mjs promote-ci
         env:

@@ -203,7 +203,9 @@ The GitHub Actions workflow in `.github/workflows/ci-cd.yml`:
 - audits dependencies for critical vulnerabilities; and
 - publishes an SPDX SBOM.
 
-Vercel builds staging and opt-in previews from Git. Merging staging into `main` authorizes production release after CI and schema checks. Pending database migrations still require approval. GitHub Actions builds production once, promotes that deployment, then checks the live domain. If promotion or verification fails, use **Re-run failed jobs** to avoid another Vercel build. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and recovery.
+Vercel builds staging and opt-in previews from Git. Merging staging into `main` authorizes production release after CI and schema checks. Pending database migrations still require approval. GitHub Actions builds production once, promotes that deployment, then checks the live domain.
+
+If promotion or verification fails, inspect the live domain first. **Never retry a rolled-back release**: doing so can put the broken version back into production. For a transient failure only, use **Re-run failed jobs** to reuse the existing build. See the [production runbook](docs/cloud-sql-production-cutover.md) for setup and recovery.
 
 ## Admin voicemail AI logs
 

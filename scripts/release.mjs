@@ -154,9 +154,7 @@ function verifyDeployment(id, sha) {
 }
 
 function build(sha, attempt, automatic = false) {
-  if (automatic)
-    assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
-  else requireOwner()
+  if (!automatic) requireOwner()
   const root = resolve('.amp/in/orb-backup')
   mkdirSync(root, { recursive: true })
   const cwd = mkdtempSync(`${root}/production-`)
@@ -238,8 +236,9 @@ async function checkLiveProduction(id) {
     const login = await get('/login')
     const html = await login.text()
     if (login.ok && html.includes(`data-dpl-id="${id}"`)) {
+      const forms = html.matchAll(/<form\b[^>]*>.*?<\/form>/gis)
       assert(
-        html.includes('Login to your account'),
+        forms.some(([form]) => /<input\b[^>]*\stype="email"/i.test(form)),
         'Missing production login form',
       )
       break
@@ -269,7 +268,6 @@ async function promoteCi(sha) {
     GITHUB_WORKFLOW_REF,
     `${repo}/.github/workflows/build-production.yml@refs/heads/main`,
   )
-  assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
   verifyDeployment(id, sha)
   const current = deployment(productionHost)
   assert.equal(current.projectId, projectId)
@@ -283,6 +281,7 @@ async function promoteCi(sha) {
 async function releaseCi(action, sha) {
   assert.equal(process.env.GITHUB_SHA, sha, 'Main advanced before release')
   assert(process.env.SCHEMA_RUN, 'Missing triggering schema attempt')
+  assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
   if (action === 'promote-ci') return promoteCi(sha)
   return build(sha, await verify(sha, process.env.SCHEMA_RUN), true)
 }
