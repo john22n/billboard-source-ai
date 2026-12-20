@@ -73,7 +73,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Production journal matches release
         if: steps.check.outputs.pending == 'false'
-        run: echo 'No production migrations pending. Code promotion still requires approval.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo 'No production migrations pending. GitHub Actions will build and promote this release automatically if it is still current on main and all release checks pass.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require a definitive journal result
         if: steps.check.outputs.pending != 'true' && steps.check.outputs.pending != 'false'
         run: exit 1

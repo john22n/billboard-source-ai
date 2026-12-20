@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ownerId, requiredCiJobs } from './release-policy.mjs'
+import {
+  assertProductionReleaseEnabled,
+  ownerId,
+  requiredCiJobs,
+} from './release-policy.mjs'
 
 const repository = 'john22n/billboard-source-ai'
 const repositoryId = 1016437788
@@ -70,10 +74,7 @@ function assertTrustedWorkflow(env) {
       'Requires the trusted enabled production promotion workflow',
     )
   }
-  assert(
-    ['', 'true'].includes(env.PROD_MIGRATIONS_ENABLED),
-    'Production promotion blocked: set PROD_MIGRATIONS_ENABLED to true or remove the repository variable',
-  )
+  assertProductionReleaseEnabled(env)
   assert(env.GH_TOKEN, 'GitHub read token is required')
 }
 
