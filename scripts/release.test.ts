@@ -41,7 +41,7 @@ function run(command: string, overrides = {}, stageFirst = false) {
            case 'https://billboard-source-ai.vercel.app/login':
              return new Response('<html data-dpl-id="' + process.env.LIVE_ID + '">' + process.env.LOGIN_HTML + '</html>')
            case 'https://billboard-source-ai.vercel.app/dashboard':
-             return Response.redirect('https://billboard-source-ai.vercel.app/login', 307)
+             return Response.redirect(process.env.DASHBOARD_LOCATION, Number(process.env.DASHBOARD_STATUS))
            case 'https://billboard-source-ai.vercel.app/api/passkey/list':
              return new Response(null, { status: Number(process.env.PROTECTED_STATUS) })
            default: throw Error('Unexpected production probe')
@@ -124,6 +124,8 @@ function run(command: string, overrides = {}, stageFirst = false) {
             LIVE_ID: staged.id,
             LOGIN_HTML:
               '<h1>Sign in</h1><form><input required type="email"></form>',
+            DASHBOARD_STATUS: '307',
+            DASHBOARD_LOCATION: 'https://billboard-source-ai.vercel.app/login',
             PROTECTED_STATUS: '401',
             PATH: `${dir}:${process.env.PATH}`,
             LOG: log,
@@ -296,6 +298,21 @@ test.each([
   })
   expect(result.status).toBe(1)
   expect(result.stderr).toContain('Missing production login form')
+  expect(result.calls).not.toContain('vercel deploy')
+})
+
+test.each([
+  { DASHBOARD_STATUS: '302' },
+  { DASHBOARD_LOCATION: 'https://other.example/login' },
+])('rejects an unexpected dashboard redirect: %o', (override) => {
+  const result = run('promote-ci', { ...promotion, ...override })
+  expect(result.status).toBe(1)
+  expect(result.stdout).toContain(
+    'GET https://billboard-source-ai.vercel.app/dashboard',
+  )
+  expect(result.stdout).not.toContain(
+    'GET https://billboard-source-ai.vercel.app/api/passkey/list',
+  )
   expect(result.calls).not.toContain('vercel deploy')
 })
 
