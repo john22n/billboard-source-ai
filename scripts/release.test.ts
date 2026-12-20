@@ -221,7 +221,12 @@ test('local production builds stage the verified checkout without changing traff
 })
 
 test('the automatic build stages only the triggering verified main and never promotes', () => {
-  const env = { GITHUB_SHA: sha, SCHEMA_RUN: '123:1', VERCEL_TOKEN: 'fixture' }
+  const env = {
+    GITHUB_SHA: sha,
+    SCHEMA_RUN: '123:1',
+    VERCEL_TOKEN: 'fixture',
+    PROD_MIGRATIONS_ENABLED: '',
+  }
   const result = run('build-ci', env)
   expect(result.status, result.stderr).toBe(0)
   expect(result.calls).toContain('vercel deploy --prod --skip-domain')
@@ -248,7 +253,22 @@ const promotion = {
   SCHEMA_RUN: '123:1',
   VERCEL_TOKEN: 'fixture',
   DEPLOYMENT_ID: staged.id,
+  PROD_MIGRATIONS_ENABLED: 'true',
 }
+
+test.each(['build-ci', 'promote-ci'])(
+  'a production pause blocks %s retries before Vercel access',
+  (action) => {
+    const result = run(action, {
+      ...promotion,
+      GITHUB_RUN_ATTEMPT: '2',
+      PROD_MIGRATIONS_ENABLED: 'false',
+    })
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('PROD_MIGRATIONS_ENABLED')
+    expect(result.calls).not.toContain('vercel ')
+  },
+)
 
 test('CI promotes the verified build once and retries live checks without rebuilding', () => {
   const result = run('promote-ci', promotion)
