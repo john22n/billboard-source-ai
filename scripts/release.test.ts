@@ -39,7 +39,7 @@ function run(command: string, overrides = {}, stageFirst = false) {
          console.log('GET', String(url))
          switch (String(url)) {
            case 'https://billboard-source-ai.vercel.app/login':
-             return new Response('<html data-dpl-id="' + process.env.LIVE_ID + '">Login to your account</html>')
+             return new Response('<html data-dpl-id="' + process.env.LIVE_ID + '">' + process.env.LOGIN_HTML + '</html>')
            case 'https://billboard-source-ai.vercel.app/dashboard':
              return Response.redirect('https://billboard-source-ai.vercel.app/login', 307)
            case 'https://billboard-source-ai.vercel.app/api/passkey/list':
@@ -122,6 +122,8 @@ function run(command: string, overrides = {}, stageFirst = false) {
             OUTPUT: JSON.stringify(staged),
             PREVIOUS_ID: 'dpl_previous',
             LIVE_ID: staged.id,
+            LOGIN_HTML:
+              '<h1>Sign in</h1><form><input required type="email"></form>',
             PROTECTED_STATUS: '401',
             PATH: `${dir}:${process.env.PATH}`,
             LOG: log,
@@ -279,6 +281,17 @@ test('CI rejects stale or untrusted promotions before switching traffic', () => 
     expect(result.status).toBe(1)
     expect(result.calls).not.toMatch(/vercel (deploy|promote)/)
   }
+})
+
+test('a missing email form fails verification even when the login heading is present', () => {
+  const result = run('promote-ci', {
+    ...promotion,
+    LOGIN_HTML:
+      '<h1>Login to your account</h1><form></form><input type="email">',
+  })
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Missing production login form')
+  expect(result.calls).not.toContain('vercel deploy')
 })
 
 test('a stale live page or public passkey list fails verification without another deploy', () => {
