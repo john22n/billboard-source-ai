@@ -23,6 +23,7 @@ import {
 const repo = 'john22n/billboard-source-ai'
 const projectId = 'prj_Kf3gkhf6EnJKEkC4WnJZfe723dVk'
 const teamId = 'team_FBugBR74EEZc5vg6n78fLVSo'
+const productionHost = 'billboard-source-ai.vercel.app'
 const receipts = resolve(homedir(), '.local/state/billboard-source-ai/receipts')
 
 function output(command, args, cwd, env) {
@@ -131,9 +132,13 @@ function requireOwner() {
   assert.equal(user.id, ownerId, 'Sign in with the repository owner account')
 }
 
+function deployment(idOrHost) {
+  return JSON.parse(vercel(['api', `/v13/deployments/${idOrHost}`, '--raw']))
+}
+
 function verifyDeployment(id, sha) {
   assert.match(id, /^dpl_[a-zA-Z0-9]+$/)
-  const result = JSON.parse(vercel(['api', `/v13/deployments/${id}`, '--raw']))
+  const result = deployment(id)
   assert.deepEqual(
     [
       result.id,
@@ -222,15 +227,71 @@ async function confirm(question) {
   }
 }
 
+async function checkLiveProduction(id) {
+  const origin = `https://${productionHost}`
+  const get = (path) =>
+    fetch(origin + path, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    })
+  for (let attempt = 1; ; attempt++) {
+    const login = await get('/login')
+    const html = await login.text()
+    if (login.ok && html.includes(`data-dpl-id="${id}"`)) {
+      assert(
+        html.includes('Login to your account'),
+        'Missing production login form',
+      )
+      break
+    }
+    assert(attempt < 6, `Production login is not serving ${id}`)
+    await delay(5000)
+  }
+  const dashboard = await get('/dashboard')
+  assert.equal(dashboard.status, 307, 'Expected dashboard redirect')
+  assert.equal(
+    new URL(dashboard.headers.get('location'), origin).href,
+    `${origin}/login`,
+  )
+  assert.equal(
+    (await get('/api/passkey/list')).status,
+    401,
+    'Expected passkey access denied',
+  )
+  console.log(
+    `Verified ${id} on ${productionHost}: login, dashboard redirect and passkey access`,
+  )
+}
+
+async function promoteCi(sha) {
+  const { GITHUB_WORKFLOW_REF, DEPLOYMENT_ID: id, SCHEMA_RUN } = process.env
+  assert.equal(
+    GITHUB_WORKFLOW_REF,
+    `${repo}/.github/workflows/build-production.yml@refs/heads/main`,
+  )
+  assert(process.env.VERCEL_TOKEN, 'Missing production-build VERCEL_TOKEN')
+  verifyDeployment(id, sha)
+  const current = deployment(productionHost)
+  assert.equal(current.projectId, projectId)
+  assert.match(current.id, /^dpl_[a-zA-Z0-9]+$/)
+  console.log('Production before promotion:', current.id)
+  await verify(sha, SCHEMA_RUN)
+  if (current.id !== id) console.log(vercel(['promote', id, '--yes']))
+  await checkLiveProduction(id)
+}
+
+async function releaseCi(action, sha) {
+  assert.equal(process.env.GITHUB_SHA, sha, 'Main advanced before release')
+  assert(process.env.SCHEMA_RUN, 'Missing triggering schema attempt')
+  if (action === 'promote-ci') return promoteCi(sha)
+  return build(sha, await verify(sha, process.env.SCHEMA_RUN), true)
+}
+
 async function main(action, id) {
   const sha = github('/git/ref/heads/main').object.sha
   console.log('Main:', sha)
   if (action === 'status') return status(sha)
-  if (action === 'build-ci') {
-    assert.equal(process.env.GITHUB_SHA, sha, 'Main advanced before build')
-    assert(process.env.SCHEMA_RUN, 'Missing triggering schema attempt')
-    return build(sha, await verify(sha, process.env.SCHEMA_RUN), true)
-  }
+  if (['build-ci', 'promote-ci'].includes(action)) return releaseCi(action, sha)
   const attempt = await verify(sha, await waitForSchema(sha, action))
   if (['check-prod', 'migrate-prod'].includes(action)) return
   await release(action, sha, attempt, id)
