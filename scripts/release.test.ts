@@ -34,6 +34,19 @@ function run(command: string, overrides = {}, stageFirst = false) {
        import { PassThrough } from 'node:stream'
        timers.setTimeout = async ms => console.log('wait', ms)
        syncBuiltinESMExports()
+       globalThis.fetch = async (url, options) => {
+         if (options.redirect !== 'manual') throw Error('Unexpected redirect policy')
+         console.log('GET', String(url))
+         switch (String(url)) {
+           case 'https://billboard-source-ai.vercel.app/login':
+             return new Response('<html data-dpl-id="' + process.env.LIVE_ID + '">Login to your account</html>')
+           case 'https://billboard-source-ai.vercel.app/dashboard':
+             return Response.redirect('https://billboard-source-ai.vercel.app/login', 307)
+           case 'https://billboard-source-ai.vercel.app/api/passkey/list':
+             return new Response(null, { status: Number(process.env.PROTECTED_STATUS) })
+           default: throw Error('Unexpected production probe')
+         }
+       }
        if (process.env.ANSWERS) {
          const input = new PassThrough()
          input.isTTY = true
@@ -80,7 +93,9 @@ function run(command: string, overrides = {}, stageFirst = false) {
     )
     stub(
       'vercel',
-      `case "$1" in deploy) echo "$OUTPUT";; api) echo "$DEPLOYMENT";; promote) echo promoted;; *) exit 2;; esac`,
+      `case "$1 $2" in
+        'api /v13/deployments/billboard-source-ai.vercel.app') printf '{"id":"%s","projectId":"${projectId}"}' "$PREVIOUS_ID";;
+        'deploy '*) echo "$OUTPUT";; 'api '*) echo "$DEPLOYMENT";; 'promote '*) echo promoted;; *) exit 2;; esac`,
     )
     const invoke = (action: string, options: object) =>
       spawnSync(
@@ -105,6 +120,9 @@ function run(command: string, overrides = {}, stageFirst = false) {
             GITHUB_OUTPUT: log,
             OWNER: '15069297',
             OUTPUT: JSON.stringify(staged),
+            PREVIOUS_ID: 'dpl_previous',
+            LIVE_ID: staged.id,
+            PROTECTED_STATUS: '401',
             PATH: `${dir}:${process.env.PATH}`,
             LOG: log,
             RESULT: 'success',
@@ -216,6 +234,62 @@ test('the automatic build stages only the triggering verified main and never pro
     const blocked = run('build-ci', { ...env, ...override })
     expect(blocked.status).not.toBe(0)
     expect(blocked.calls).not.toContain('vercel deploy')
+  }
+})
+
+const promotion = {
+  GITHUB_WORKFLOW_REF:
+    'john22n/billboard-source-ai/.github/workflows/build-production.yml@refs/heads/main',
+  GITHUB_SHA: sha,
+  SCHEMA_RUN: '123:1',
+  VERCEL_TOKEN: 'fixture',
+  DEPLOYMENT_ID: staged.id,
+}
+
+test('CI promotes the verified build once and retries live checks without rebuilding', () => {
+  const result = run('promote-ci', promotion)
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.calls).not.toContain('vercel deploy')
+  expect(result.calls.match(/vercel promote dpl_fixture --yes/g)).toHaveLength(
+    1,
+  )
+  expect(result.stdout).toContain('dpl_previous')
+  expect(result.stdout).toContain(
+    'GET https://billboard-source-ai.vercel.app/dashboard',
+  )
+  const retry = run('promote-ci', { ...promotion, PREVIOUS_ID: staged.id })
+  expect(retry.status, retry.stderr).toBe(0)
+  expect(retry.calls).not.toMatch(/vercel (deploy|promote)/)
+  expect(retry.stdout).toContain(
+    'GET https://billboard-source-ai.vercel.app/login',
+  )
+})
+
+test('CI rejects stale or untrusted promotions before switching traffic', () => {
+  for (const override of [
+    { GITHUB_WORKFLOW_REF: 'another workflow' },
+    { GITHUB_SHA: 'b'.repeat(40) },
+    { SCHEMA_RUN: '123:2' },
+    { SCHEMA_RUN: '' },
+    { CI_ATTEMPT: '3' },
+    { DEPLOYMENT_ID: 'dpl_other' },
+    { VERCEL_TOKEN: '' },
+  ]) {
+    const result = run('promote-ci', { ...promotion, ...override })
+    expect(result.status).toBe(1)
+    expect(result.calls).not.toMatch(/vercel (deploy|promote)/)
+  }
+})
+
+test('a stale live page or public passkey list fails verification without another deploy', () => {
+  for (const override of [
+    { LIVE_ID: 'dpl_previous' },
+    { PROTECTED_STATUS: '200' },
+  ]) {
+    const result = run('promote-ci', { ...promotion, ...override })
+    expect(result.status).toBe(1)
+    expect(result.calls.match(/vercel promote /g)).toHaveLength(1)
+    expect(result.calls).not.toContain('vercel deploy')
   }
 })
 
