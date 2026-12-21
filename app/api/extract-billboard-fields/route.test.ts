@@ -17,10 +17,12 @@ afterEach(() => vi.unstubAllGlobals())
 
 it('streams JSON for the form and records usage without SDK warnings', async () => {
   const warnings = vi.fn()
+  const requestOptions = vi.fn()
   vi.stubGlobal('AI_SDK_LOG_WARNINGS', warnings)
   vi.mocked(openai).mockReturnValue(
     new MockLanguageModelV4({
-      doStream: async ({ responseFormat }) => {
+      doStream: async ({ responseFormat, providerOptions, temperature }) => {
+        requestOptions(providerOptions?.openai, temperature)
         if (
           responseFormat?.type !== 'json' ||
           !responseFormat.schema?.properties
@@ -80,8 +82,14 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
     campaignLength: ['3 Mo', '6 Mo'],
     hasMediaExperience: 'Radio',
   })
+  expect(openai).toHaveBeenCalledWith('gpt-6-luna')
+  expect(requestOptions).toHaveBeenCalledWith(
+    { reasoningEffort: 'none' },
+    undefined,
+  )
   expect(logOpenAITokenUsage).toHaveBeenCalledWith(
     expect.objectContaining({
+      model: 'gpt-6-luna',
       usage: expect.objectContaining({ inputTokens: 20, outputTokens: 10 }),
     }),
   )

@@ -330,7 +330,10 @@ describe('issue reporting diagnostics', () => {
 
     const modelPrompt = mocks.generateText.mock.calls[0][0].prompt as string
     expect(mocks.createOpenAI).toHaveBeenCalledWith({ apiKey: 'openai-key' })
-    expect(mocks.openaiProvider).toHaveBeenCalledWith('gpt-4o-mini')
+    expect(mocks.openaiProvider).toHaveBeenCalledWith('gpt-6-luna')
+    expect(mocks.generateText.mock.calls[0][0].providerOptions).toEqual({
+      openai: { reasoningEffort: 'none' },
+    })
     expect(modelPrompt).toContain('alice@example.com')
     expect(modelPrompt).toContain('212-555-1212')
     expect(modelPrompt).toContain('+12125551212')
