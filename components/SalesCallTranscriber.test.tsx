@@ -40,6 +40,10 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
     startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
+    formatted: mocks.transcripts
+      .map(({ text }) => `Sales Rep: ${text}`)
+      .join('\n'),
+    extractionReady: mocks.transcripts.some(({ text }) => text.length > 50),
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
           {
@@ -158,6 +162,9 @@ it('extracts each successful live transcript once, then runs the final pass', as
     await render()
     tick()
     expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(mocks.submit).toHaveBeenCalledWith({
+      transcript: `Sales Rep: ${mocks.transcripts[0].text}`,
+    })
     finish()
     await render()
     tick()

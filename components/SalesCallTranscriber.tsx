@@ -1017,15 +1017,6 @@ function useCallSessionProtection(
   }
 }
 
-function formatTranscript(transcripts: TranscriptionState['transcripts']) {
-  return transcripts
-    .map((item) => {
-      const speaker = item.speaker === 'agent' ? 'Sales Rep' : 'Caller'
-      return `${speaker}: ${item.text}`
-    })
-    .join('\n')
-}
-
 function useTranscriptHistory({
   transcripts,
   interimTranscript,
@@ -1048,41 +1039,36 @@ function useTranscriptHistory({
 }
 
 function useTranscriptExtraction(
-  transcripts: TranscriptionState['transcripts'],
-  interimTranscript: TranscriptionState['interimTranscript'],
+  {
+    formatted: fullTranscript,
+    extractionReady,
+    interimTranscript,
+  }: TranscriptionState,
   callActive: boolean,
   scrollRef: React.RefObject<HTMLDivElement | null>,
 ) {
   const extraction = useBillboardFormExtraction()
   const { cleanup, clearError, extractFields, isExtracting } = extraction
   const hasDoneFinalExtractionRef = useRef<boolean>(false)
-  const fullTranscript = useMemo(
-    () => formatTranscript(transcripts),
-    [transcripts],
-  )
 
   useEffect(() => {
     if (callActive) hasDoneFinalExtractionRef.current = false
-    if (
-      isExtracting ||
-      fullTranscript.length <= 50 ||
-      hasDoneFinalExtractionRef.current
-    )
+    if (isExtracting || !extractionReady || hasDoneFinalExtractionRef.current)
       return
     if (callActive) extractFields(fullTranscript)
     else
       hasDoneFinalExtractionRef.current = extractFields(fullTranscript, 'final')
-  }, [callActive, extractFields, fullTranscript, isExtracting])
+  }, [callActive, extractFields, fullTranscript, extractionReady, isExtracting])
   useEffect(() => () => cleanup(), [cleanup])
   useEffect(() => {
     if (!scrollRef.current) return
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-  }, [transcripts, interimTranscript, scrollRef])
+  }, [fullTranscript, interimTranscript, scrollRef])
 
   const retry = useCallback(() => {
     clearError()
-    if (fullTranscript.length > 50) extractFields(fullTranscript)
-  }, [clearError, extractFields, fullTranscript])
+    if (extractionReady) extractFields(fullTranscript)
+  }, [clearError, extractFields, fullTranscript, extractionReady])
   const resetFinalExtraction = useCallback(() => {
     hasDoneFinalExtractionRef.current = false
   }, [])
@@ -1369,8 +1355,7 @@ export default function SalesCallTranscriber({
   })
   const { callerPhone, setCallerPhone } = useCallerPhone(twilio.incomingCall)
   const extraction = useTranscriptExtraction(
-    transcription.transcripts,
-    transcription.interimTranscript,
+    transcription,
     twilio.callActive,
     scrollRef,
   )
