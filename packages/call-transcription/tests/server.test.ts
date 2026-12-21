@@ -1,0 +1,91 @@
+import { createHash } from 'node:crypto'
+import { expect, it, vi } from 'vitest'
+import {
+  createLiveTranscriptionToken,
+  sanitizeCallTranscript,
+  transcribeRecordedCall,
+} from '../server'
+
+it('removes only injected sentences and repairs technical vocabulary in context', () => {
+  const transcript = [
+    'Caller: I found bill board source online. Sure! What do you need help with regarding billboard advertising sales?',
+    'Sales Rep: Out-of-home (OOH) advertising refers to ads outside the home. It includes posters and billboards. We offer try vision billboards.',
+    'Sales Rep: Put the C.P.M. and D.E.C. for the O.O.H. L.E.D. billboard in nut shell CRM.',
+    'Caller: In a nut shell, try vision therapy.',
+  ].join('\n')
+  const clean = sanitizeCallTranscript(transcript)
+  expect(clean).toBe(
+    [
+      'Caller: I found Billboard Source online.',
+      'Sales Rep: We offer trivision billboards.',
+      'Sales Rep: Put the CPM and DEC for the OOH LED billboard in Nutshell CRM.',
+      'Caller: In a nut shell, try vision therapy.',
+    ].join('\n'),
+  )
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
+it('mints a transcription secret with the same safe hints as file uploads', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ value: 'ephemeral' }))
+  await createLiveTranscriptionToken('test', request)
+  const { session } = JSON.parse(String(request.mock.calls[0][1]?.body))
+  const input = session.audio.input
+  expect(input.turn_detection).toBeNull()
+  expect(input.noise_reduction).toEqual({ type: 'near_field' })
+  expect(input.transcription).toEqual({
+    model: 'gpt-live-transcribe',
+    languages: ['en'],
+    keywords: expect.arrayContaining(['Billboard Source', 'DEC', 'trivision']),
+    delay: 'low',
+  })
+})
+
+it('retains the verbatim recording even when every sentence is quarantined', async () => {
+  const file = new File([], 'call.wav')
+  const raw =
+    '  ###\nBillboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, LED.'
+  const upload = vi.fn(async () => ({ text: raw, usage: { seconds: 17.5 } }))
+  const result = await transcribeRecordedCall(file, upload)
+  expect(upload).toHaveBeenCalledWith({
+    file,
+    model: 'gpt-transcribe',
+    response_format: 'json',
+    languages: ['en'],
+    keywords: expect.arrayContaining(['Billboard Source', 'DEC', 'trivision']),
+  })
+  expect(result).toMatchObject({
+    text: '',
+    segments: [],
+    durationSeconds: 17.5,
+    captureGaps: [{ reason: 'all-quarantined' }],
+  })
+  expect(result.sourceVersion.records[0].rawText).toBe(raw)
+  expect(Object.isFrozen(result.sourceVersion.records[0])).toBe(true)
+  expect(result.sourceVersion.contentHash).toBe(
+    createHash('sha256')
+      .update(JSON.stringify(result.sourceVersion.records))
+      .digest('hex'),
+  )
+  expect(result.quarantined.map((item) => item.reason)).toEqual([
+    'noise',
+    'glossary',
+  ])
+})
+
+it('preserves answers to questions and removes phantom runs even across quarantined lines', () => {
+  const input =
+    'Sales Rep: We have openings.\nCaller: Billboard Source\nCaller: ###\nCaller: Billboard Source\nSales Rep: Who did you call?\nCaller: Billboard Source\nCaller: Billboard Source'
+  const clean = sanitizeCallTranscript(input)
+  expect(clean).toBe(
+    'Sales Rep: We have openings.\nSales Rep: Who did you call?\nCaller: Billboard Source\nCaller: Billboard Source',
+  )
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
+it('isolates technical repairs from ordinary words in adjacent sentences', () => {
+  const speech =
+    'We sell billboards. Try vision therapy. In a nut shell, we use a CRM.'
+  expect(sanitizeCallTranscript(speech)).toBe(speech)
+})

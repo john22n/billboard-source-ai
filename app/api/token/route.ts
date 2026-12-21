@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createPendingLog } from '@/lib/dal'
-import { callTranscriptionOptions } from '@/lib/call-transcription'
+import { aiModels } from '@/lib/ai-models'
+import { createLiveTranscriptionToken } from '@/packages/call-transcription/server'
 import {
   configErrorResponseBody,
   isMissingConfig,
@@ -31,29 +32,7 @@ export async function GET() {
 
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await fetch(
-      'https://api.openai.com/v1/realtime/client_secrets',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openaiApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          session: {
-            type: 'transcription',
-            audio: {
-              input: {
-                transcription: callTranscriptionOptions,
-                noise_reduction: {
-                  type: 'near_field',
-                },
-              },
-            },
-          },
-        }),
-      },
-    )
+    const response = await createLiveTranscriptionToken(openaiApiKey)
 
     if (!response.ok) {
       console.error('OpenAI token request failed with status:', response.status)
@@ -69,14 +48,14 @@ export async function GET() {
     const logEntry = await createPendingLog(
       session.userId,
       sessionId,
-      callTranscriptionOptions.model,
+      aiModels.transcription,
     )
 
     return NextResponse.json({
       value: data.value,
       session_id: sessionId,
       logId: logEntry.id,
-      model: callTranscriptionOptions.model,
+      model: aiModels.transcription,
       expires_at: data.expires_at,
     })
   } catch (error) {
