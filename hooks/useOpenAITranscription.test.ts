@@ -182,7 +182,9 @@ it('keeps the glossary out of both sessions, live text and completed speech', as
       channel.onopen?.()
       const { transcription } = JSON.parse(channel.send.mock.calls[0][0])
         .session.audio.input
-      expect(transcription.model).toBe('gpt-4o-transcribe')
+      expect(transcription.model).toBe('gpt-live-transcribe')
+      expect(transcription.languages).toEqual(['en'])
+      expect(transcription.keywords).toContain('Billboard Source')
       expect(transcription).not.toHaveProperty('prompt')
     })
   } finally {
