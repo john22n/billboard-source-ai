@@ -169,7 +169,8 @@ export async function analyzeSalesCall(transcript: string) {
       return { success: false, error: 'Input too large' }
     }
     const completion = await getOpenAIClient().chat.completions.create({
-      model: aiModels.salesAnalysis,
+      model: aiModels.text,
+      reasoning_effort: 'none',
       messages: [
         {
           role: 'system',

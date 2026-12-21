@@ -4,7 +4,7 @@ import { providerErrorDetails } from '@/lib/provider-error'
 import { getSession } from '@/lib/auth'
 import { logOpenAITokenUsage } from '@/lib/dal'
 import { rateLimit } from '@/lib/rate-limit'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import { billboardLeadSchema } from '@/lib/schemas'
 
 const SYSTEM_PROMPT = `You are extracting lead information from a billboard advertising sales call transcript.
@@ -74,7 +74,7 @@ Extract all fields according to the schema. Be thorough but accurate.`
       output: Output.object({ schema: billboardLeadSchema }),
       system: SYSTEM_PROMPT,
       prompt,
-      temperature: 0,
+      providerOptions: textProviderOptions,
       onError: ({ error }) => {
         console.error(
           'Billboard extraction stream failed',

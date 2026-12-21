@@ -12,7 +12,7 @@ import {
   serverConfig,
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import {
   marketPricing,
   marketTarget,
@@ -82,6 +82,7 @@ export async function POST(req: NextRequest) {
 
     const locationResult = await generateText({
       model: openaiProvider(aiModels.text),
+      providerOptions: textProviderOptions,
       prompt: `Extract the geographic location from this conversation transcript.
 
 IMPORTANT formatting rules:

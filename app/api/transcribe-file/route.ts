@@ -11,7 +11,7 @@ import {
   serverConfig,
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
 
@@ -143,7 +143,7 @@ export async function POST(req: NextRequest) {
       system: `You are a sales call analyst. Analyze this sales call transcript and extract all relevant information.
 Be thorough and only include information that was explicitly mentioned. Use null for missing fields.`,
       prompt: transcript,
-      temperature: 0.2,
+      providerOptions: textProviderOptions,
     })
     await logOpenAITokenUsage({
       userId: session.userId,
