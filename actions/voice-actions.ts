@@ -8,6 +8,7 @@ import { serverConfig } from '@/lib/config'
 import { getSession } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels, textProviderOptions } from '@/lib/ai-models'
+import { transcribeRecordedCall } from '@/packages/call-transcription/server'
 
 const MAX_TEXT = 100_000
 const MAX_BASE64_AUDIO = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 4
@@ -165,15 +166,14 @@ export async function transcribeAudio(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: prepared.file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-    })
+    const transcription = await transcribeRecordedCall(
+      prepared.file,
+      (options) => getOpenAIClient().audio.transcriptions.create(options),
+    )
 
     return {
       success: true,
-      text: transcription.text,
+      ...transcription,
     }
   } catch {
     console.error('Error transcribing audio')

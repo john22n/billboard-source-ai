@@ -6,6 +6,11 @@ import { getSession } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { z } from 'zod'
 import { aiModels } from '@/lib/ai-models'
+import {
+  createLiveTranscriptionToken,
+  transcribeRecordedCall,
+  sanitizeCallTranscript,
+} from '@/packages/call-transcription/server'
 
 const MAX_TEXT = 100_000
 const MAX_BASE64_AUDIO = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 4
@@ -73,29 +78,7 @@ export async function createTranscriptionSession(options?: {
     }
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await fetch(
-      'https://api.openai.com/v1/realtime/client_secrets',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openaiApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: aiModels.transcription,
-          voice: 'alloy',
-          modalities: ['text'],
-          instructions:
-            input.data?.customInstructions ||
-            'Transcribe the sales call accurately. Identify different speakers. Include timestamps.',
-          input_audio_format: 'pcm16',
-          input_audio_transcription: {
-            model: aiModels.fileTranscription,
-          },
-          turn_detection: null,
-        }),
-      },
-    )
+    const response = await createLiveTranscriptionToken(openaiApiKey)
 
     if (!response.ok) {
       const errorData = await response.json()
@@ -107,8 +90,8 @@ export async function createTranscriptionSession(options?: {
     const data = await response.json()
     return {
       success: true,
-      token: data.client_secret.value,
-      sessionId: data.id,
+      token: data.value,
+      sessionId: data.session?.id ?? data.id,
       expiresAt: data.expires_at,
     }
   } catch {
@@ -130,26 +113,16 @@ export async function transcribeAudioFile(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: prepared.file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-      response_format: 'verbose_json',
-      timestamp_granularities: ['word', 'segment'],
-    })
-
-    const verboseTranscription = transcription as typeof transcription & {
-      segments?: unknown
-      words?: unknown
-      duration?: number
-    }
+    const transcription = await transcribeRecordedCall(
+      prepared.file,
+      (options) => getOpenAIClient().audio.transcriptions.create(options),
+    )
 
     return {
       success: true,
-      text: transcription.text,
-      segments: verboseTranscription.segments,
-      words: verboseTranscription.words,
-      duration: verboseTranscription.duration,
+      ...transcription,
+      words: [],
+      duration: transcription.durationSeconds,
     }
   } catch {
     console.error('Error transcribing audio file')
@@ -185,7 +158,7 @@ Format your response as structured JSON.`,
         },
         {
           role: 'user',
-          content: `Analyze this sales call transcript:\n\n${input.data}`,
+          content: `Analyze this sales call transcript:\n\n${sanitizeCallTranscript(input.data)}`,
         },
       ],
       response_format: { type: 'json_object' },

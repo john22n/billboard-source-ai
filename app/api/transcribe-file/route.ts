@@ -12,6 +12,7 @@ import {
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels, textProviderOptions } from '@/lib/ai-models'
+import { transcribeRecordedCall } from '@/packages/call-transcription/server'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
 
@@ -118,24 +119,20 @@ export async function POST(req: NextRequest) {
       apiKey: serverConfig.openai.requireApiKey(),
     })
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-      prompt:
-        'Billboard, billboard advertising, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, LED, Nutshell, Billboard Source',
-      response_format: 'verbose_json',
-      timestamp_granularities: ['segment'],
-    })
+    const transcription = await transcribeRecordedCall(file, (options) =>
+      getOpenAIClient().audio.transcriptions.create(options),
+    )
 
     const transcript = transcription.text
-    await logOpenAIDurationUsage({
-      userId: session.userId,
-      model: aiModels.fileTranscription,
-      durationSeconds: transcription.usage?.seconds ?? transcription.duration,
-      sessionId: 'transcribe-file:audio',
-    })
-    console.log('✅ Transcription complete, analyzing...')
+    if (transcription.durationSeconds !== undefined)
+      await logOpenAIDurationUsage({
+        userId: session.userId,
+        model: aiModels.fileTranscription,
+        durationSeconds: transcription.durationSeconds,
+        sessionId: 'transcribe-file:audio',
+      })
+    if (!transcript)
+      return NextResponse.json({ ...transcription, analysis: null })
 
     const analysisResult = await generateText({
       model: openaiProvider(aiModels.text),
@@ -156,8 +153,7 @@ Be thorough and only include information that was explicitly mentioned. Use null
     console.log('✅ Analysis complete')
 
     return NextResponse.json({
-      text: transcript,
-      segments: transcription.segments,
+      ...transcription,
       analysis,
     })
   } catch (error: unknown) {

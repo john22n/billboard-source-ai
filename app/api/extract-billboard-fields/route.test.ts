@@ -36,6 +36,8 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
         )
         const json = JSON.stringify({
           ...fields,
+          entityName: 'Billboard Source',
+          position: 'BILLBOARD SOURCE.',
           targetCity: 'Austin',
           campaignLength: ['3 Mo', '6 Mo'],
           hasMediaExperience: 'Radio',
@@ -73,11 +75,13 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
       method: 'POST',
       body: JSON.stringify({
         transcript:
-          'Looking in Austin for three to six months. We advertise on radio.',
+          'Sales Rep: Thanks for calling Billboard Source.\nCaller: ###\nCaller: Looking in Austin for three to six months. We advertise on radio.',
       }),
     }),
   )
   expect(billboardLeadSchema.parse(await response.json())).toMatchObject({
+    entityName: null,
+    position: null,
     targetCity: 'Austin',
     campaignLength: ['3 Mo', '6 Mo'],
     hasMediaExperience: 'Radio',
@@ -94,4 +98,16 @@ it('streams JSON for the form and records usage without SDK warnings', async () 
     }),
   )
   expect(warnings.mock.calls.flatMap(([event]) => event.warnings)).toEqual([])
+})
+
+it('keeps quarantined-only captures out of extraction', async () => {
+  vi.mocked(openai).mockClear()
+  const response = await POST(
+    new Request('https://app.example/api/extract-billboard-fields', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: 'Caller: ###' }),
+    }),
+  )
+  expect(response.status).toBe(400)
+  expect(openai).not.toHaveBeenCalled()
 })

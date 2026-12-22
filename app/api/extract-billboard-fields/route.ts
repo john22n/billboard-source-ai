@@ -6,6 +6,10 @@ import { logOpenAITokenUsage } from '@/lib/dal'
 import { rateLimit } from '@/lib/rate-limit'
 import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import { billboardLeadSchema } from '@/lib/schemas'
+import {
+  sanitizeCallTranscript,
+  sellerBrands,
+} from '@/packages/call-transcription/server'
 
 const SYSTEM_PROMPT = `You are extracting lead information from a billboard advertising sales call transcript.
 
@@ -20,6 +24,7 @@ EXTRACTION RULES:
 2. For array fields (campaignLength, sendOver), include ALL options mentioned
 3. Phone numbers: Only extract from CALLER, format as (XXX) XXX-XXXX
 4. If caller explicitly says "no" to something (e.g., "no website"), use "No" - this is different from not mentioning it at all (null)
+5. ${sellerBrands.join(', ')} identifies the seller. Use only the caller's organization for entityName and the caller's job title for position. Return null if unknown.
 
 NOTES FIELD GUIDANCE:
 Capture key conversation details useful for the sales rep:
@@ -63,9 +68,13 @@ export async function POST(req: Request) {
       return Response.json({ error: 'Input too large' }, { status: 400 })
     }
 
+    const speech = sanitizeCallTranscript(transcript)
+    if (!speech)
+      return Response.json({ error: 'No transcript provided' }, { status: 400 })
+
     const prompt = `Extract lead information from this sales call transcript:
 
-${transcript}
+${speech}
 
 Extract all fields according to the schema. Be thorough but accurate.`
 
@@ -98,7 +107,16 @@ Extract all fields according to the schema. Be thorough but accurate.`
       },
     })
 
-    return result.toTextStreamResponse()
+    const lead = await result.output
+    for (const field of ['entityName', 'position'] as const) {
+      const value = lead[field]
+        ?.toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+      if (sellerBrands.some((brand) => value === brand.toLowerCase()))
+        lead[field] = null
+    }
+    return Response.json(lead)
   } catch (error) {
     console.error(
       'Billboard field extraction failed',
