@@ -1,11 +1,6 @@
 import type { TranscriptItem } from '@/types/sales-call'
 import { liveSession } from './config'
-import {
-  partialText,
-  project,
-  type CaptureGap,
-  type RawTurn,
-} from './integrity'
+import { project, type CaptureGap, type RawTurn } from './integrity'
 import { connectRealtime, monitorEnergy } from './browser-transport'
 import { trackTurns } from './browser-turns'
 
@@ -36,12 +31,12 @@ export function createLiveCallTranscription({
     const interim = visible.at(-1)
     Object.freeze(visible)
     return Object.freeze({
-      ...projection,
+      ...projection.snapshot,
       status,
       partials: visible,
       interimText: interim?.text ?? '',
       interimSpeaker: interim?.speaker ?? null,
-      captureGaps: Object.freeze([...gaps, ...projection.captureGaps]),
+      captureGaps: Object.freeze([...gaps, ...projection.snapshot.captureGaps]),
     })
   }
   let state = snapshot()
@@ -124,7 +119,7 @@ export function createLiveCallTranscription({
             rawText,
             interrupted: state === 'interrupted',
           })
-        const text = partialText(rawText)
+        const text = projection.partialText(rawText, speaker, window.timestamp)
         if (text.trim())
           partials.set(
             id,

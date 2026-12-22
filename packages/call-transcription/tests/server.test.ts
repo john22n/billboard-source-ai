@@ -160,6 +160,37 @@ it('removes interrupted lectures in one pass without joining different speakers'
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it.each([
+  [
+    'Posters are printed advertisements. Billboard Source. Billboard Source. They include billboards.',
+    '',
+  ],
+  [
+    'Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out of home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.',
+    '',
+  ],
+  [
+    'Billboard Source; digital-billboard; out–of–home; daily effective circulation & LED.',
+    '',
+  ],
+  [
+    'We sell digital billboards, posters, out of home and LED.',
+    'We sell digital billboards, posters, out of home and LED.',
+  ],
+  [
+    'My billboard should say Try Vision Therapy.',
+    'My billboard should say Try Vision Therapy.',
+  ],
+  [
+    'Our try vision billboard should say Try Vision Therapy.',
+    'Our trivision billboard should say Try Vision Therapy.',
+  ],
+])('cleans artifacts once without rewriting ad copy: %s', (raw, expected) => {
+  const clean = sanitizeCallTranscript(raw)
+  expect(clean).toBe(expected)
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
 it('keeps price comparisons intact across repeated sanitization', () => {
   const clean = sanitizeCallTranscript(
     'Posters are printed advertisements. ... They are cheaper.',

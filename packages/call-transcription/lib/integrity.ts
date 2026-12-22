@@ -2,9 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import type { TranscriptItem } from '@/types/sales-call'
 import { speechRmsFloor } from './config'
-import { cleanSpeech, type Reason } from './speech'
-
-export { partialText } from './speech'
+import { cleanSpeech, partialText, sentences, type Reason } from './speech'
 
 type Speaker = 'caller' | 'agent'
 export type RawTurn = {
@@ -69,7 +67,7 @@ function silentStub(text: string, peakRms?: number) {
 }
 
 function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
-  const speech = records.flatMap((record, index) => {
+  const fragments = records.flatMap((record, index) => {
     if (record.interrupted) {
       quarantined.push({
         ...record,
@@ -78,15 +76,18 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
       })
       return []
     }
-    const sentences = cleanSpeech(record.rawText, (reason, fragment) =>
-      quarantined.push({ ...record, reason, fragment }),
-    )
-    return sentences.flatMap((text) => {
-      if (!silentStub(text, record.peakRms)) return [{ text, index, record }]
+    return sentences(record.rawText).flatMap((text) => {
+      if (!silentStub(text, record.peakRms))
+        return [{ text, index, record, speaker: record.speaker }]
       quarantined.push({ ...record, reason: 'silence', fragment: text })
       return []
     })
   })
+  const { speech, lecture } = cleanSpeech(
+    fragments,
+    ({ record, text }, reason) =>
+      quarantined.push({ ...record, reason, fragment: text }),
+  )
   let previousClause = ''
   const kept = records.map((): string[] => [])
   speech.forEach(({ text, index, record }, position) => {
@@ -106,7 +107,10 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
     if (!bareBrand.test(text)) previousClause = text
     kept[index].push(text)
   })
-  return kept.map((sentences) => sentences.join(' '))
+  return {
+    lines: kept.map((parts) => parts.join(' ')),
+    lecture: lecture?.record,
+  }
 }
 
 function formatSpeech(text: string, speaker?: Speaker) {
@@ -118,19 +122,26 @@ export function project(records: readonly RawTurn[]) {
   const ordered = [...records].sort((a, b) => a.timestamp - b.timestamp)
   const quarantined: Quarantine[] = []
   const turns: TranscriptItem[] = []
-  const speech = filterTurns(ordered, quarantined)
+  const { lines, lecture } = filterTurns(ordered, quarantined)
   ordered.forEach(({ id, timestamp, speaker }, index) => {
-    const text = speech[index]
+    const text = lines[index]
     if (text) turns.push({ id, timestamp, speaker, text, isFinal: true })
   })
   const formatted = turns
     .map((turn) => formatSpeech(turn.text, turn.speaker))
     .join('\n')
   return {
-    turns: freezeItems(turns),
-    formatted,
-    extractionReady: formatted.length > 50,
-    ...evidence(ordered, quarantined, formatted),
+    snapshot: {
+      turns: freezeItems(turns),
+      formatted,
+      extractionReady: formatted.length > 50,
+      ...evidence(ordered, quarantined, formatted),
+    },
+    partialText: (raw: string, speaker: Speaker, timestamp: number) =>
+      partialText(
+        raw,
+        lecture?.speaker === speaker && lecture.timestamp <= timestamp,
+      ),
   }
 }
 
@@ -150,7 +161,9 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
     }
   })
   return filterTurns(lines, quarantined)
-    .map((text, index) => text && formatSpeech(text, lines[index].speaker))
+    .lines.map(
+      (text, index) => text && formatSpeech(text, lines[index].speaker),
+    )
     .filter(Boolean)
     .join('\n')
 }

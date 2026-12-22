@@ -73,64 +73,64 @@ function isDefinition(text: string, next = '', inLecture: boolean) {
   )
 }
 
-function classify(
-  sentences: string[],
-  index: number,
-  inLecture: boolean,
-): Reason | undefined {
-  const text = sentences[index]
+function boilerplate(text: string, next: string): Reason | undefined {
+  if (noise.test(text)) return 'noise'
   if (
     assistant.test(text) ||
-    (/^(?:sure|certainly|of course)[!.]$/i.test(text) &&
-      assistant.test(sentences[index + 1]))
+    (/^(?:sure|certainly|of course)[!.]$/i.test(text) && assistant.test(next))
   )
     return 'assistant'
   if (glossary(text)) return 'glossary'
-  if (
-    promotion.test(text) ||
-    isDefinition(text, sentences[index + 1], inLecture)
-  )
-    return 'lecture'
+  if (promotion.test(text)) return 'lecture'
 }
 
-export function cleanSpeech(
-  raw: string,
-  discard: (reason: Reason, fragment: string) => void,
-) {
-  const sentences = raw
+export function sentences(raw: string) {
+  return raw
     .trim()
     .split(/(?<!\b[A-Z]\.[A-Z]\.[A-Z]\.)(?<=[.!?])\s+|\r?\n+/i)
-    .filter((text) => {
-      if (!text) return false
-      if (!noise.test(text)) return true
-      discard('noise', text)
-      return false
-    })
+    .filter(Boolean)
     .map(repair)
-  let lecture = false
-  return sentences.filter((text, index) => {
-    const reason = classify(sentences, index, lecture)
-    lecture = reason === 'lecture'
-    if (reason) discard(reason, text)
-    return !reason
-  })
 }
 
-export function partialText(raw: string) {
-  if (noise.test(raw.trim())) return ''
-  const chunks = raw
-    .split(/(?=\S)(?<=[.!?]\s+)/)
-    .filter((chunk) => !noise.test(chunk.trim()))
-  const sentences = chunks.map((chunk) =>
-    /[.!?]$/.test(chunk.trim()) ? chunk.trim() : '',
+type Sentence = { text: string; speaker?: string }
+
+function nextText(items: Sentence[], index: number) {
+  const next = items[index + 1]
+  return next && next.speaker === items[index].speaker ? next.text : ''
+}
+
+export function cleanSpeech<T extends Sentence>(
+  items: T[],
+  discard?: (item: T, reason: Reason) => void,
+  continuing = false,
+) {
+  const candidates = items.filter((item, index) => {
+    const reason = boilerplate(item.text, nextText(items, index))
+    if (reason) discard?.(item, reason)
+    return !reason
+  })
+  let lecture: T | undefined
+  const speech = candidates.filter((item, index) => {
+    const inLecture =
+      index === 0 ? continuing : !!lecture && lecture.speaker === item.speaker
+    if (isDefinition(item.text, nextText(candidates, index), inLecture)) {
+      lecture = item
+      discard?.(item, 'lecture')
+      return false
+    }
+    lecture = undefined
+    return true
+  })
+  return { speech, lecture }
+}
+
+export function partialText(raw: string, continuing: boolean) {
+  const chunks = raw.split(/(?=\S)(?<=[.!?]\s+)/)
+  const suffix = /[.!?]\s*$/.test(raw) ? '' : (chunks.pop() ?? '')
+  const complete = chunks.map((chunk) => ({ chunk, text: chunk.trim() }))
+  const { speech } = cleanSpeech(complete, undefined, continuing)
+  return (
+    speech.map(({ chunk }) => chunk).join('') +
+    (noise.test(suffix.trim()) ? '' : suffix)
   )
-  let lecture = false
-  return chunks
-    .filter((_, index) => {
-      if (!sentences[index]) return true
-      const reason = classify(sentences, index, lecture)
-      lecture = reason === 'lecture'
-      return !reason
-    })
-    .join('')
 }
