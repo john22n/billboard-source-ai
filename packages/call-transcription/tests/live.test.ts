@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createLiveCallTranscription } from '../live'
-import { sellerBrands } from '../server'
+import { sanitizeCallTranscript, sellerBrands } from '../server'
 
 type Options = NonNullable<Parameters<typeof createLiveCallTranscription>[0]>
 type Channel = Parameters<NonNullable<Options['connect']>>[0]
@@ -275,6 +275,39 @@ it('publishes eligible speech immediately and reuses unaffected turns after a la
       .update(JSON.stringify([last]))
       .digest('hex'),
   )
+})
+
+it('matches batch cleanup when late repetitions trigger another pass across speakers', () => {
+  const call = createLiveCallTranscription()
+  const lines = [
+    'I work at Mazda.',
+    'Billboard Source.',
+    'Billboard Source.',
+    'Please send pricing.',
+    'Posters are printed advertisements.',
+    'Out-of-home (OOH) advertising refers to outdoor ads.',
+    'They include signs.',
+    'I need Denver. ###',
+  ]
+  const arrived: string[] = []
+  for (const timestamp of [0, 1, 3, 4, 5, 6, 7, 2]) {
+    const speaker = timestamp === 4 || timestamp === 6 ? 'agent' : 'caller'
+    const rawText = lines[timestamp]
+    call.appendTurn({ id: String(timestamp), timestamp, speaker, rawText })
+    arrived[timestamp] =
+      `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${rawText}`
+    expect(call.getSnapshot().formatted).toBe(
+      sanitizeCallTranscript(arrived.filter(Boolean).join('\n')),
+    )
+  }
+  expect(call.getSnapshot().quarantined.map(({ id }) => id)).toEqual([
+    '7',
+    '5',
+    '1',
+    '2',
+    '4',
+    '6',
+  ])
 })
 
 it('revises a partial immediately when a delayed final changes its preceding context', async () => {
