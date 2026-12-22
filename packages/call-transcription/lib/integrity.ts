@@ -81,11 +81,11 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
     const sentences = cleanSpeech(record.rawText, (reason, fragment) =>
       quarantined.push({ ...record, reason, fragment }),
     )
-    if (sentences.length === 1 && silentStub(sentences[0], record.peakRms)) {
-      quarantined.push({ ...record, reason: 'silence', fragment: sentences[0] })
+    return sentences.flatMap((text) => {
+      if (!silentStub(text, record.peakRms)) return [{ text, index, record }]
+      quarantined.push({ ...record, reason: 'silence', fragment: text })
       return []
-    }
-    return sentences.map((text) => ({ text, index, record }))
+    })
   })
   let previousClause = ''
   const kept = records.map((): string[] => [])

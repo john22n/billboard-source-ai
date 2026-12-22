@@ -142,6 +142,24 @@ it('quarantines mid-recording stubs without dropping opening greetings or answer
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it('removes interrupted lectures in one pass without joining different speakers', () => {
+  const raw = [
+    'Caller: Posters are printed advertisements. What do you need help with regarding billboard advertising sales? They include billboards.',
+    'Caller: I work at Mazda.',
+    'Sales Rep: Out-of-home (OOH) advertising refers to advertising outside the home.',
+    'Sales Rep: It includes billboards.',
+    'Sales Rep: Posters are printed advertisements.',
+    'Sales Rep: CPM stands for cost per thousand.',
+    'Sales Rep: DEC measures daily effective circulation.',
+    'Caller: They include installation.',
+  ].join('\n')
+  const clean = sanitizeCallTranscript(raw)
+  expect(clean).toBe(
+    'Caller: I work at Mazda.\nCaller: They include installation.',
+  )
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
 it('keeps price comparisons intact across repeated sanitization', () => {
   const clean = sanitizeCallTranscript(
     'Posters are printed advertisements. ... They are cheaper.',

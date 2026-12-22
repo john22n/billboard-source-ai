@@ -203,6 +203,29 @@ it('hides completed lecture sentences without editing an unfinished delta', asyn
   call.stop()
 })
 
+it('keeps lecture context across a final and a partial without losing source turns', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  const definition =
+    'Out-of-home (OOH) advertising refers to advertising outside the home.'
+  const continuation = 'It includes billboards.'
+  call.emit(0, completed, 'first', definition)
+  call.emit(0, delta, 'second', `${continuation} I want  to `)
+  expect(call.getSnapshot().interimText).toBe('I want  to ')
+  const final = `${continuation} I want to advertise.`
+  call.emit(0, completed, 'second', final)
+  const snapshot = call.getSnapshot()
+  expect(snapshot.formatted).toBe('Caller: I want to advertise.')
+  expect(
+    snapshot.sourceVersion.records.map((record) => record.rawText),
+  ).toEqual([definition, final])
+  expect(snapshot.quarantined).toMatchObject([
+    { reason: 'lecture', fragment: definition, rawText: definition },
+    { reason: 'lecture', fragment: continuation, rawText: final },
+  ])
+  call.stop()
+})
+
 it('preserves overlapping partials and orders late finals by onset across channels', async () => {
   const call = harness()
   await call.start({ caller: stream, agent: stream })
