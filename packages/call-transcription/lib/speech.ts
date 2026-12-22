@@ -97,7 +97,12 @@ export function sentences(raw: string) {
     .map(repair)
 }
 
-type Sentence = { text: string; speaker?: string }
+type Sentence = {
+  readonly text: string
+  readonly speaker?: string
+  boilerplateCheck?: { next: string; reason?: Reason }
+  definitionCheck?: { next: string; inLecture: boolean; matches: boolean }
+}
 
 function nextText(items: Sentence[], index: number) {
   const next = items[index + 1]
@@ -110,7 +115,10 @@ export function cleanSpeech<T extends Sentence>(
   continuing = false,
 ) {
   const candidates = items.filter((item, index) => {
-    const reason = boilerplate(item.text, nextText(items, index))
+    const next = nextText(items, index)
+    if (item.boilerplateCheck?.next !== next)
+      item.boilerplateCheck = { next, reason: boilerplate(item.text, next) }
+    const { reason } = item.boilerplateCheck
     if (reason) discard?.(item, reason)
     return !reason
   })
@@ -118,7 +126,17 @@ export function cleanSpeech<T extends Sentence>(
   const speech = candidates.filter((item, index) => {
     const inLecture =
       index === 0 ? continuing : !!lecture && lecture.speaker === item.speaker
-    if (isDefinition(item.text, nextText(candidates, index), inLecture)) {
+    const next = nextText(candidates, index)
+    if (
+      item.definitionCheck?.next !== next ||
+      item.definitionCheck.inLecture !== inLecture
+    )
+      item.definitionCheck = {
+        next,
+        inLecture,
+        matches: isDefinition(item.text, next, inLecture),
+      }
+    if (item.definitionCheck.matches) {
       lecture = item
       discard?.(item, 'lecture')
       return false

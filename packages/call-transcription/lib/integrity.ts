@@ -33,20 +33,20 @@ function freezeItems<T extends object>(items: T[]) {
   return items
 }
 
+const encoder = new TextEncoder()
+
 function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
-  records: readonly RawRecord[],
+  records: RawRecord[],
   quarantined: T[],
   formatted: string,
+  contentHash = bytesToHex(sha256(encoder.encode(JSON.stringify(records)))),
 ) {
-  const contentHash = bytesToHex(
-    sha256(new TextEncoder().encode(JSON.stringify(records))),
-  )
   const captureGaps: CaptureGap[] = []
   if (!formatted && records.some((record) => record.rawText.trim()))
     captureGaps.push({ reason: 'all-quarantined' })
   return {
     sourceVersion: Object.freeze({
-      records: freezeItems(records.map((record) => ({ ...record }))),
+      records: freezeItems(records),
       contentHash,
     }),
     quarantined: freezeItems(quarantined),
@@ -96,22 +96,32 @@ function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
   })
 }
 
-function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
-  const fragments = records.flatMap((record, index) => {
-    if (record.interrupted) {
-      quarantined.push({
-        ...record,
-        reason: 'interrupted',
-        fragment: record.rawText,
-      })
-      return []
-    }
-    return sentences(record.rawText).flatMap((text) => {
-      if (!silentStub(text, record.peakRms))
-        return [{ text, index, record, speaker: record.speaker }]
-      quarantined.push({ ...record, reason: 'silence', fragment: text })
-      return []
+function prepare(record: RawRecord) {
+  const fragments: Fragment[] = []
+  const rejected: Quarantine[] = []
+  if (record.interrupted)
+    rejected.push({
+      ...record,
+      reason: 'interrupted',
+      fragment: record.rawText,
     })
+  else
+    for (const text of sentences(record.rawText)) {
+      if (silentStub(text, record.peakRms))
+        rejected.push({ ...record, reason: 'silence', fragment: text })
+      else fragments.push({ text, index: 0, record, speaker: record.speaker })
+    }
+  return { fragments, rejected }
+}
+
+function filterTurns(
+  records: ReturnType<typeof prepare>[],
+  quarantined: Quarantine[],
+) {
+  const fragments = records.flatMap(({ fragments, rejected }, index) => {
+    for (const item of rejected) quarantined.push(item)
+    for (const fragment of fragments) fragment.index = index
+    return fragments
   })
   const discard = ({ record, text }: Fragment, reason: Reason) =>
     quarantined.push({ ...record, reason, fragment: text })
@@ -137,30 +147,68 @@ function formatSpeech(text: string, speaker?: Speaker) {
   return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
 }
 
-export function project(records: readonly RawTurn[]) {
-  const ordered = [...records].sort((a, b) => a.timestamp - b.timestamp)
-  const quarantined: Quarantine[] = []
-  const turns: TranscriptItem[] = []
-  const { lines, lecture } = filterTurns(ordered, quarantined)
-  ordered.forEach(({ id, timestamp, speaker }, index) => {
-    const text = lines[index]
-    if (text) turns.push({ id, timestamp, speaker, text, isFinal: true })
-  })
-  const formatted = turns
-    .map((turn) => formatSpeech(turn.text, turn.speaker))
-    .join('\n')
-  return {
-    snapshot: {
+export function createProjection() {
+  const records: RawTurn[] = []
+  const prepared: ReturnType<typeof prepare>[] = []
+  const visible = new Map<RawTurn, TranscriptItem>()
+  const prefixes = [sha256.create().update(encoder.encode('['))]
+  let lecture: RawRecord | undefined
+
+  function snapshot(offset: number) {
+    prefixes.length = offset + 1
+    for (let i = offset; i < records.length; i++) {
+      const json = (i ? ',' : '') + JSON.stringify(records[i])
+      prefixes.push(prefixes[i].clone().update(encoder.encode(json)))
+    }
+    const digest = prefixes[records.length]
+      .clone()
+      .update(encoder.encode(']'))
+      .digest()
+    const quarantined: Quarantine[] = []
+    const filtered = filterTurns(prepared, quarantined)
+    lecture = filtered.lecture
+    const turns: TranscriptItem[] = []
+    filtered.lines.forEach((text, index) => {
+      if (!text) return
+      const record = records[index]
+      let turn = visible.get(record)
+      if (turn?.text !== text) {
+        const { id, timestamp, speaker } = record
+        turn = { id, timestamp, speaker, text, isFinal: true }
+        visible.set(record, turn)
+      }
+      turns.push(turn)
+    })
+    const formatted = turns
+      .map((turn) => formatSpeech(turn.text, turn.speaker))
+      .join('\n')
+    return {
       turns: freezeItems(turns),
       formatted,
       extractionReady: formatted.length > 50,
-      ...evidence(ordered, quarantined, formatted),
+      ...evidence([...records], quarantined, formatted, bytesToHex(digest)),
+    }
+  }
+
+  return {
+    initial: snapshot(0),
+    append(turn: RawTurn) {
+      const record = Object.freeze({ ...turn })
+      const offset =
+        records.findLastIndex((item) => item.timestamp <= turn.timestamp) + 1
+      records.splice(offset, 0, record)
+      prepared.splice(offset, 0, prepare(record))
+      return snapshot(offset)
     },
-    partialText: (raw: string, speaker: Speaker, timestamp: number) =>
-      partialText(
-        raw,
-        lecture?.speaker === speaker && lecture.timestamp <= timestamp,
-      ),
+    partialText(raw: string, speaker: Speaker, timestamp: number) {
+      const end =
+        records.findLastIndex((item) => item.timestamp <= timestamp) + 1
+      const context =
+        end === records.length
+          ? lecture
+          : filterTurns(prepared.slice(0, end), []).lecture
+      return partialText(raw, context?.speaker === speaker)
+    },
   }
 }
 
@@ -179,7 +227,7 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
       rawText: line.slice(label?.[0].length ?? 0),
     }
   })
-  return filterTurns(lines, quarantined)
+  return filterTurns(lines.map(prepare), quarantined)
     .lines.map(
       (text, index) => text && formatSpeech(text, lines[index].speaker),
     )

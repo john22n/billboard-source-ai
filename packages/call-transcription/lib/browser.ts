@@ -1,6 +1,6 @@
 import type { TranscriptItem } from '@/types/sales-call'
 import { liveSession } from './config'
-import { project, type CaptureGap, type RawTurn } from './integrity'
+import { createProjection, type CaptureGap, type RawTurn } from './integrity'
 import { connectRealtime, monitorEnergy } from './browser-transport'
 import { trackTurns } from './browser-turns'
 
@@ -17,26 +17,32 @@ export function createLiveCallTranscription({
 }: Options = {}) {
   const listeners = new Set<() => void>()
   const channels = new Set<AbortController>()
-  const partials = new Map<string, TranscriptItem>()
-  const records: RawTurn[] = []
+  const partials = new Map<string, RawTurn>()
   const gaps: CaptureGap[] = []
-  let projection = project(records)
+  let projection = createProjection()
+  let finalized = projection.initial
   let generation = 0
   let status = ''
 
   function snapshot() {
-    const visible = [...partials.values()].sort(
-      (a, b) => a.timestamp - b.timestamp,
-    )
+    const visible: TranscriptItem[] = []
+    for (const { id, rawText, speaker, timestamp } of partials.values()) {
+      const text = projection.partialText(rawText, speaker, timestamp)
+      if (text.trim())
+        visible.push(
+          Object.freeze({ id, text, speaker, timestamp, isFinal: false }),
+        )
+    }
+    visible.sort((a, b) => a.timestamp - b.timestamp)
     const interim = visible.at(-1)
     Object.freeze(visible)
     return Object.freeze({
-      ...projection.snapshot,
+      ...finalized,
       status,
       partials: visible,
       interimText: interim?.text ?? '',
       interimSpeaker: interim?.speaker ?? null,
-      captureGaps: Object.freeze([...gaps, ...projection.snapshot.captureGaps]),
+      captureGaps: Object.freeze([...gaps, ...finalized.captureGaps]),
     })
   }
   let state = snapshot()
@@ -51,13 +57,13 @@ export function createLiveCallTranscription({
     publish()
   }
   function appendTurn(turn: RawTurn) {
-    records.push({ ...turn })
-    projection = project(records)
+    finalized = projection.append(turn)
     publish()
   }
   function clear() {
-    records.length = gaps.length = 0
-    projection = project(records)
+    gaps.length = 0
+    projection = createProjection()
+    finalized = projection.initial
     partials.clear()
     publish()
   }
@@ -119,18 +125,7 @@ export function createLiveCallTranscription({
             rawText,
             interrupted: state === 'interrupted',
           })
-        const text = projection.partialText(rawText, speaker, window.timestamp)
-        if (text.trim())
-          partials.set(
-            id,
-            Object.freeze({
-              id,
-              speaker,
-              text,
-              timestamp: window.timestamp,
-              isFinal: false,
-            }),
-          )
+        partials.set(id, { id, speaker, timestamp: window.timestamp, rawText })
         publish()
       },
     })
