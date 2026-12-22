@@ -125,14 +125,14 @@ function filterTurns(
   })
   const discard = ({ record, text }: Fragment, reason: Reason) =>
     quarantined.push({ ...record, reason, fragment: text })
-  let { speech, lecture } = cleanSpeech<Fragment>(fragments, discard)
+  let speech = fragments
+  let lecture: Fragment | undefined
   while (speech.length) {
-    const remaining = removeRepetitions(speech, quarantined)
-    if (remaining.length === speech.length) break
-    const cleaned = cleanSpeech(remaining, discard)
-    speech = cleaned.speech
+    const previousLength = speech.length
+    const cleaned = cleanSpeech(speech, discard)
     lecture ??= cleaned.lecture
-    if (speech.length === remaining.length) break
+    speech = removeRepetitions(cleaned.speech, quarantined)
+    if (speech.length === previousLength) break
   }
   const kept = records.map((): string[] => [])
   for (const { text, index } of speech) kept[index].push(text)

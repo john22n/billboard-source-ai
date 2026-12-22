@@ -191,6 +191,14 @@ it.each([
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it('drops dense vocabulary lists with filler but keeps conversational offers', () => {
+  const list =
+    'Billboard Source, Nutshell, bulletin, poster, digital billboard, LED, and more.'
+  const offer =
+    'We offer bulletins, posters, digital billboards, LED, and more.'
+  expect(sanitizeCallTranscript(`${list} ${offer}`)).toBe(offer)
+})
+
 it('stabilizes newly adjacent lecture fragments before publishing the transcript', () => {
   const input = [
     'Sales Rep: Posters are printed advertisements.',
