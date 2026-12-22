@@ -73,7 +73,8 @@ it('records an interrupted turn as a gap and stops sending after hangup', async 
   const call = harness()
   await call.start({ caller: stream })
   call.sample(0.15, 500)
-  call.emit(0, delta, 'incomplete', 'My number is')
+  call.emit(0, delta, 'incomplete', ' My number')
+  call.emit(0, delta, 'incomplete', ' is ')
   call.stop()
   call.sample(0, 20000)
   expect(call.send).toHaveBeenCalledTimes(1)
@@ -83,6 +84,31 @@ it('records an interrupted turn as a gap and stops sending after hangup', async 
   })
   expect(call.getSnapshot().partials).toEqual([])
   expect(call.getSnapshot().formatted).toBe('')
+  expect(call.getSnapshot()).toMatchObject({
+    turns: [],
+    sourceVersion: { records: [{ rawText: ' My number is ' }] },
+    quarantined: [{ reason: 'interrupted', fragment: ' My number is ' }],
+  })
+})
+
+it('hides complete assistant replies and glossaries but streams the unfinished suffix verbatim', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(
+    0,
+    delta,
+    'one',
+    'Sure! What do you need help with regarding billboard advertising sales?',
+  )
+  expect(call.getSnapshot().partials).toEqual([])
+  call.emit(
+    0,
+    delta,
+    'one',
+    ' Billboard Source, Nutshell, bulletin, poster, LED. I need  bill board sour ',
+  )
+  expect(call.getSnapshot().interimText).toBe('I need  bill board sour ')
+  call.stop()
 })
 
 it('preserves overlapping partials and orders late finals by onset across channels', async () => {

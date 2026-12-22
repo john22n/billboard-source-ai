@@ -84,6 +84,32 @@ it('preserves answers to questions and removes phantom runs even across quaranti
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it('quarantines mid-recording stubs without dropping opening greetings or answers', async () => {
+  const raw =
+    'Billboard Source. I work at Mazda. Billboard Source. Billboard Source. Call me tomorrow. Who did you call? Billboard Source. Billboard Source.'
+  const clean =
+    'Billboard Source. I work at Mazda. Call me tomorrow. Who did you call? Billboard Source. Billboard Source.'
+  const recording = await transcribeRecordedCall(
+    new File([], 'call.wav'),
+    async () => ({ text: raw }),
+  )
+  expect(recording.text).toBe(clean)
+  expect(recording.sourceVersion.records[0].rawText).toBe(raw)
+  expect(recording.quarantined.map((item) => item.reason)).toEqual([
+    'repetition',
+    'repetition',
+  ])
+  expect(sanitizeCallTranscript(raw)).toBe(clean)
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
+it.each([
+  'Posters are available. They are cheaper.',
+  'Billboard Source offers various advertising options, including posters near my dealership.',
+])('preserves conversational availability and offer details: %s', (speech) => {
+  expect(sanitizeCallTranscript(speech)).toBe(speech)
+})
+
 it('isolates technical repairs from ordinary words in adjacent sentences', () => {
   const speech =
     'We sell billboards. Try vision therapy. In a nut shell, we use a CRM.'
