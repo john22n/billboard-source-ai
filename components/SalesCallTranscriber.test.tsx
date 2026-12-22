@@ -133,6 +133,7 @@ vi.mock('@/components/ui/sidebar', () => ({
 }))
 
 import SalesCallTranscriber from './SalesCallTranscriber'
+import { PricingPanel } from './sales-call/PricingPanel'
 import { NavMain } from './nav-main'
 import { NavDocuments } from './nav-documents'
 import { useDashboardStore } from '@/stores/dashboardStore'
@@ -265,6 +266,36 @@ it.each([1, 3])(
     }
   },
 )
+
+it('requests pricing once, 300 ms after the last market edit', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ context: '' }))
+  vi.stubGlobal('fetch', fetcher)
+  const store = useFormStore.getState()
+  store.reset()
+  const root = createRoot(document.createElement('div'))
+  try {
+    act(() => root.render(<PricingPanel />))
+    act(() => store.updateFromAI({ targetCity: 'Denver', state: 'CO' }))
+    vi.advanceTimersByTime(200)
+    act(() => store.updateMarketField(0, 'targetCity', 'Boulder'))
+    vi.advanceTimersByTime(299)
+    expect(fetcher).not.toHaveBeenCalled()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({
+      inquiry: { city: 'Boulder', state: 'CO' },
+    })
+  } finally {
+    act(() => root.unmount())
+    store.reset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('keeps each price receipt and campaign with its draft after reordering', () => {
   const quote = (city: string, range: string) =>
