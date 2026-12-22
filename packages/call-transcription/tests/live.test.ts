@@ -149,6 +149,32 @@ it('does not apply a rejected silent window to the next greeting without an even
   call.stop()
 })
 
+it('preserves a requested company name, format question and commercial offer through server cleanup', () => {
+  const call = createLiveCallTranscription()
+  const dialogue = [
+    'Please repeat the company name.',
+    'Billboard Source',
+    'Billboard Source',
+    'Bulletins, posters, digital billboards and LED?',
+    'Posters are a cheaper option. They include installation.',
+  ]
+  dialogue.forEach((rawText, timestamp) =>
+    call.appendTurn({
+      id: String(timestamp),
+      timestamp,
+      speaker: timestamp === 0 ? 'caller' : 'agent',
+      rawText,
+      peakRms: 0.12,
+    }),
+  )
+  const expected = dialogue
+    .map((text, i) => `${i === 0 ? 'Caller' : 'Sales Rep'}: ${text}`)
+    .join('\n')
+  expect.soft(call.getSnapshot().formatted).toBe(expected)
+  expect.soft(sanitizeCallTranscript(expected)).toBe(expected)
+  expect(sanitizeCallTranscript(call.getSnapshot().formatted)).toBe(expected)
+})
+
 it('keeps partial evidence until a well-formed completion arrives', async () => {
   const call = harness()
   await call.start({ caller: stream })
