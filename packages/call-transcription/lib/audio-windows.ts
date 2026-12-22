@@ -53,6 +53,10 @@ export function trackAudioWindows(
     const elapsed = Date.now() - windowStartedAt
     const paused = lastVoiceAt !== undefined && Date.now() - lastVoiceAt >= 600
     if (!paused && elapsed < (missingSamples ? 4000 : 15000)) return
+    commitWindow()
+  }
+
+  function commitWindow() {
     const eventId = `commit-${++sequence}`
     pending.set(eventId, current())
     reset()
@@ -92,6 +96,9 @@ export function trackAudioWindows(
 
   return {
     tick,
+    flush() {
+      if (lastVoiceAt !== undefined || missingSamples) commitWindow()
+    },
     reject,
     acknowledge,
     complete,
@@ -100,10 +107,12 @@ export function trackAudioWindows(
       speechStartedAt = Date.now()
     },
     partial(id: string) {
-      const window = acknowledged.get(id)
+      const window = acknowledged.get(id) ?? pending.values().next().value
       if (window) return window
-      speechStartedAt ??= Date.now()
-      return current()
+      const timing = current()
+      acknowledged.set(id, timing)
+      reset()
+      return timing
     },
     hasUnfinishedAudio: () =>
       speechStartedAt !== undefined ||

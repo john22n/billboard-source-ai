@@ -3,6 +3,7 @@ import type { liveSession } from './config'
 
 type Channel = {
   signal: AbortSignal
+  captureSignal: AbortSignal
   stream: MediaStream
   track: MediaStreamTrack
   receive: (event: unknown) => void
@@ -27,6 +28,7 @@ export async function connectRealtime({
   stream,
   track,
   signal,
+  captureSignal,
   receive,
   disconnected,
 }: Channel) {
@@ -35,11 +37,16 @@ export async function connectRealtime({
   const { value, logId, model } = await token.json()
   signal.throwIfAborted()
   if (!value) throw new Error('Missing transcription token')
-  const pc = new RTCPeerConnection()
-  signal.addEventListener('abort', () => pc.close(), { once: true })
-  pc.addTrack(track, stream)
-  const dc = pc.createDataChannel('oai-events')
-  dc.onmessage = ({ data }) => {
+  const peerConnection = new RTCPeerConnection()
+  signal.addEventListener('abort', () => peerConnection.close(), { once: true })
+  const sender = peerConnection.addTrack(track, stream)
+  captureSignal.addEventListener(
+    'abort',
+    () => peerConnection.removeTrack(sender),
+    { once: true },
+  )
+  const dataChannel = peerConnection.createDataChannel('oai-events')
+  dataChannel.onmessage = ({ data }) => {
     let message: unknown
     try {
       message = JSON.parse(data)
@@ -48,13 +55,13 @@ export async function connectRealtime({
     }
     receive(message)
   }
-  dc.onclose = disconnected
-  dc.onerror = disconnected
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed') disconnected()
+  dataChannel.onclose = disconnected
+  dataChannel.onerror = disconnected
+  peerConnection.onconnectionstatechange = () => {
+    if (peerConnection.connectionState === 'failed') disconnected()
   }
-  const offer = await pc.createOffer()
-  await pc.setLocalDescription(offer)
+  const offer = await peerConnection.createOffer()
+  await peerConnection.setLocalDescription(offer)
   const response = await fetch('https://api.openai.com/v1/realtime/calls', {
     signal,
     method: 'POST',
@@ -65,21 +72,24 @@ export async function connectRealtime({
     },
   })
   if (!response.ok) throw new Error('Transcription negotiation failed')
-  await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() })
+  await peerConnection.setRemoteDescription({
+    type: 'answer',
+    sdp: await response.text(),
+  })
   signal.throwIfAborted()
   if (typeof logId === 'number') {
     const startedAt = Date.now()
     const billedModel =
       typeof model === 'string' ? model : aiModels.transcription
-    signal.addEventListener(
+    captureSignal.addEventListener(
       'abort',
       () => logCost(logId, billedModel, startedAt),
       { once: true },
     )
   }
-  if (dc.readyState !== 'open')
+  if (dataChannel.readyState !== 'open')
     await new Promise<void>((resolve, reject) => {
-      dc.onopen = () => resolve()
+      dataChannel.onopen = () => resolve()
       signal.addEventListener('abort', () => reject(signal.reason), {
         once: true,
       })
@@ -88,7 +98,7 @@ export async function connectRealtime({
     event:
       | { type: 'session.update'; session: typeof liveSession }
       | { type: 'input_audio_buffer.commit'; event_id: string },
-  ) => dc.send(JSON.stringify(event))
+  ) => dataChannel.send(JSON.stringify(event))
 }
 
 export function monitorEnergy(

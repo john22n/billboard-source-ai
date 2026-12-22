@@ -187,12 +187,25 @@ it('keeps partial evidence until a well-formed completion arrives', async () => 
   call.stop()
 })
 
+it('keeps measuring an unacknowledged turn after the first partial', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0, 120)
+  call.emit(0, delta, 'one', 'Bill')
+  call.sample(0.12, 160)
+  call.emit(0, completed, 'one', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(1)
+})
+
 it('commits the last words on hangup and closes on the final without waiting for a pause', async () => {
   const call = harness()
   await call.start({ caller: stream, agent: stream })
   call.sample(0.12, 320)
   call.stop()
   call.stop()
+  expect(call.channels[0].captureSignal.aborted).toBe(true)
   expect(call.send.mock.calls.map(([event]) => event.type)).toEqual([
     'session.update',
     'session.update',

@@ -13,7 +13,7 @@ export function useOpenAITranscription({
     controller.getSnapshot,
     controller.getSnapshot,
   )
-  useEffect(() => controller.stop, [controller])
+  useEffect(() => controller.cancel, [controller])
   useEffect(() => {
     if (snapshot.status) onStatusChange?.(snapshot.status)
   }, [snapshot.status, onStatusChange])

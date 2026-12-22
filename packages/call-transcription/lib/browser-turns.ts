@@ -33,16 +33,18 @@ const realtimeEvent = z.discriminatedUnion('type', [
   }),
 ])
 
+type TurnUpdate = {
+  id: string
+  window: AudioWindow
+  rawText: string
+  state: 'partial' | 'final' | 'interrupted'
+}
+
 type Options = {
   sample: () => number | undefined
   commit: (eventId: string) => void
   gap: (reason: CaptureGap['reason']) => void
-  update: (
-    id: string,
-    window: AudioWindow,
-    text: string,
-    state: 'partial' | 'final' | 'interrupted',
-  ) => void
+  update: (turn: TurnUpdate) => void
 }
 
 export function trackTurns({ sample, commit, gap, update }: Options) {
@@ -54,19 +56,20 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
 
   function complete(id: string, transcript?: string) {
     completed.add(id)
-    update(
-      id,
-      audio.complete(id),
-      transcript ?? deltas.get(id) ?? '',
-      transcript === undefined ? 'interrupted' : 'final',
-    )
+    const rawText = transcript ?? deltas.get(id) ?? ''
     deltas.delete(id)
+    update({
+      id,
+      window: audio.complete(id),
+      rawText,
+      state: transcript === undefined ? 'interrupted' : 'final',
+    })
   }
 
   function partial(id: string, delta: string) {
     const text = (deltas.get(id) ?? '') + delta
     deltas.set(id, text)
-    update(id, audio.partial(id), text, 'partial')
+    update({ id, window: audio.partial(id), rawText: text, state: 'partial' })
   }
 
   function receive(message: unknown) {
@@ -94,11 +97,17 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
   }
 
   function finish() {
-    for (const [id, text] of deltas) {
-      update(id, audio.partial(id), text, 'interrupted')
+    for (const [id, rawText] of deltas) {
+      update({ id, window: audio.partial(id), rawText, state: 'interrupted' })
     }
     if (deltas.size || audio.hasUnfinishedAudio()) gap('turn-interrupted')
   }
 
-  return { tick: audio.tick, receive, finish }
+  return {
+    tick: audio.tick,
+    receive,
+    finish,
+    flush: audio.flush,
+    pending: audio.hasUnfinishedAudio,
+  }
 }
