@@ -4,8 +4,9 @@ import { expect, it, vi } from 'vitest'
 import { verifyMarketReceipt } from '@/lib/market-receipt'
 import { POST } from './route'
 
-const { session, row } = vi.hoisted(() => ({
+const { session, row, embed } = vi.hoisted(() => ({
   session: { userId: 'rep', sessionStartedAt: 42 },
+  embed: vi.fn(async () => ({ usage: {}, data: [{ embedding: [1] }] })),
   row: {
     id: 18,
     city: 'Dallas',
@@ -40,34 +41,62 @@ vi.mock('ai', () => ({
 }))
 vi.mock('openai', () => ({
   default: class {
-    embeddings = {
-      create: async () => ({ usage: {}, data: [{ embedding: [1] }] }),
-    }
+    embeddings = { create: embed }
   },
 }))
 
-const inquiry = { id: crypto.randomUUID(), city: '', state: '', area: 'DFW' }
-async function lookup() {
-  const response = await POST(
+const inquiry = {
+  id: crypto.randomUUID(),
+  city: 'Dallas',
+  state: 'TX',
+  area: 'DFW',
+}
+function request(body: unknown) {
+  return POST(
     new NextRequest('https://example.org/api/billboard-pricing', {
       method: 'POST',
-      body: JSON.stringify({
-        inquiry,
-        transcript:
-          'The customer is interested in billboard advertising in DFW.',
-      }),
+      body: JSON.stringify(body),
     }),
   )
+}
+
+async function lookup(target = inquiry) {
+  const response = await request({ inquiry: target })
   expect(response.status).toBe(200)
   return response.json()
 }
 
+it('rejects transcript-only and incomplete requests before calling OpenAI', async () => {
+  vi.clearAllMocks()
+  for (const body of [
+    { transcript: '###' },
+    { transcript: 'I need a billboard in Dallas, TX.' },
+    { inquiry: { ...inquiry, state: '', area: ' ' } },
+    null,
+  ]) {
+    expect((await request(body)).status).toBe(400)
+  }
+  expect(generateText).not.toHaveBeenCalled()
+  expect(embed).not.toHaveBeenCalled()
+})
+
+it('embeds the form location directly, preferring city and state over area', async () => {
+  vi.clearAllMocks()
+  const result = await lookup({ ...inquiry, city: ' Austin ', state: ' tx ' })
+  expect(result.extractedLocation).toBe('Austin, TX')
+  const area = { ...inquiry, city: '', state: '' }
+  const { pricing, receipt } = await lookup(area)
+  expect(pricing).toMatchObject({ target: 'DFW', matchPrecision: 'broader' })
+  expect(await verifyMarketReceipt(session, area, receipt)).toEqual(pricing)
+  expect(embed.mock.calls).toMatchObject([
+    [{ input: 'Austin, TX', dimensions: 512 }],
+    [{ input: 'DFW', dimensions: 512 }],
+  ])
+  expect(generateText).not.toHaveBeenCalled()
+})
+
 it('binds displayed tiers to this inquiry and session, independent of later catalog edits', async () => {
   const { pricing, receipt } = await lookup()
-  expect(vi.mocked(generateText).mock.calls[0][0]).toMatchObject({
-    model: { modelId: 'gpt-6-luna' },
-    providerOptions: { openai: { reasoningEffort: 'none' } },
-  })
   expect(pricing).toMatchObject({
     locationId: 18,
     target: 'Dallas, TX',
