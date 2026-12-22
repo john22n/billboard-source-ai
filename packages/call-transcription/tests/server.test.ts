@@ -191,6 +191,18 @@ it.each([
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it('stabilizes newly adjacent lecture fragments before publishing the transcript', () => {
+  const input = [
+    'Sales Rep: Posters are printed advertisements.',
+    'Caller: Out-of-home (OOH) advertising refers to advertising outside the home.',
+    'Sales Rep: They include billboards.',
+    'Caller: Please send me pricing.',
+  ].join('\n')
+  const clean = sanitizeCallTranscript(input)
+  expect(clean).toBe('Caller: Please send me pricing.')
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
 it('keeps price comparisons intact across repeated sanitization', () => {
   const clean = sanitizeCallTranscript(
     'Posters are printed advertisements. ... They are cheaper.',
