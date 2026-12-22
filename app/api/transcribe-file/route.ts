@@ -3,7 +3,11 @@ import { generateText, Output } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
-import { logOpenAIDurationUsage, logOpenAITokenUsage } from '@/lib/dal'
+import {
+  createPendingLog,
+  logOpenAIDurationUsage,
+  logOpenAITokenUsage,
+} from '@/lib/dal'
 import {
   configErrorResponseBody,
   isMissingConfig,
@@ -112,7 +116,13 @@ export async function POST(req: NextRequest) {
     const transcription = await transcribeRecordedCall(file)
 
     const transcript = transcription.text
-    if (transcription.durationSeconds !== undefined)
+    if (transcription.durationSeconds === undefined)
+      await createPendingLog(
+        session.userId,
+        'transcribe-file:audio',
+        aiModels.fileTranscription,
+      )
+    else
       await logOpenAIDurationUsage({
         userId: session.userId,
         model: aiModels.fileTranscription,
