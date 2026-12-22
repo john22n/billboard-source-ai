@@ -104,6 +104,33 @@ it('discards only the rejected audio window before matching later acknowledgemen
   call.stop()
 })
 
+it('quarantines each silent stub without losing real clauses or audible greetings', () => {
+  const call = createLiveCallTranscription()
+  const greeting = 'Billboard Source. Billboard Source.'
+  const turns = [
+    { id: '1', timestamp: 1, peakRms: 0.2, rawText: greeting },
+    { id: '2', timestamp: 2, peakRms: 0, rawText: greeting },
+    {
+      id: '3',
+      timestamp: 3,
+      peakRms: 0,
+      rawText: 'Thank you. I work at Mazda. Bye.',
+    },
+  ]
+  for (const turn of turns) call.appendTurn({ ...turn, speaker: 'caller' })
+  const snapshot = call.getSnapshot()
+  expect(snapshot.formatted).toBe(
+    `Caller: ${greeting}\nCaller: I work at Mazda.`,
+  )
+  expect(snapshot.quarantined).toMatchObject([
+    { id: '2', reason: 'silence', fragment: 'Billboard Source.' },
+    { id: '2', reason: 'silence', fragment: 'Billboard Source.' },
+    { id: '3', reason: 'silence', fragment: 'Thank you.' },
+    { id: '3', reason: 'silence', fragment: 'Bye.' },
+  ])
+  expect(snapshot.sourceVersion.records).toMatchObject(turns)
+})
+
 it('does not apply a rejected silent window to the next greeting without an event id', async () => {
   const call = harness()
   await call.start({ caller: stream })
