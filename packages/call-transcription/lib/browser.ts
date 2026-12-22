@@ -106,9 +106,9 @@ export function createLiveCallTranscription({
     const turns = trackTurns({
       sample,
       gap: (reason) => gap(speaker, reason),
-      commit: () => {
+      commit: (eventId) => {
         try {
-          send({ type: 'input_audio_buffer.commit' })
+          send({ type: 'input_audio_buffer.commit', event_id: eventId })
         } catch {
           disconnected()
         }

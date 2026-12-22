@@ -103,6 +103,14 @@ it('quarantines mid-recording stubs without dropping opening greetings or answer
   expect(sanitizeCallTranscript(clean)).toBe(clean)
 })
 
+it('keeps price comparisons intact across repeated sanitization', () => {
+  const clean = sanitizeCallTranscript(
+    'Posters are printed advertisements. ... They are cheaper.',
+  )
+  expect(clean).toBe('Posters are printed advertisements. They are cheaper.')
+  expect(sanitizeCallTranscript(clean)).toBe(clean)
+})
+
 it.each([
   'Posters are available. They are cheaper.',
   'Billboard Source offers various advertising options, including posters near my dealership.',

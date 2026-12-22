@@ -118,11 +118,13 @@ export function partialText(raw: string) {
   const sentences = chunks.map((chunk) =>
     /[.!?]$/.test(chunk.trim()) ? chunk.trim() : '',
   )
+  let lecture = false
   return chunks
     .filter((_, index) => {
       if (!sentences[index]) return true
-      const reason = classify(sentences, index, false)
-      return reason !== 'assistant' && reason !== 'glossary'
+      const reason = classify(sentences, index, lecture)
+      lecture = reason === 'lecture'
+      return !reason
     })
     .join('')
 }

@@ -1,7 +1,9 @@
-import { liveSession } from './config'
+import { aiModels } from '@/lib/ai-models'
+import type { liveSession } from './config'
 
 export type RealtimeEvent = {
   type: string
+  error?: { event_id?: string; code?: string }
   item_id?: string
   transcript?: string
   delta?: string
@@ -76,9 +78,7 @@ export async function connectRealtime({
   if (typeof logId === 'number') {
     const startedAt = Date.now()
     const billedModel =
-      typeof model === 'string'
-        ? model
-        : liveSession.audio.input.transcription.model
+      typeof model === 'string' ? model : aiModels.transcription
     signal.addEventListener(
       'abort',
       () => logCost(logId, billedModel, startedAt),
@@ -92,8 +92,11 @@ export async function connectRealtime({
         once: true,
       })
     })
-  return (event: { type: string; session?: typeof liveSession }) =>
-    dc.send(JSON.stringify(event))
+  return (
+    event:
+      | { type: 'session.update'; session: typeof liveSession }
+      | { type: 'input_audio_buffer.commit'; event_id: string },
+  ) => dc.send(JSON.stringify(event))
 }
 
 export function monitorEnergy(
