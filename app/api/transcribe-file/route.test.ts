@@ -27,6 +27,17 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+function uploadCall() {
+  const body = new FormData()
+  body.append('file', new File(['audio'], 'call.wav', { type: 'audio/wav' }))
+  return POST(
+    new NextRequest('https://app.example/api/transcribe-file', {
+      method: 'POST',
+      body,
+    }),
+  )
+}
+
 it('keeps unpriced audio usage pending when only token counts arrive', async () => {
   vi.stubGlobal('fetch', async () =>
     Response.json({
@@ -34,14 +45,7 @@ it('keeps unpriced audio usage pending when only token counts arrive', async () 
       usage: { type: 'tokens', total_tokens: 44 },
     }),
   )
-  const body = new FormData()
-  body.append('file', new File(['audio'], 'call.wav', { type: 'audio/wav' }))
-  const response = await POST(
-    new NextRequest('https://app.example/api/transcribe-file', {
-      method: 'POST',
-      body,
-    }),
-  )
+  const response = await uploadCall()
   expect(await response.json()).toMatchObject({
     text: 'I work at Mazda.',
     analysis: { summary: 'Mazda' },
@@ -65,14 +69,7 @@ it('uploads native keyword arrays and analyzes only spoken text without Whisper 
       usage: { type: 'duration', seconds: 31 },
     })
   })
-  const body = new FormData()
-  body.append('file', new File(['audio'], 'call.wav', { type: 'audio/wav' }))
-  const response = await POST(
-    new NextRequest('https://app.example/api/transcribe-file', {
-      method: 'POST',
-      body,
-    }),
-  )
+  const response = await uploadCall()
   expect(await response.json()).toMatchObject({
     text: 'I work at Mazda.',
     segments: [],

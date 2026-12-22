@@ -16,7 +16,10 @@ export function createLiveCallTranscription({
   monitor = monitorEnergy,
 }: Options = {}) {
   const listeners = new Set<() => void>()
-  const channels = new Map<AbortController, () => void>()
+  const channels = new Map<
+    AbortController,
+    { capture: AbortSignal; drain: () => void }
+  >()
   const partials = new Map<string, RawTurn>()
   const gaps: CaptureGap[] = []
   let projection = createProjection()
@@ -61,7 +64,9 @@ export function createLiveCallTranscription({
     publish()
   }
   function clear() {
-    if (!status) cancel()
+    for (const [channel, { capture }] of channels) {
+      if (capture.aborted) channel.abort()
+    }
     gaps.length = 0
     projection = createProjection()
     finalized = projection.initial
@@ -70,7 +75,7 @@ export function createLiveCallTranscription({
   }
   function stop() {
     generation++
-    channels.forEach((drain) => drain())
+    channels.forEach(({ drain }) => drain())
     status = ''
     publish()
   }
@@ -91,7 +96,8 @@ export function createLiveCallTranscription({
     const capture = new AbortController()
     const channelGeneration = generation
     const { signal } = channel
-    channels.set(channel, () => channel.abort())
+    const session = { capture: capture.signal, drain: () => channel.abort() }
+    channels.set(channel, session)
     signal.addEventListener(
       'abort',
       () => {
@@ -103,14 +109,15 @@ export function createLiveCallTranscription({
     function disconnected() {
       if (signal.aborted) return
       channel.abort()
-      if (!channels.size) status = 'Could not start transcription'
+      if (channelGeneration === generation && !channels.size)
+        status = 'Could not start transcription'
       gap(speaker, 'channel-failed')
     }
     const timeout = setTimeout(disconnected, 30000)
     signal.addEventListener('abort', () => clearTimeout(timeout), {
       once: true,
     })
-    track.addEventListener?.('ended', () => channels.get(channel)?.(), {
+    track.addEventListener?.('ended', () => session.drain(), {
       signal,
     })
     let sample: ReturnType<typeof monitor>
@@ -173,7 +180,7 @@ export function createLiveCallTranscription({
       if (signal.aborted) return
       clearTimeout(timeout)
       send({ type: 'session.update', session: liveSession })
-      channels.set(channel, drain)
+      session.drain = drain
       const timer = setInterval(turns.tick, 40)
       capture.signal.addEventListener('abort', () => clearInterval(timer), {
         once: true,

@@ -71,7 +71,7 @@ type Fragment = {
 }
 
 const nameRequest =
-  /\b(?:repeat|say|spell|confirm|tell me|give me)\b.*\b(?:name|company|again)\b/i
+  /\b(?:repeat|say|spell|confirm|tell me|give me)\b.{0,60}\b(?:name|company|again)\b/i
 
 function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
   let previousClause = ''
