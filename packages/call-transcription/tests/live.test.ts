@@ -62,9 +62,61 @@ it('uses native hints and commits a client-detected turn after a pause, not mid-
   call.sample(0, 1000)
   expect(call.send).toHaveBeenLastCalledWith({
     type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
   })
   call.emit(0, 'input_audio_buffer.committed', 'one')
   call.emit(0, completed, 'one', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  call.stop()
+})
+
+it('discards only the rejected audio window before matching later acknowledgements', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.1, 400)
+  call.sample(0, 600)
+  call.sample(0, 15000)
+  const rejected = call.send.mock.lastCall?.[0]
+  call.sample(0.2, 400)
+  call.sample(0, 600)
+  const rejection = {
+    type: 'error',
+    error: {
+      code: 'input_audio_buffer_commit_empty',
+      event_id: rejected.event_id,
+    },
+  }
+  call.channels[0].receive(rejection)
+  call.emit(0, 'input_audio_buffer.committed', 'first')
+  call.emit(0, 'input_audio_buffer.committed', 'last')
+  call.emit(0, completed, 'last', 'Billboard Source')
+  call.emit(0, completed, 'first', 'Hello.')
+  expect(call.getSnapshot().formatted).toBe(
+    'Caller: Hello.\nCaller: Billboard Source',
+  )
+  expect(
+    call.getSnapshot().sourceVersion.records.map((r) => r.peakRms),
+  ).toEqual([0.1, 0.2])
+  expect(call.getSnapshot().captureGaps).toContainEqual({
+    speaker: 'caller',
+    reason: 'realtime-error',
+  })
+  call.stop()
+})
+
+it('does not apply a rejected silent window to the next greeting without an event id', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0, 15000)
+  const rejection = {
+    type: 'error',
+    error: { code: 'input_audio_buffer_commit_empty' },
+  }
+  call.channels[0].receive(rejection)
+  call.sample(0.1, 400)
+  call.sample(0, 600)
+  call.emit(0, 'input_audio_buffer.committed', 'spoken')
+  call.emit(0, completed, 'spoken', 'Billboard Source')
   expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
   call.stop()
 })
@@ -108,6 +160,19 @@ it('hides complete assistant replies and glossaries but streams the unfinished s
     ' Billboard Source, Nutshell, bulletin, poster, LED. I need  bill board sour ',
   )
   expect(call.getSnapshot().interimText).toBe('I need  bill board sour ')
+  call.stop()
+})
+
+it('hides completed lecture sentences without editing an unfinished delta', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(
+    0,
+    delta,
+    'one',
+    'Yes. Out-of-home (OOH) advertising refers to advertising outside the home. It includes billboards. I want  to ',
+  )
+  expect(call.getSnapshot().interimText).toBe('Yes. I want  to ')
   call.stop()
 })
 
@@ -184,6 +249,7 @@ it('commits on a fallback timer without assuming silence when monitoring fails',
   call.sample(undefined, 4100)
   expect(call.send).toHaveBeenLastCalledWith({
     type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
   })
   call.emit(0, 'input_audio_buffer.committed', 'first')
   call.emit(0, completed, 'first', 'Billboard Source')
