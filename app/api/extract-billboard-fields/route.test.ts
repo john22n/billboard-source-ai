@@ -15,12 +15,14 @@ vi.mock('@ai-sdk/openai', () => ({ openai: vi.fn() }))
 afterEach(() => vi.unstubAllGlobals())
 
 it.each([
-  ['Billboard Source', 'BILLBOARD SOURCE.'],
-  ['Billboard Source LLC', 'Sales Rep at BILLBOARD-SOURCE'],
+  ['Billboard Source', 'BILLBOARD SOURCE.', null, null],
+  ['Billboard Source LLC', 'Sales Rep at BILLBOARD-SOURCE', null, null],
+  ['Denver Mazda', 'Media buyer', 'Denver Mazda', 'Media buyer'],
 ])(
-  'sends clean speech to the model and excludes seller %s from identity fields',
-  async (entityName, position) => {
+  'distinguishes the advertised business from the seller and agency caller: %s',
+  async (entityName, position, expectedAdvertiser, expectedPosition) => {
     const warnings = vi.fn()
+    const instructions = vi.fn()
     const requestOptions = vi.fn()
     const resume = Promise.withResolvers<void>()
     vi.stubGlobal('AI_SDK_LOG_WARNINGS', warnings)
@@ -32,8 +34,11 @@ it.each([
           temperature,
           prompt,
         }) => {
+          instructions(
+            prompt.find((message) => message.role === 'system')?.content,
+          )
           expect(JSON.stringify(prompt)).toContain(
-            'I work at Mazda. Call me tomorrow.',
+            'I am a media buyer at Alpine Agency advertising Denver Mazda. Call me tomorrow.',
           )
           expect(JSON.stringify(prompt)).not.toContain('###')
           requestOptions(providerOptions?.openai, temperature)
@@ -100,7 +105,7 @@ it.each([
         method: 'POST',
         body: JSON.stringify({
           transcript:
-            'Sales Rep: Thanks for calling Billboard Source.\nCaller: ###\nCaller: I work at Mazda. Billboard Source. Billboard Source. Call me tomorrow. Looking in Austin for three to six months. We advertise on radio.',
+            'Sales Rep: Thanks for calling Billboard Source.\nCaller: ###\nCaller: I am a media buyer at Alpine Agency advertising Denver Mazda. Billboard Source. Billboard Source. Call me tomorrow. Looking in Austin for three to six months. We advertise on radio.',
         }),
       }),
     )
@@ -120,12 +125,18 @@ it.each([
       json += chunk.value
     }
     expect(billboardLeadSchema.parse(JSON.parse(json))).toMatchObject({
-      entityName: null,
-      position: null,
+      entityName: expectedAdvertiser,
+      position: expectedPosition,
       targetCity: 'Austin',
       campaignLength: ['3 Mo', '6 Mo'],
       hasMediaExperience: 'Radio',
     })
+    expect(instructions).toHaveBeenCalledWith(
+      expect.stringMatching(/entityName[^.]*being advertised/i),
+    )
+    expect(instructions).toHaveBeenCalledWith(
+      expect.stringMatching(/agency|on behalf of/i),
+    )
     expect(openai).toHaveBeenCalledWith('gpt-6-luna')
     expect(requestOptions).toHaveBeenCalledWith(
       { reasoningEffort: 'none' },

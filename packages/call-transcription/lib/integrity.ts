@@ -66,6 +66,36 @@ function silentStub(text: string, peakRms?: number) {
   )
 }
 
+type Fragment = {
+  text: string
+  index: number
+  record: RawRecord
+  speaker?: Speaker
+}
+
+function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
+  let previousClause = ''
+  return speech.filter(({ text, record }, position) => {
+    if (!bareBrand.test(text)) {
+      previousClause = text
+      return true
+    }
+    const repeat = (offset: number) =>
+      speech[position + offset]?.speaker === record.speaker &&
+      bareBrand.test(speech[position + offset]?.text ?? '')
+    if (
+      record.peakRms === undefined &&
+      previousClause &&
+      !previousClause.endsWith('?') &&
+      (repeat(-1) || repeat(1))
+    ) {
+      quarantined.push({ ...record, reason: 'repetition', fragment: text })
+      return false
+    }
+    return true
+  })
+}
+
 function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
   const fragments = records.flatMap((record, index) => {
     if (record.interrupted) {
@@ -83,30 +113,19 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
       return []
     })
   })
-  const { speech, lecture } = cleanSpeech(
-    fragments,
-    ({ record, text }, reason) =>
-      quarantined.push({ ...record, reason, fragment: text }),
-  )
-  let previousClause = ''
+  const discard = ({ record, text }: Fragment, reason: Reason) =>
+    quarantined.push({ ...record, reason, fragment: text })
+  let { speech, lecture } = cleanSpeech<Fragment>(fragments, discard)
+  while (speech.length) {
+    const remaining = removeRepetitions(speech, quarantined)
+    if (remaining.length === speech.length) break
+    const cleaned = cleanSpeech(remaining, discard)
+    speech = cleaned.speech
+    lecture ??= cleaned.lecture
+    if (speech.length === remaining.length) break
+  }
   const kept = records.map((): string[] => [])
-  speech.forEach(({ text, index, record }, position) => {
-    const repeat = (offset: number) =>
-      speech[position + offset]?.record.speaker === record.speaker &&
-      bareBrand.test(speech[position + offset]?.text ?? '')
-    if (
-      bareBrand.test(text) &&
-      record.peakRms === undefined &&
-      previousClause &&
-      !previousClause.endsWith('?') &&
-      (repeat(-1) || repeat(1))
-    ) {
-      quarantined.push({ ...record, reason: 'repetition', fragment: text })
-      return
-    }
-    if (!bareBrand.test(text)) previousClause = text
-    kept[index].push(text)
-  })
+  for (const { text, index } of speech) kept[index].push(text)
   return {
     lines: kept.map((parts) => parts.join(' ')),
     lecture: lecture?.record,

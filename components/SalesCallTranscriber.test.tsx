@@ -153,17 +153,16 @@ it('extracts each successful live transcript once, then runs the final pass', as
     })
   mocks.submit.mockClear()
   mocks.transcripts = [
-    {
-      ...original[0],
-      text: 'We need a digital billboard near the airport in Denver for three months.',
-    },
+    { ...original[0], text: 'We need a digital billboard.' },
+    { ...original[0], id: '2', text: 'Near the airport in Denver.' },
   ]
   try {
     await render()
     tick()
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     expect(mocks.submit).toHaveBeenCalledWith({
-      transcript: `Sales Rep: ${mocks.transcripts[0].text}`,
+      transcript:
+        'Caller: We need a digital billboard.\nCaller: Near the airport in Denver.',
     })
     finish()
     await render()
@@ -171,7 +170,7 @@ it('extracts each successful live transcript once, then runs the final pass', as
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     mocks.transcripts = [
       ...mocks.transcripts,
-      { ...original[0], id: '2', text: 'Start in April.' },
+      { ...original[0], id: '3', text: 'Start in April.' },
     ]
     await render()
     tick()

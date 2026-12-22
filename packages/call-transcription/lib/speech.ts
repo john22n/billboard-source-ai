@@ -1,7 +1,7 @@
 import { keywords } from './config'
 
 const terms = new RegExp(
-  `\\b(?:${keywords.join('|')}|billboard advertising|billboard)s?\\b`,
+  `\\b(?:${keywords.join('|').replaceAll('-', ' ')}|billboard advertising|billboard)s?\\b`,
   'gi',
 )
 const noise =
@@ -19,7 +19,9 @@ const personal =
 
 function glossary(text: string) {
   if (/^a sales call about billboard advertising[.!]?$/i.test(text)) return true
-  const list = text.replace(/^terms include:?\s*/i, '')
+  const list = text
+    .replace(/^terms include:?\s*/i, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
   return (
     (list.match(terms)?.length ?? 0) >= 4 &&
     !/[\p{L}\p{N}]/u.test(list.replace(terms, '').replace(/\band\b/gi, ''))
@@ -42,7 +44,10 @@ function repair(text: string) {
   )
     return fixed
   return fixed
-    .replace(/\btry vision\b/gi, 'trivision')
+    .replace(
+      /\btry vision(?=\s+(?:billboards?|bulletins?|displays?|panels?|formats?)\b)/gi,
+      'trivision',
+    )
     .replace(/\b(?:O\.O\.H|D\.E\.C|C\.P\.M|L\.E\.D)\b\.?/gi, (acronym) =>
       acronym.replaceAll('.', '').toUpperCase(),
     )
