@@ -16,9 +16,8 @@ const MAX_TEXT = 100_000
 const MAX_BASE64_AUDIO = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 4
 const transcriptionOptionsSchema = z
   .object({
-    language: z.string().max(20).optional(),
-    speakerLabels: z.boolean().optional(),
-    customInstructions: z.string().max(MAX_TEXT).optional(),
+    language: z.literal('en').optional(),
+    speakerLabels: z.literal(false).optional(),
   })
   .strict()
   .optional()
@@ -74,7 +73,7 @@ export async function createTranscriptionSession(options?: {
     if (denied) return denied
     const input = transcriptionOptionsSchema.safeParse(options)
     if (!input.success) {
-      return { success: false, error: 'Input too large' }
+      return { success: false, error: 'Unsupported transcription options' }
     }
     const openaiApiKey = serverConfig.openai.requireApiKey()
 

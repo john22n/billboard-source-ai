@@ -149,6 +149,18 @@ it('does not apply a rejected silent window to the next greeting without an even
   call.stop()
 })
 
+it('keeps partial evidence until a well-formed completion arrives', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(0, delta, 'one', 'I need ')
+  call.channels[0].receive({ type: completed, item_id: 'one' })
+  expect(call.getSnapshot().interimText).toBe('I need ')
+  expect(call.getSnapshot().sourceVersion.records).toEqual([])
+  call.emit(0, completed, 'one', 'I need pricing.')
+  expect(call.getSnapshot().formatted).toBe('Caller: I need pricing.')
+  call.stop()
+})
+
 it('records an interrupted turn as a gap and stops sending after hangup', async () => {
   const call = harness()
   await call.start({ caller: stream })
