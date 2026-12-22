@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import type { TranscriptItem } from '@/types/sales-call'
-import { speechRmsFloor } from './config'
+import { bareBrand, speechRmsFloor } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
 
 type Speaker = 'caller' | 'agent'
@@ -54,15 +54,12 @@ function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
   }
 }
 
-const bareBrand = /^billboard source[.!?,]*$/i
-
 function silentStub(text: string, peakRms?: number) {
   return (
     peakRms !== undefined &&
     peakRms < speechRmsFloor &&
-    /^(?:billboard source|thank you|thanks for watching|bye)[.!?,]*$/i.test(
-      text,
-    )
+    (bareBrand.test(text) ||
+      /^(?:thank you|thanks for watching|bye)[.!?,]*$/i.test(text))
   )
 }
 

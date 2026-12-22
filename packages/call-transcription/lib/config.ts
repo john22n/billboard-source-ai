@@ -2,6 +2,18 @@ import { aiModels } from '@/lib/ai-models'
 
 export const speechRmsFloor = 0.005
 export const sellerBrands = Object.freeze(['Billboard Source'])
+const sellerPattern = sellerBrands.join('|')
+const sellerMention = new RegExp(`\\b(?:${sellerPattern})\\b`, 'i')
+export const bareBrand = new RegExp(`^(?:${sellerPattern})[.!?,]*$`, 'i')
+
+export function normalizeSeller(text: string) {
+  return text.replace(/\bbill\s+board\s+source\b/gi, sellerBrands[0])
+}
+
+export function mentionsSeller(text: string) {
+  return sellerMention.test(normalizeSeller(text.replace(/[^a-z0-9]+/gi, ' ')))
+}
+
 export const keywords = [
   ...sellerBrands,
   'Nutshell',

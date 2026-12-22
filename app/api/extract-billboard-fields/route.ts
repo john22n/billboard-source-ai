@@ -8,6 +8,7 @@ import { rateLimit } from '@/lib/rate-limit'
 import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import { billboardLeadSchema } from '@/lib/schemas'
 import {
+  mentionsSeller,
   sanitizeCallTranscript,
   sellerBrands,
 } from '@/packages/call-transcription/server'
@@ -71,16 +72,7 @@ function leadStream(
     async flush(controller) {
       const lead = await finalLead()
       for (const field of identityFields) {
-        const value = lead[field]
-          ?.toLowerCase()
-          .replace(/[^a-z0-9]+/g, ' ')
-          .trim()
-        if (
-          sellerBrands.some((brand) =>
-            ` ${value} `.includes(` ${brand.toLowerCase()} `),
-          )
-        )
-          lead[field] = null
+        if (mentionsSeller(lead[field] ?? '')) lead[field] = null
       }
       controller.enqueue(encoder.encode(serialize(Object.entries(lead)) + '}'))
     },

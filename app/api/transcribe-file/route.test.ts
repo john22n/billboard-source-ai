@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { generateText } from 'ai'
-import { logOpenAIDurationUsage } from '@/lib/dal'
+import { createPendingLog, logOpenAIDurationUsage } from '@/lib/dal'
 import { POST } from './route'
 
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ userId: 'rep' }) }))
@@ -13,6 +13,7 @@ vi.mock('@/lib/config', () => ({
   isMissingConfig: () => false,
 }))
 vi.mock('@/lib/dal', () => ({
+  createPendingLog: vi.fn(),
   logOpenAIDurationUsage: vi.fn(),
   logOpenAITokenUsage: vi.fn(),
 }))
@@ -21,7 +22,37 @@ vi.mock('ai', async (load) => ({
   generateText: vi.fn(async () => ({ output: { summary: 'Mazda' } })),
 }))
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.clearAllMocks()
+})
+
+it('keeps unpriced audio usage pending when only token counts arrive', async () => {
+  vi.stubGlobal('fetch', async () =>
+    Response.json({
+      text: 'I work at Mazda.',
+      usage: { type: 'tokens', total_tokens: 44 },
+    }),
+  )
+  const body = new FormData()
+  body.append('file', new File(['audio'], 'call.wav', { type: 'audio/wav' }))
+  const response = await POST(
+    new NextRequest('https://app.example/api/transcribe-file', {
+      method: 'POST',
+      body,
+    }),
+  )
+  expect(await response.json()).toMatchObject({
+    text: 'I work at Mazda.',
+    analysis: { summary: 'Mazda' },
+  })
+  expect(createPendingLog).toHaveBeenCalledWith(
+    'rep',
+    'transcribe-file:audio',
+    'gpt-transcribe',
+  )
+  expect(logOpenAIDurationUsage).not.toHaveBeenCalled()
+})
 
 it('uploads native keyword arrays and analyzes only spoken text without Whisper segments', async () => {
   const raw =
@@ -61,4 +92,5 @@ it('uploads native keyword arrays and analyzes only spoken text without Whisper 
   expect(logOpenAIDurationUsage).toHaveBeenCalledWith(
     expect.objectContaining({ durationSeconds: 31, model: 'gpt-transcribe' }),
   )
+  expect(createPendingLog).not.toHaveBeenCalled()
 })

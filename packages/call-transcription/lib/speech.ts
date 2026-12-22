@@ -1,4 +1,4 @@
-import { keywords } from './config'
+import { keywords, normalizeSeller } from './config'
 
 const terms = new RegExp(
   `\\b(?:${keywords.join('|').replaceAll('-', ' ')}|billboard advertising|billboard)s?\\b`,
@@ -30,7 +30,7 @@ function glossary(text: string) {
 }
 
 function repair(text: string) {
-  let fixed = text.replace(/\bbill board source\b/gi, 'Billboard Source')
+  let fixed = normalizeSeller(text)
   if (
     /\b(?:crm|lead|contact record|pipeline|log (?:it|this)|account record)\b/i.test(
       fixed,
