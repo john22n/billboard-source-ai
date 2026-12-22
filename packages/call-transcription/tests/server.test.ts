@@ -26,10 +26,20 @@ it('removes only injected sentences and repairs technical vocabulary in context'
 })
 
 it('mints a transcription secret with the same safe hints as file uploads', async () => {
-  const request = vi
-    .fn<typeof fetch>()
-    .mockResolvedValue(Response.json({ value: 'ephemeral' }))
-  await createLiveTranscriptionToken('test', request)
+  const request = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      value: 'ephemeral',
+      session: { id: 'nested' },
+      id: 'outer',
+      expires_at: 123,
+    }),
+  )
+  expect(await createLiveTranscriptionToken('test', request)).toEqual({
+    value: 'ephemeral',
+    sessionId: 'nested',
+    expiresAt: 123,
+    model: 'gpt-live-transcribe',
+  })
   const { session } = JSON.parse(String(request.mock.calls[0][1]?.body))
   const input = session.audio.input
   expect(input.turn_detection).toBeNull()
@@ -40,6 +50,35 @@ it('mints a transcription secret with the same safe hints as file uploads', asyn
     keywords: expect.arrayContaining(['Billboard Source', 'DEC', 'trivision']),
     delay: 'low',
   })
+})
+
+it('accepts flat session identifiers and hides invalid provider responses', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ value: 'token', id: 'flat' }))
+    .mockResolvedValueOnce(Response.json({ error: 'private' }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ id: 'missing-token' }))
+  expect(await createLiveTranscriptionToken('test', request)).toMatchObject({
+    sessionId: 'flat',
+  })
+  expect(await createLiveTranscriptionToken('test', request)).toBeNull()
+  expect(await createLiveTranscriptionToken('test', request)).toBeNull()
+})
+
+it('references one raw recording across noisy fragments', async () => {
+  const text = '###\n'.repeat(1100)
+  const result = await transcribeRecordedCall(
+    new File([], 'noisy.wav'),
+    async () => ({ text }),
+  )
+  expect(result.sourceVersion.records[0].rawText).toBe(text)
+  expect(result.quarantined).toHaveLength(1100)
+  expect(result.quarantined[0]).toEqual({
+    id: result.sourceVersion.records[0].id,
+    reason: 'noise',
+    fragment: '###',
+  })
+  expect(JSON.stringify(result).length).toBeLessThan(100_000)
 })
 
 it('retains the verbatim recording even when every sentence is quarantined', async () => {

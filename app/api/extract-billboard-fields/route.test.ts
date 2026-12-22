@@ -1,5 +1,4 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
 import { openai } from '@ai-sdk/openai'
 import { logOpenAITokenUsage } from '@/lib/dal'
@@ -23,6 +22,7 @@ it.each([
   async (entityName, position) => {
     const warnings = vi.fn()
     const requestOptions = vi.fn()
+    const resume = Promise.withResolvers<void>()
     vi.stubGlobal('AI_SDK_LOG_WARNINGS', warnings)
     vi.mocked(openai).mockReturnValue(
       new MockLanguageModelV4({
@@ -57,15 +57,25 @@ it.each([
             hasMediaExperience: 'Radio',
             confidence: { overall: 90, fieldsExtracted: 3, totalFields: 25 },
           })
+          const split = json.indexOf('"Austin"') + 4
           return {
-            stream: simulateReadableStream({
-              chunks: [
-                { type: 'stream-start', warnings: [] },
-                { type: 'text-start', id: '1' },
-                { type: 'text-delta', id: '1', delta: json.slice(0, 20) },
-                { type: 'text-delta', id: '1', delta: json.slice(20) },
-                { type: 'text-end', id: '1' },
-                {
+            stream: new ReadableStream({
+              async start(controller) {
+                controller.enqueue({ type: 'stream-start', warnings: [] })
+                controller.enqueue({ type: 'text-start', id: '1' })
+                controller.enqueue({
+                  type: 'text-delta',
+                  id: '1',
+                  delta: json.slice(0, split),
+                })
+                await resume.promise
+                controller.enqueue({
+                  type: 'text-delta',
+                  id: '1',
+                  delta: json.slice(split),
+                })
+                controller.enqueue({ type: 'text-end', id: '1' })
+                controller.enqueue({
                   type: 'finish',
                   finishReason: { unified: 'stop', raw: 'stop' },
                   usage: {
@@ -77,8 +87,9 @@ it.each([
                     },
                     outputTokens: { total: 10, text: 10, reasoning: 0 },
                   },
-                },
-              ],
+                })
+                controller.close()
+              },
             }),
           }
         },
@@ -93,7 +104,22 @@ it.each([
         }),
       }),
     )
-    expect(billboardLeadSchema.parse(await response.json())).toMatchObject({
+    const reader = response
+      .body!.pipeThrough(new TextDecoderStream())
+      .getReader()
+    const first = await reader.read()
+    resume.resolve()
+    expect(first.value).toContain('"leadType":null')
+    expect(first.value).not.toMatch(
+      /entityName|position|billboard[ -]source|targetCity/i,
+    )
+    let json = first.value ?? ''
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      json += chunk.value
+    }
+    expect(billboardLeadSchema.parse(JSON.parse(json))).toMatchObject({
       entityName: null,
       position: null,
       targetCity: 'Austin',

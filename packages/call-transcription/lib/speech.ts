@@ -13,7 +13,7 @@ const promotion =
 const definition =
   /^(?:(?:a|an|the) )?(?:out[- ]of[- ]home(?: \(ooh\))?(?: advertising)?|ooh(?: advertising)?|billboards?|digital billboards?|static bulletins?|bulletins?|posters?|trivision|vinyl|impressions|daily effective circulation|dec|cpm|led)(?: \([^)]+\))? (?:(?:is|are) (?:a|an|the|defined as|(?:printed |outdoor |digital )?(?:advertisements|displays|signs|advertising|formats))|refers? to|stands? for|measures?|represents?|includes?|encompasses?)\b/i
 const continuation =
-  /^(?:it|these|they|this (?:format|type|form|metric)|these (?:formats|displays|ads)) (?:is|are|can|include|includes|encompasses|provide|offer|display|allow|reach|help|measure|refers)\b/i
+  /^(?:it|these|they|this (?:format|type|form|metric)|these (?:formats|displays|ads)) (?:(?:is|are) (?:defined as|used to|designed to|a type of|a form of)|(?:can )?(?:include|includes|encompasses|provide|offer|display|allow|reach|help|measure|refers))\b/i
 const personal =
   /\b(?:we|i|my|our|you|your|me|us|here|there|today|tomorrow)\b|[?$\d]/i
 
@@ -79,7 +79,6 @@ function classify(
   inLecture: boolean,
 ): Reason | undefined {
   const text = sentences[index]
-  if (noise.test(text)) return 'noise'
   if (
     assistant.test(text) ||
     (/^(?:sure|certainly|of course)[!.]$/i.test(text) &&
@@ -101,7 +100,12 @@ export function cleanSpeech(
   const sentences = raw
     .trim()
     .split(/(?<!\b[A-Z]\.[A-Z]\.[A-Z]\.)(?<=[.!?])\s+|\r?\n+/i)
-    .filter(Boolean)
+    .filter((text) => {
+      if (!text) return false
+      if (!noise.test(text)) return true
+      discard('noise', text)
+      return false
+    })
     .map(repair)
   let lecture = false
   return sentences.filter((text, index) => {
@@ -114,7 +118,9 @@ export function cleanSpeech(
 
 export function partialText(raw: string) {
   if (noise.test(raw.trim())) return ''
-  const chunks = raw.split(/(?=\S)(?<=[.!?]\s+)/)
+  const chunks = raw
+    .split(/(?=\S)(?<=[.!?]\s+)/)
+    .filter((chunk) => !noise.test(chunk.trim()))
   const sentences = chunks.map((chunk) =>
     /[.!?]$/.test(chunk.trim()) ? chunk.trim() : '',
   )
