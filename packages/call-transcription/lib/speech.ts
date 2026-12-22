@@ -22,6 +22,7 @@ function glossary(text: string) {
   const list = text
     .replace(/^terms include:?\s*/i, '')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\b(?:and (?:much )?more|etc|and so on)\s*$/i, '')
   return (
     (list.match(terms)?.length ?? 0) >= 4 &&
     !/[\p{L}\p{N}]/u.test(list.replace(terms, '').replace(/\band\b/gi, ''))

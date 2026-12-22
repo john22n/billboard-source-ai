@@ -17,6 +17,8 @@ afterEach(() => vi.unstubAllGlobals())
 it.each([
   ['Billboard Source', 'BILLBOARD SOURCE.', null, null],
   ['Billboard Source LLC', 'Sales Rep at BILLBOARD-SOURCE', null, null],
+  ['Bill Board Source', 'Buyer at Bill-Board Source', null, null],
+  ['Billboard Sources', 'Media buyer', 'Billboard Sources', 'Media buyer'],
   ['Denver Mazda', 'Media buyer', 'Denver Mazda', 'Media buyer'],
 ])(
   'distinguishes the advertised business from the seller and agency caller: %s',
@@ -136,6 +138,11 @@ it.each([
     )
     expect(instructions).toHaveBeenCalledWith(
       expect.stringMatching(/agency|on behalf of/i),
+    )
+    expect(instructions).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /Billboard Source identifies the seller\. Exclude the seller from both fields/i,
+      ),
     )
     expect(openai).toHaveBeenCalledWith('gpt-6-luna')
     expect(requestOptions).toHaveBeenCalledWith(
