@@ -25,7 +25,8 @@ EXTRACTION RULES:
 2. For array fields (campaignLength, sendOver), include ALL options mentioned
 3. Phone numbers: Only extract from CALLER, format as (XXX) XXX-XXXX
 4. If caller explicitly says "no" to something (e.g., "no website"), use "No" - this is different from not mentioning it at all (null)
-5. ${sellerBrands.join(', ')} identifies the seller. Use only the caller's organization for entityName and the caller's job title for position. Return null if unknown.
+5. For entityName, use the name of the business, campaign, organization, or person being advertised. When an agency or helper calls on behalf of a client, use the client's name. For position, use the caller's own job title.
+6. ${sellerBrands.join(', ')} identifies the seller. Exclude the seller from both fields. Return null for each unknown field.
 
 NOTES FIELD GUIDANCE:
 Capture key conversation details useful for the sales rep:

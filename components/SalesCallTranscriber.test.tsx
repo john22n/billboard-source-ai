@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
@@ -19,7 +20,7 @@ const mocks = vi.hoisted(() => ({
     {
       id: '1',
       text: 'Looking for billboards.',
-      speaker: 'caller',
+      speaker: 'caller' as const,
       timestamp: Date.parse('2026-09-24T14:35:00Z'),
     },
   ],
@@ -36,14 +37,20 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
     microphoneStatus: 'connected',
   }),
 }))
+function extractionFixture() {
+  const call = createLiveCallTranscription()
+  for (const { text, ...turn } of mocks.transcripts) {
+    call.appendTurn({ ...turn, rawText: text })
+  }
+  const { formatted, extractionReady } = call.getSnapshot()
+  return { formatted, extractionReady }
+}
+
 vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
     startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
-    formatted: mocks.transcripts
-      .map(({ text }) => `Sales Rep: ${text}`)
-      .join('\n'),
-    extractionReady: mocks.transcripts.some(({ text }) => text.length > 50),
+    ...extractionFixture(),
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
           {
