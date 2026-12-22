@@ -78,21 +78,13 @@ export async function createTranscriptionSession(options?: {
     }
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await createLiveTranscriptionToken(openaiApiKey)
-
-    if (!response.ok) {
-      const errorData = await response.json()
-      throw new Error(
-        errorData.error?.message || 'Failed to create transcription session',
-      )
-    }
-
-    const data = await response.json()
+    const token = await createLiveTranscriptionToken(openaiApiKey)
+    if (!token) return { success: false, error: 'Request failed' }
     return {
       success: true,
-      token: data.value,
-      sessionId: data.session?.id ?? data.id,
-      expiresAt: data.expires_at,
+      token: token.value,
+      sessionId: token.sessionId,
+      expiresAt: token.expiresAt,
     }
   } catch {
     console.error('Error creating transcription session')

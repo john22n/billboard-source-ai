@@ -1,17 +1,43 @@
 import OpenAI from 'openai'
+import { z } from 'zod'
+import { aiModels } from '@/lib/ai-models'
 import { serverConfig } from '@/lib/config'
 import { fileOptions, liveSession } from './config'
 import { recordedEvidence } from './integrity'
 
-export function createLiveTranscriptionToken(apiKey: string, request = fetch) {
-  return request('https://api.openai.com/v1/realtime/client_secrets', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
+const clientSecret = z.object({
+  value: z.string().trim().min(1),
+  session: z.object({ id: z.string().optional() }).optional(),
+  id: z.string().optional(),
+  expires_at: z.number().optional(),
+})
+
+export async function createLiveTranscriptionToken(
+  apiKey: string,
+  request = fetch,
+) {
+  const response = await request(
+    'https://api.openai.com/v1/realtime/client_secrets',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ session: liveSession }),
     },
-    body: JSON.stringify({ session: liveSession }),
-  })
+  ).catch(() => null)
+  if (!response?.ok) return null
+  const { data } = clientSecret.safeParse(
+    await response.json().catch(() => null),
+  )
+  if (!data) return null
+  return {
+    value: data.value,
+    sessionId: data.session?.id || data.id || 'unknown',
+    expiresAt: data.expires_at,
+    model: aiModels.transcription,
+  }
 }
 
 type Recording = {

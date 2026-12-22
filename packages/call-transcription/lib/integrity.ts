@@ -35,9 +35,9 @@ function freezeItems<T extends object>(items: T[]) {
   return items
 }
 
-function evidence(
+function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
   records: readonly RawRecord[],
-  quarantined: Quarantine[],
+  quarantined: T[],
   formatted: string,
 ) {
   const contentHash = bytesToHex(
@@ -109,6 +109,11 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
   return kept.map((sentences) => sentences.join(' '))
 }
 
+function formatSpeech(text: string, speaker?: Speaker) {
+  if (!speaker) return text
+  return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
+}
+
 export function project(records: readonly RawTurn[]) {
   const ordered = [...records].sort((a, b) => a.timestamp - b.timestamp)
   const quarantined: Quarantine[] = []
@@ -119,10 +124,7 @@ export function project(records: readonly RawTurn[]) {
     if (text) turns.push({ id, timestamp, speaker, text, isFinal: true })
   })
   const formatted = turns
-    .map(
-      (turn) =>
-        `${turn.speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${turn.text}`,
-    )
+    .map((turn) => formatSpeech(turn.text, turn.speaker))
     .join('\n')
   return {
     turns: freezeItems(turns),
@@ -148,12 +150,8 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
     }
   })
   return filterTurns(lines, quarantined)
-    .flatMap((text, index) => {
-      const { speaker } = lines[index]
-      if (!text) return []
-      if (!speaker) return [text]
-      return [`${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`]
-    })
+    .map((text, index) => text && formatSpeech(text, lines[index].speaker))
+    .filter(Boolean)
     .join('\n')
 }
 
@@ -169,7 +167,11 @@ export function recordedEvidence(rawText: string) {
     text,
     ...evidence(
       [record],
-      quarantined.map((item) => ({ ...item, ...record })),
+      quarantined.map(({ reason, fragment }) => ({
+        id: record.id,
+        reason,
+        fragment,
+      })),
       text,
     ),
   }

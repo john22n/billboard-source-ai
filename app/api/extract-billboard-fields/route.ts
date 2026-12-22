@@ -1,5 +1,6 @@
 import { openai } from '@ai-sdk/openai'
 import { Output, streamText } from 'ai'
+import type { z } from 'zod'
 import { providerErrorDetails } from '@/lib/provider-error'
 import { getSession } from '@/lib/auth'
 import { logOpenAITokenUsage } from '@/lib/dal'
@@ -36,6 +37,55 @@ Capture key conversation details useful for the sales rep:
 
 Keep notes concise but informative. Focus on actionable insights.`
 
+const identityFields = ['entityName', 'position'] as const
+
+function leadStream(
+  finalLead: () => PromiseLike<z.infer<typeof billboardLeadSchema>>,
+) {
+  const sent = new Set<string>()
+  const encoder = new TextEncoder()
+
+  function serialize(entries: [string, unknown][]) {
+    let chunk = ''
+    for (const [key, value] of entries) {
+      if (sent.has(key)) continue
+      chunk += `${sent.size ? ',' : '{'}${JSON.stringify(key)}:${JSON.stringify(value)}`
+      sent.add(key)
+    }
+    return chunk
+  }
+
+  return new TransformStream<object, Uint8Array>({
+    transform(partial, controller) {
+      const complete = Object.entries(partial)
+        .slice(0, -1)
+        .filter(
+          ([key]) =>
+            Object.hasOwn(billboardLeadSchema.shape, key) &&
+            !identityFields.some((field) => field === key),
+        )
+      const chunk = serialize(complete)
+      if (chunk) controller.enqueue(encoder.encode(chunk))
+    },
+    async flush(controller) {
+      const lead = await finalLead()
+      for (const field of identityFields) {
+        const value = lead[field]
+          ?.toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim()
+        if (
+          sellerBrands.some((brand) =>
+            ` ${value} `.includes(` ${brand.toLowerCase()} `),
+          )
+        )
+          lead[field] = null
+      }
+      controller.enqueue(encoder.encode(serialize(Object.entries(lead)) + '}'))
+    },
+  })
+}
+
 export async function POST(req: Request) {
   try {
     const session = await getSession()
@@ -58,17 +108,12 @@ export async function POST(req: Request) {
 
     const { transcript } = await req.json()
 
-    if (typeof transcript !== 'string' || transcript.trim().length === 0) {
-      return new Response(JSON.stringify({ error: 'No transcript provided' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    }
-    if (transcript.length > 100_000) {
+    if (typeof transcript === 'string' && transcript.length > 100_000) {
       return Response.json({ error: 'Input too large' }, { status: 400 })
     }
 
-    const speech = sanitizeCallTranscript(transcript)
+    const speech =
+      typeof transcript === 'string' ? sanitizeCallTranscript(transcript) : ''
     if (!speech)
       return Response.json({ error: 'No transcript provided' }, { status: 400 })
 
@@ -107,20 +152,12 @@ Extract all fields according to the schema. Be thorough but accurate.`
       },
     })
 
-    const lead = await result.output
-    for (const field of ['entityName', 'position'] as const) {
-      const value = lead[field]
-        ?.toLowerCase()
-        .replace(/[^a-z0-9]+/g, ' ')
-        .trim()
-      if (
-        sellerBrands.some((brand) =>
-          ` ${value} `.includes(` ${brand.toLowerCase()} `),
-        )
-      )
-        lead[field] = null
-    }
-    return Response.json(lead)
+    return new Response(
+      result.partialOutputStream.pipeThrough(leadStream(() => result.output)),
+      {
+        headers: { 'Content-Type': 'application/json' },
+      },
+    )
   } catch (error) {
     console.error(
       'Billboard field extraction failed',

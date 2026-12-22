@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createPendingLog } from '@/lib/dal'
-import { aiModels } from '@/lib/ai-models'
 import { createLiveTranscriptionToken } from '@/packages/call-transcription/server'
 import {
   configErrorResponseBody,
@@ -32,31 +31,27 @@ export async function GET() {
 
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await createLiveTranscriptionToken(openaiApiKey)
+    const token = await createLiveTranscriptionToken(openaiApiKey)
 
-    if (!response.ok) {
-      console.error('OpenAI token request failed with status:', response.status)
+    if (!token) {
       return NextResponse.json(
         { error: 'Failed to generate token' },
         { status: 502 },
       )
     }
 
-    const data = await response.json()
-    const sessionId = data.session?.id || data.id || 'unknown'
-
     const logEntry = await createPendingLog(
       session.userId,
-      sessionId,
-      aiModels.transcription,
+      token.sessionId,
+      token.model,
     )
 
     return NextResponse.json({
-      value: data.value,
-      session_id: sessionId,
+      value: token.value,
+      session_id: token.sessionId,
       logId: logEntry.id,
-      model: aiModels.transcription,
-      expires_at: data.expires_at,
+      model: token.model,
+      expires_at: token.expiresAt,
     })
   } catch (error) {
     if (isMissingConfig(error)) {
