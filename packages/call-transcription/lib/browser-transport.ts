@@ -1,19 +1,11 @@
 import { aiModels } from '@/lib/ai-models'
 import type { liveSession } from './config'
 
-export type RealtimeEvent = {
-  type: string
-  error?: { event_id?: string; code?: string }
-  item_id?: string
-  transcript?: string
-  delta?: string
-}
-
 type Channel = {
   signal: AbortSignal
   stream: MediaStream
   track: MediaStreamTrack
-  receive: (event: RealtimeEvent) => void
+  receive: (event: unknown) => void
   disconnected: () => void
 }
 
@@ -48,13 +40,13 @@ export async function connectRealtime({
   pc.addTrack(track, stream)
   const dc = pc.createDataChannel('oai-events')
   dc.onmessage = ({ data }) => {
-    let message: RealtimeEvent
+    let message: unknown
     try {
       message = JSON.parse(data)
     } catch {
       return
     }
-    if (message?.type) receive(message)
+    receive(message)
   }
   dc.onclose = disconnected
   dc.onerror = disconnected

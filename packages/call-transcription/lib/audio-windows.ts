@@ -1,5 +1,4 @@
 import { speechRmsFloor } from './config'
-import type { RealtimeEvent } from './browser-transport'
 
 export type AudioWindow = { timestamp: number; peakRms?: number }
 
@@ -68,7 +67,9 @@ export function trackAudioWindows(
     return window
   }
 
-  function reject(error: RealtimeEvent['error']) {
+  function reject(
+    error?: { event_id?: string | null; code?: string | null } | null,
+  ) {
     if (error?.event_id) pending.delete(error.event_id)
     else if (error?.code === 'input_audio_buffer_commit_empty') takePending()
   }
