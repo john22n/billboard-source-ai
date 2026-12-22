@@ -11,13 +11,14 @@ const assistant =
 const promotion =
   /^(?:billboard source offers (?:a range of|various) advertising options,? including bulletin, poster, (?:and digital billboard formats|digital billboard, static bulletin, and led)|our out-of-home \(ooh\) solutions ensure maximum impressions and daily effective circulation(?: \(dec\))?|choose from static bulletins, vinyl displays, trivision, and led options to suit your advertising needs)[.!]?$/i
 const definition =
-  /^(?:(?:a|an|the) )?(?:out[- ]of[- ]home(?: \(ooh\))?(?: advertising)?|ooh(?: advertising)?|billboards?|digital billboards?|static bulletins?|bulletins?|posters?|trivision|vinyl|impressions|daily effective circulation|dec|cpm|led)(?: \([^)]+\))? (?:(?:is|are) (?:a|an|the|defined as|(?:printed |outdoor |digital )?(?:advertisements|displays|signs|advertising|formats))|refers? to|stands? for|measures?|represents?|includes?|encompasses?)\b/i
+  /^(?:(?:a|an|the) )?(?:out[- ]of[- ]home(?: \(ooh\))?(?: advertising)?|ooh(?: advertising)?|billboards?|digital billboards?|static bulletins?|bulletins?|posters?|trivision|vinyl|impressions|daily effective circulation|dec|cpm|led)(?: \([^)]+\))? (?:(?:is|are) (?:defined as|(?:(?:a|an|the) )?(?:(?:type|form|kind) of|(?:printed |outdoor |digital |large )*(?:advertisements?|displays?|signs?|advertising|formats?|medium|metric|number of)))|refers? to|stands? for|measures?|represents?|includes?|encompasses?)\b/i
 const continuation =
   /^(?:it|these|they|this (?:format|type|form|metric)|these (?:formats|displays|ads)) (?:(?:is|are) (?:defined as|used to|designed to|a type of|a form of)|(?:can )?(?:include|includes|encompasses|provide|offer|display|allow|reach|help|measure|refers))\b/i
 const personal =
   /\b(?:we|i|my|our|you|your|me|us|here|there|today|tomorrow)\b|[?$\d]/i
 
 function glossary(text: string) {
+  if (text.endsWith('?')) return false
   if (/^a sales call about billboard advertising[.!]?$/i.test(text)) return true
   const list = text
     .replace(/^terms include:?\s*/i, '')

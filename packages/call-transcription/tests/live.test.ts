@@ -187,6 +187,51 @@ it('keeps partial evidence until a well-formed completion arrives', async () => 
   call.stop()
 })
 
+it('commits the last words on hangup and closes on the final without waiting for a pause', async () => {
+  const call = harness()
+  await call.start({ caller: stream, agent: stream })
+  call.sample(0.12, 320)
+  call.stop()
+  call.stop()
+  expect(call.send.mock.calls.map(([event]) => event.type)).toEqual([
+    'session.update',
+    'session.update',
+    'input_audio_buffer.commit',
+    'input_audio_buffer.commit',
+  ])
+  call.emit(0, 'input_audio_buffer.committed', 'last')
+  call.emit(0, delta, 'last', 'My number')
+  expect(call.channels[0].signal.aborted).toBe(false)
+  call.emit(0, completed, 'last', 'My number is 555-1234.')
+  expect(call.channels[0].signal.aborted).toBe(true)
+  expect(call.getSnapshot().formatted).toBe('Caller: My number is 555-1234.')
+  expect(call.getSnapshot().captureGaps).toEqual([])
+  call.sample(0, 3000)
+  expect(call.channels[1].signal.aborted).toBe(true)
+  expect(call.getSnapshot().captureGaps).toEqual([
+    { speaker: 'agent', reason: 'turn-interrupted' },
+  ])
+  call.emit(1, completed, 'late', 'Too late.')
+  expect(call.getSnapshot().sourceVersion.records).toHaveLength(1)
+})
+
+it('drains an existing commit once and cancels the drain on restart', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.12, 320)
+  call.sample(0, 640)
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(2)
+  expect(call.channels[0].signal.aborted).toBe(false)
+  await call.start({ caller: stream })
+  expect(call.channels[0].signal.aborted).toBe(true)
+  call.emit(0, completed, 'late', 'Previous call.')
+  call.sample(0, 3000)
+  expect(call.getSnapshot().sourceVersion.records).toEqual([])
+  expect(call.channels[1].signal.aborted).toBe(false)
+  call.stop()
+})
+
 it('records an interrupted turn as a gap and stops sending after hangup', async () => {
   const call = harness()
   await call.start({ caller: stream })

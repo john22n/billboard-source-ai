@@ -4,7 +4,7 @@ import type { TranscriptItem } from '@/types/sales-call'
 import { bareBrand, speechRmsFloor } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
 
-type Speaker = 'caller' | 'agent'
+type Speaker = NonNullable<TranscriptItem['speaker']>
 export type RawTurn = {
   id: string
   timestamp: number
@@ -70,6 +70,9 @@ type Fragment = {
   speaker?: Speaker
 }
 
+const nameRequest =
+  /\b(?:repeat|say|spell|confirm|tell me|give me)\b.*\b(?:name|company|again)\b/i
+
 function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
   let previousClause = ''
   return speech.filter(({ text, record }, position) => {
@@ -84,6 +87,7 @@ function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
       record.peakRms === undefined &&
       previousClause &&
       !previousClause.endsWith('?') &&
+      !nameRequest.test(previousClause) &&
       (repeat(-1) || repeat(1))
     ) {
       quarantined.push({ ...record, reason: 'repetition', fragment: text })
@@ -151,6 +155,10 @@ export function createProjection() {
   const prefixes = [sha256.create().update(encoder.encode('['))]
   let lecture: RawRecord | undefined
 
+  function insertionPoint(timestamp: number) {
+    return records.findLastIndex((item) => item.timestamp <= timestamp) + 1
+  }
+
   function snapshot(offset: number) {
     prefixes.length = offset + 1
     for (let i = offset; i < records.length; i++) {
@@ -191,15 +199,13 @@ export function createProjection() {
     initial: snapshot(0),
     append(turn: RawTurn) {
       const record = Object.freeze({ ...turn })
-      const offset =
-        records.findLastIndex((item) => item.timestamp <= turn.timestamp) + 1
+      const offset = insertionPoint(turn.timestamp)
       records.splice(offset, 0, record)
       prepared.splice(offset, 0, prepare(record))
       return snapshot(offset)
     },
     partialText(raw: string, speaker: Speaker, timestamp: number) {
-      const end =
-        records.findLastIndex((item) => item.timestamp <= timestamp) + 1
+      const end = insertionPoint(timestamp)
       const context =
         end === records.length
           ? lecture
