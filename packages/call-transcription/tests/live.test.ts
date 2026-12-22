@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createLiveCallTranscription } from '../live'
 import { sellerBrands } from '../server'
@@ -223,6 +224,88 @@ it('keeps lecture context across a final and a partial without losing source tur
     { reason: 'lecture', fragment: definition, rawText: definition },
     { reason: 'lecture', fragment: continuation, rawText: final },
   ])
+  call.stop()
+})
+
+it('publishes eligible speech immediately and reuses unaffected turns after a late insertion', () => {
+  const call = createLiveCallTranscription()
+  const updates = vi.fn(() => call.getSnapshot())
+  call.subscribe(updates)
+  const first = {
+    id: 'one',
+    timestamp: 1,
+    speaker: 'caller' as const,
+    rawText: 'I need a digital billboard near Denver airport for three months.',
+  }
+  const last = {
+    ...first,
+    id: 'three',
+    timestamp: 3,
+    rawText: 'Please send me the pricing.',
+  }
+  const late = {
+    ...first,
+    id: 'two',
+    timestamp: 2,
+    rawText: 'Our budget is $5000.',
+  }
+  call.appendTurn(first)
+  const initial = call.getSnapshot()
+  expect(updates).toHaveReturnedWith(initial)
+  expect(initial.extractionReady).toBe(true)
+  expect(initial.formatted).toBe(`Caller: ${first.rawText}`)
+  call.appendTurn(last)
+  const before = call.getSnapshot()
+  call.appendTurn(late)
+  const after = call.getSnapshot()
+  expect(updates).toHaveBeenCalledTimes(3)
+  expect(after.turns.map((turn) => turn.id)).toEqual(['one', 'two', 'three'])
+  expect(after.turns[0]).toBe(initial.turns[0])
+  expect(after.turns[2]).toBe(before.turns[1])
+  expect(before.sourceVersion.records).toEqual([first, last])
+  expect(after.sourceVersion.contentHash).toBe(
+    createHash('sha256')
+      .update(JSON.stringify([first, late, last]))
+      .digest('hex'),
+  )
+  call.clear()
+  call.appendTurn(last)
+  expect(call.getSnapshot().sourceVersion.contentHash).toBe(
+    createHash('sha256')
+      .update(JSON.stringify([last]))
+      .digest('hex'),
+  )
+})
+
+it('revises a partial immediately when a delayed final changes its preceding context', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  const raw = 'It includes billboards. I need  a '
+  call.emit(0, delta, 'second', raw)
+  const onset = call.getSnapshot().partials[0].timestamp
+  const previous = {
+    speaker: 'caller' as const,
+    id: 'one',
+    timestamp: onset - 2,
+    rawText:
+      'Out-of-home (OOH) advertising refers to advertising outside the home.',
+  }
+  call.appendTurn(previous)
+  expect(call.getSnapshot().interimText).toBe('I need  a ')
+  call.appendTurn({
+    ...previous,
+    id: 'later',
+    timestamp: onset + 1,
+    rawText: 'Which market?',
+  })
+  expect(call.getSnapshot().interimText).toBe('I need  a ')
+  call.appendTurn({
+    ...previous,
+    id: 'between',
+    timestamp: onset - 1,
+    rawText: 'What does that include?',
+  })
+  expect(call.getSnapshot().interimText).toBe(raw)
   call.stop()
 })
 
