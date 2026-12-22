@@ -1,5 +1,6 @@
 import { aiModels } from '@/lib/ai-models'
 
+export const speechRmsFloor = 0.005
 export const sellerBrands = Object.freeze(['Billboard Source'])
 export const keywords = [
   ...sellerBrands,

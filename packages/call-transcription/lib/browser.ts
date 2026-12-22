@@ -49,7 +49,7 @@ export function createLiveCallTranscription({
     state = snapshot()
     listeners.forEach((listener) => listener())
   }
-  function gap(speaker: Speaker, reason: string) {
+  function gap(speaker: Speaker, reason: CaptureGap['reason']) {
     if (gaps.some((item) => item.speaker === speaker && item.reason === reason))
       return
     gaps.push(Object.freeze({ speaker, reason }))
@@ -81,6 +81,7 @@ export function createLiveCallTranscription({
       .find((track) => track.readyState !== 'ended')
     if (!stream || !track) return gap(speaker, 'track-unavailable')
     const channel = new AbortController()
+    const channelGeneration = generation
     const { signal } = channel
     channels.add(channel)
     function disconnected() {
@@ -112,10 +113,17 @@ export function createLiveCallTranscription({
           disconnected()
         }
       },
-      update(item, window, rawText, final) {
-        const id = `${generation}:${speaker}:${item}`
+      update(item, window, rawText, state) {
+        const id = `${channelGeneration}:${speaker}:${item}`
         partials.delete(id)
-        if (final) return appendTurn({ id, speaker, ...window, rawText })
+        if (state !== 'partial')
+          return appendTurn({
+            id,
+            speaker,
+            ...window,
+            rawText,
+            interrupted: state === 'interrupted',
+          })
         const text = partialText(rawText)
         if (text.trim())
           partials.set(
@@ -131,6 +139,7 @@ export function createLiveCallTranscription({
         publish()
       },
     })
+    signal.addEventListener('abort', turns.finish, { once: true })
     let send: Awaited<ReturnType<typeof connect>>
     try {
       send = await connect({
@@ -146,17 +155,9 @@ export function createLiveCallTranscription({
       clearTimeout(timeout)
       send({ type: 'session.update', session: liveSession })
       const timer = setInterval(turns.tick, 40)
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearInterval(timer)
-          for (const [id, item] of partials) {
-            if (item.speaker === speaker) partials.delete(id)
-          }
-          turns.finish()
-        },
-        { once: true },
-      )
+      signal.addEventListener('abort', () => clearInterval(timer), {
+        once: true,
+      })
       status = 'Transcribing call...'
       publish()
     } catch {

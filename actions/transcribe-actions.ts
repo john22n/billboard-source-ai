@@ -113,10 +113,7 @@ export async function transcribeAudioFile(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await transcribeRecordedCall(
-      prepared.file,
-      (options) => getOpenAIClient().audio.transcriptions.create(options),
-    )
+    const transcription = await transcribeRecordedCall(prepared.file)
 
     return {
       success: true,

@@ -9,9 +9,9 @@ const noise =
 const assistant =
   /^(?:what do you need help with|how (?:can|may) i (?:help|assist) you) (?:regarding|with|in) (?:billboard advertising|out-of-home advertising) sales\??$/i
 const promotion =
-  /^(?:billboard source offers (?:a range of|various) advertising options,? including (?:bulletin|poster)|our out-of-home \(ooh\) solutions ensure maximum impressions and daily effective circulation|choose from static bulletins, vinyl displays, trivision, and led options to suit your advertising needs)/i
+  /^(?:billboard source offers (?:a range of|various) advertising options,? including bulletin, poster, (?:and digital billboard formats|digital billboard, static bulletin, and led)|our out-of-home \(ooh\) solutions ensure maximum impressions and daily effective circulation(?: \(dec\))?|choose from static bulletins, vinyl displays, trivision, and led options to suit your advertising needs)[.!]?$/i
 const definition =
-  /^(?:(?:a|an|the) )?(?:out[- ]of[- ]home(?: \(ooh\))?(?: advertising)?|ooh(?: advertising)?|billboards?|digital billboards?|static bulletins?|bulletins?|posters?|trivision|vinyl|impressions|daily effective circulation|dec|cpm|led)(?: \([^)]+\))? (?:is|are|refers? to|stands? for|measures?|represents?|includes?|encompasses?)\b/i
+  /^(?:(?:a|an|the) )?(?:out[- ]of[- ]home(?: \(ooh\))?(?: advertising)?|ooh(?: advertising)?|billboards?|digital billboards?|static bulletins?|bulletins?|posters?|trivision|vinyl|impressions|daily effective circulation|dec|cpm|led)(?: \([^)]+\))? (?:(?:is|are) (?:a|an|the|defined as|(?:printed |outdoor |digital )?(?:advertisements|displays|signs|advertising|formats))|refers? to|stands? for|measures?|represents?|includes?|encompasses?)\b/i
 const continuation =
   /^(?:it|these|they|this (?:format|type|form|metric)|these (?:formats|displays|ads)) (?:is|are|can|include|includes|encompasses|provide|offer|display|allow|reach|help|measure|refers)\b/i
 const personal =
@@ -49,6 +49,7 @@ function repair(text: string) {
 }
 
 export type Reason =
+  | 'interrupted'
   | 'noise'
   | 'assistant'
   | 'glossary'
@@ -103,22 +104,25 @@ export function cleanSpeech(
     .filter(Boolean)
     .map(repair)
   let lecture = false
-  return sentences
-    .filter((text, index) => {
-      const reason = classify(sentences, index, lecture)
-      lecture = reason === 'lecture'
-      if (reason) discard(reason, text)
-      return !reason
-    })
-    .join(' ')
+  return sentences.filter((text, index) => {
+    const reason = classify(sentences, index, lecture)
+    lecture = reason === 'lecture'
+    if (reason) discard(reason, text)
+    return !reason
+  })
 }
 
 export function partialText(raw: string) {
   if (noise.test(raw.trim())) return ''
-  if (
-    /[.!?]$/.test(raw.trim()) &&
-    (glossary(raw.trim()) || assistant.test(raw.trim()))
+  const chunks = raw.split(/(?=\S)(?<=[.!?]\s+)/)
+  const sentences = chunks.map((chunk) =>
+    /[.!?]$/.test(chunk.trim()) ? chunk.trim() : '',
   )
-    return ''
-  return raw
+  return chunks
+    .filter((_, index) => {
+      if (!sentences[index]) return true
+      const reason = classify(sentences, index, false)
+      return reason !== 'assistant' && reason !== 'glossary'
+    })
+    .join('')
 }

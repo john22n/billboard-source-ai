@@ -113,7 +113,11 @@ Extract all fields according to the schema. Be thorough but accurate.`
         ?.toLowerCase()
         .replace(/[^a-z0-9]+/g, ' ')
         .trim()
-      if (sellerBrands.some((brand) => value === brand.toLowerCase()))
+      if (
+        sellerBrands.some((brand) =>
+          ` ${value} `.includes(` ${brand.toLowerCase()} `),
+        )
+      )
         lead[field] = null
     }
     return Response.json(lead)

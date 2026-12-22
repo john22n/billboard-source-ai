@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import type { TranscriptItem } from '@/types/sales-call'
+import { speechRmsFloor } from './config'
 import { cleanSpeech, type Reason } from './speech'
 
 export { partialText } from './speech'
@@ -12,8 +13,19 @@ export type RawTurn = {
   speaker: Speaker
   rawText: string
   peakRms?: number
+  interrupted?: boolean
 }
-export type CaptureGap = { speaker?: Speaker; reason: string }
+export type CaptureGap = {
+  speaker?: Speaker
+  reason:
+    | 'track-unavailable'
+    | 'channel-failed'
+    | 'telemetry-unavailable'
+    | 'realtime-error'
+    | 'transcription-failed'
+    | 'turn-interrupted'
+    | 'all-quarantined'
+}
 type RawRecord = Omit<RawTurn, 'speaker'> & { speaker?: Speaker }
 type Quarantine = RawRecord & { reason: Reason; fragment: string }
 
@@ -49,7 +61,7 @@ const bareBrand = /^billboard source[.!?,]*$/i
 function silentStub(text: string, peakRms?: number) {
   return (
     peakRms !== undefined &&
-    peakRms < 0.005 &&
+    peakRms < speechRmsFloor &&
     /^(?:billboard source|thank you|thanks for watching|bye)[.!?,]*$/i.test(
       text,
     )
@@ -57,25 +69,30 @@ function silentStub(text: string, peakRms?: number) {
 }
 
 function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
-  const speech = records.map((record) =>
-    cleanSpeech(record.rawText, (reason, fragment) =>
-      quarantined.push({ ...record, reason, fragment }),
-    ),
-  )
-  let previousClause = ''
-  const active = speech.flatMap((text, index) => (text ? [index] : []))
-  const kept = [...speech]
-  active.forEach((index, position) => {
-    const text = speech[index]
-    const record = records[index]
-    const repeat = (offset: number) =>
-      records[active[position + offset]]?.speaker === record.speaker &&
-      bareBrand.test(speech[active[position + offset]])
-    if (silentStub(text, record.peakRms)) {
-      quarantined.push({ ...record, reason: 'silence', fragment: text })
-      kept[index] = ''
-      return
+  const speech = records.flatMap((record, index) => {
+    if (record.interrupted) {
+      quarantined.push({
+        ...record,
+        reason: 'interrupted',
+        fragment: record.rawText,
+      })
+      return []
     }
+    const sentences = cleanSpeech(record.rawText, (reason, fragment) =>
+      quarantined.push({ ...record, reason, fragment }),
+    )
+    if (sentences.length === 1 && silentStub(sentences[0], record.peakRms)) {
+      quarantined.push({ ...record, reason: 'silence', fragment: sentences[0] })
+      return []
+    }
+    return sentences.map((text) => ({ text, index, record }))
+  })
+  let previousClause = ''
+  const kept = records.map((): string[] => [])
+  speech.forEach(({ text, index, record }, position) => {
+    const repeat = (offset: number) =>
+      speech[position + offset]?.record.speaker === record.speaker &&
+      bareBrand.test(speech[position + offset]?.text ?? '')
     if (
       bareBrand.test(text) &&
       record.peakRms === undefined &&
@@ -84,11 +101,12 @@ function filterTurns(records: readonly RawRecord[], quarantined: Quarantine[]) {
       (repeat(-1) || repeat(1))
     ) {
       quarantined.push({ ...record, reason: 'repetition', fragment: text })
-      kept[index] = ''
+      return
     }
     if (!bareBrand.test(text)) previousClause = text
+    kept[index].push(text)
   })
-  return kept
+  return kept.map((sentences) => sentences.join(' '))
 }
 
 export function project(records: readonly RawTurn[]) {

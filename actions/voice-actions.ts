@@ -3,7 +3,6 @@
 import { createOpenAI } from '@ai-sdk/openai'
 import { generateText, streamText, Output } from 'ai'
 import { z } from 'zod'
-import OpenAI from 'openai'
 import { serverConfig } from '@/lib/config'
 import { getSession } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
@@ -59,15 +58,6 @@ async function authorizeAIAction() {
     return { success: false, error: 'Rate limit exceeded' } as const
   }
   return null
-}
-
-let openaiClient: OpenAI | null = null
-
-function getOpenAIClient() {
-  openaiClient ??= new OpenAI({
-    apiKey: serverConfig.openai.requireApiKey(),
-  })
-  return openaiClient
 }
 
 function getOpenAIProvider() {
@@ -166,10 +156,7 @@ export async function transcribeAudio(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await transcribeRecordedCall(
-      prepared.file,
-      (options) => getOpenAIClient().audio.transcriptions.create(options),
-    )
+    const transcription = await transcribeRecordedCall(prepared.file)
 
     return {
       success: true,

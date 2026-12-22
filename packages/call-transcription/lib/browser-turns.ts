@@ -1,11 +1,18 @@
 import type { RealtimeEvent } from './browser-transport'
+import { speechRmsFloor } from './config'
+import type { CaptureGap } from './integrity'
 
 type Window = { timestamp: number; peakRms?: number }
 type Options = {
   sample: () => number | undefined
   commit: () => void
-  gap: (reason: string) => void
-  update: (id: string, window: Window, text: string, final: boolean) => void
+  gap: (reason: CaptureGap['reason']) => void
+  update: (
+    id: string,
+    window: Window,
+    text: string,
+    state: 'partial' | 'final' | 'interrupted',
+  ) => void
 }
 
 export function trackTurns({ sample, commit, gap, update }: Options) {
@@ -32,7 +39,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
       return
     }
     peakRms = Math.max(peakRms ?? 0, value)
-    if (value >= 0.005) {
+    if (value >= speechRmsFloor) {
       started ??= Date.now()
       lastVoice = Date.now()
     }
@@ -66,7 +73,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
     const text = (deltas.get(id) ?? '') + delta
     deltas.set(id, text)
     if (!windows.has(id)) started ??= Date.now()
-    update(id, windows.get(id) ?? current(), text, false)
+    update(id, windows.get(id) ?? current(), text, 'partial')
   }
 
   function complete(id: string, transcript?: string) {
@@ -74,7 +81,12 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
     const window = windows.get(id) ?? awaitingAck.shift()
     if (!window) measure()
     const timing = window ?? current()
-    update(id, timing, transcript ?? deltas.get(id) ?? '', true)
+    update(
+      id,
+      timing,
+      transcript ?? deltas.get(id) ?? '',
+      transcript === undefined ? 'interrupted' : 'final',
+    )
     deltas.delete(id)
     windows.delete(id)
     if (!window) reset()
@@ -107,6 +119,9 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
   }
 
   function finish() {
+    for (const [id, text] of deltas) {
+      update(id, windows.get(id) ?? current(), text, 'interrupted')
+    }
     if (
       started !== undefined ||
       deltas.size ||

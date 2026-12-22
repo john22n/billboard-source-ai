@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server'
-import OpenAI from 'openai'
 import { generateText, Output } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { z } from 'zod'
@@ -15,15 +14,6 @@ import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import { transcribeRecordedCall } from '@/packages/call-transcription/server'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
-
-let openaiClient: OpenAI | null = null
-
-function getOpenAIClient() {
-  openaiClient ??= new OpenAI({
-    apiKey: serverConfig.openai.requireApiKey(),
-  })
-  return openaiClient
-}
 
 const fullAnalysisSchema = z.object({
   summary: z
@@ -119,9 +109,7 @@ export async function POST(req: NextRequest) {
       apiKey: serverConfig.openai.requireApiKey(),
     })
 
-    const transcription = await transcribeRecordedCall(file, (options) =>
-      getOpenAIClient().audio.transcriptions.create(options),
-    )
+    const transcription = await transcribeRecordedCall(file)
 
     const transcript = transcription.text
     if (transcription.durationSeconds !== undefined)
