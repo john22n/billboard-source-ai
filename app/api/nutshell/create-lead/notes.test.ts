@@ -547,6 +547,20 @@ const glossary =
 
 test.each([
   {
+    transcript: [
+      'Sales Rep: Thanks for calling Billboard Source.',
+      `Caller: ${glossary.replace('and LED', 'LED')}`,
+      'Caller: Sure! What do you need help with regarding billboard advertising sales?',
+      'Sales Rep: Out-of-home (OOH) advertising refers to advertising outside the home. It includes billboards and posters.',
+      'Caller: ###',
+      'Caller: Billboard Source.',
+      'Caller: Billboard Source.',
+      'Caller: I found Billboard Source online. I work at Denver Mazda.',
+    ].join('\n'),
+    spoken:
+      'Sales Rep: Thanks for calling Billboard Source.\nCaller: I found Billboard Source online. I work at Denver Mazda.',
+  },
+  {
     transcript: `Sales Rep: A sales call about billboard advertising. Terms include ${glossary}\nCaller: What is the CPM for a digital billboard?\nSales Rep: Terms include ${glossary}`,
     spoken: 'Caller: What is the CPM for a digital billboard?',
   },

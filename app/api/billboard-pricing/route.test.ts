@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server'
+import { generateText } from 'ai'
 import { expect, it, vi } from 'vitest'
 import { verifyMarketReceipt } from '@/lib/market-receipt'
 import { POST } from './route'
@@ -34,7 +35,9 @@ vi.mock('@/lib/dal', () => ({
 vi.mock('@/db', () => ({
   getDb: () => ({ execute: async () => ({ rows: row.id ? [row] : [] }) }),
 }))
-vi.mock('ai', () => ({ generateText: async () => ({ text: 'Dallas, TX' }) }))
+vi.mock('ai', () => ({
+  generateText: vi.fn(async () => ({ text: 'Dallas, TX' })),
+}))
 vi.mock('openai', () => ({
   default: class {
     embeddings = {
@@ -61,6 +64,10 @@ async function lookup() {
 
 it('binds displayed tiers to this inquiry and session, independent of later catalog edits', async () => {
   const { pricing, receipt } = await lookup()
+  expect(vi.mocked(generateText).mock.calls[0][0]).toMatchObject({
+    model: { modelId: 'gpt-6-luna' },
+    providerOptions: { openai: { reasoningEffort: 'none' } },
+  })
   expect(pricing).toMatchObject({
     locationId: 18,
     target: 'Dallas, TX',

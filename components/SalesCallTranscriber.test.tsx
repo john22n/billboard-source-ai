@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
@@ -19,7 +20,7 @@ const mocks = vi.hoisted(() => ({
     {
       id: '1',
       text: 'Looking for billboards.',
-      speaker: 'caller',
+      speaker: 'caller' as const,
       timestamp: Date.parse('2026-09-24T14:35:00Z'),
     },
   ],
@@ -36,10 +37,20 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
     microphoneStatus: 'connected',
   }),
 }))
+function extractionFixture() {
+  const call = createLiveCallTranscription()
+  for (const { text, ...turn } of mocks.transcripts) {
+    call.appendTurn({ ...turn, rawText: text })
+  }
+  const { formatted, extractionReady } = call.getSnapshot()
+  return { formatted, extractionReady }
+}
+
 vi.mock('@/hooks/useOpenAITranscription', () => ({
   useOpenAITranscription: () => ({
     startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
+    ...extractionFixture(),
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
           {
@@ -149,22 +160,24 @@ it('extracts each successful live transcript once, then runs the final pass', as
     })
   mocks.submit.mockClear()
   mocks.transcripts = [
-    {
-      ...original[0],
-      text: 'We need a digital billboard near the airport in Denver for three months.',
-    },
+    { ...original[0], text: 'We need a digital billboard.' },
+    { ...original[0], id: '2', text: 'Near the airport in Denver.' },
   ]
   try {
     await render()
     tick()
     expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(mocks.submit).toHaveBeenCalledWith({
+      transcript:
+        'Caller: We need a digital billboard.\nCaller: Near the airport in Denver.',
+    })
     finish()
     await render()
     tick()
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     mocks.transcripts = [
       ...mocks.transcripts,
-      { ...original[0], id: '2', text: 'Start in April.' },
+      { ...original[0], id: '3', text: 'Start in April.' },
     ]
     await render()
     tick()

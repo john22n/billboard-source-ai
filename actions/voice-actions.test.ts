@@ -26,7 +26,7 @@ it('returns validated structured output without SDK deprecation warnings', async
     Response.json({
       id: 'resp_test',
       created_at: 1,
-      model: 'gpt-4o-mini',
+      model: 'gpt-6-luna',
       output: [
         {
           id: 'msg_test',
@@ -60,7 +60,7 @@ it('keeps accepting system instructions in chat history across SDK upgrades', as
       return Response.json({
         id: 'resp_test',
         created_at: 1,
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         output: [
           {
             id: 'msg_test',
@@ -84,9 +84,10 @@ it('keeps accepting system instructions in chat history across SDK upgrades', as
   ).toEqual({ success: true, response: 'Hello, Mara.' })
   expect(sent?.url).toBe('https://api.openai.com/v1/responses')
   expect(await sent?.json()).toMatchObject({
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
+    reasoning: { effort: 'none' },
     input: [
-      { role: 'system', content: 'Greet the user by name.' },
+      { role: 'developer', content: 'Greet the user by name.' },
       {
         role: 'user',
         content: [{ type: 'input_text', text: 'My name is Mara.' }],

@@ -6,14 +6,18 @@ import { getSession } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
 import { z } from 'zod'
 import { aiModels } from '@/lib/ai-models'
+import {
+  createLiveTranscriptionToken,
+  transcribeRecordedCall,
+  sanitizeCallTranscript,
+} from '@/packages/call-transcription/server'
 
 const MAX_TEXT = 100_000
 const MAX_BASE64_AUDIO = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 4
 const transcriptionOptionsSchema = z
   .object({
-    language: z.string().max(20).optional(),
-    speakerLabels: z.boolean().optional(),
-    customInstructions: z.string().max(MAX_TEXT).optional(),
+    language: z.literal('en').optional(),
+    speakerLabels: z.literal(false).optional(),
   })
   .strict()
   .optional()
@@ -69,47 +73,17 @@ export async function createTranscriptionSession(options?: {
     if (denied) return denied
     const input = transcriptionOptionsSchema.safeParse(options)
     if (!input.success) {
-      return { success: false, error: 'Input too large' }
+      return { success: false, error: 'Unsupported transcription options' }
     }
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await fetch(
-      'https://api.openai.com/v1/realtime/client_secrets',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openaiApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: aiModels.transcription,
-          voice: 'alloy',
-          modalities: ['text'],
-          instructions:
-            input.data?.customInstructions ||
-            'Transcribe the sales call accurately. Identify different speakers. Include timestamps.',
-          input_audio_format: 'pcm16',
-          input_audio_transcription: {
-            model: aiModels.fileTranscription,
-          },
-          turn_detection: null,
-        }),
-      },
-    )
-
-    if (!response.ok) {
-      const errorData = await response.json()
-      throw new Error(
-        errorData.error?.message || 'Failed to create transcription session',
-      )
-    }
-
-    const data = await response.json()
+    const token = await createLiveTranscriptionToken(openaiApiKey)
+    if (!token) return { success: false, error: 'Request failed' }
     return {
       success: true,
-      token: data.client_secret.value,
-      sessionId: data.id,
-      expiresAt: data.expires_at,
+      token: token.value,
+      sessionId: token.sessionId,
+      expiresAt: token.expiresAt,
     }
   } catch {
     console.error('Error creating transcription session')
@@ -130,26 +104,13 @@ export async function transcribeAudioFile(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: prepared.file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-      response_format: 'verbose_json',
-      timestamp_granularities: ['word', 'segment'],
-    })
-
-    const verboseTranscription = transcription as typeof transcription & {
-      segments?: unknown
-      words?: unknown
-      duration?: number
-    }
+    const transcription = await transcribeRecordedCall(prepared.file)
 
     return {
       success: true,
-      text: transcription.text,
-      segments: verboseTranscription.segments,
-      words: verboseTranscription.words,
-      duration: verboseTranscription.duration,
+      ...transcription,
+      words: [],
+      duration: transcription.durationSeconds,
     }
   } catch {
     console.error('Error transcribing audio file')
@@ -169,7 +130,8 @@ export async function analyzeSalesCall(transcript: string) {
       return { success: false, error: 'Input too large' }
     }
     const completion = await getOpenAIClient().chat.completions.create({
-      model: aiModels.salesAnalysis,
+      model: aiModels.text,
+      reasoning_effort: 'none',
       messages: [
         {
           role: 'system',
@@ -184,7 +146,7 @@ Format your response as structured JSON.`,
         },
         {
           role: 'user',
-          content: `Analyze this sales call transcript:\n\n${input.data}`,
+          content: `Analyze this sales call transcript:\n\n${sanitizeCallTranscript(input.data)}`,
         },
       ],
       response_format: { type: 'json_object' },

@@ -3,11 +3,11 @@
 import { createOpenAI } from '@ai-sdk/openai'
 import { generateText, streamText, Output } from 'ai'
 import { z } from 'zod'
-import OpenAI from 'openai'
 import { serverConfig } from '@/lib/config'
 import { getSession } from '@/lib/auth'
 import { rateLimit } from '@/lib/rate-limit'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
+import { transcribeRecordedCall } from '@/packages/call-transcription/server'
 
 const MAX_TEXT = 100_000
 const MAX_BASE64_AUDIO = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 4
@@ -60,63 +60,10 @@ async function authorizeAIAction() {
   return null
 }
 
-let openaiClient: OpenAI | null = null
-
-function getOpenAIClient() {
-  openaiClient ??= new OpenAI({
-    apiKey: serverConfig.openai.requireApiKey(),
-  })
-  return openaiClient
-}
-
 function getOpenAIProvider() {
   return createOpenAI({
     apiKey: serverConfig.openai.requireApiKey(),
   })
-}
-
-export async function createRealtimeSession() {
-  try {
-    const denied = await authorizeAIAction()
-    if (denied) return denied
-    const openaiApiKey = serverConfig.openai.requireApiKey()
-
-    const response = await fetch(
-      'https://api.openai.com/v1/realtime/sessions',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openaiApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: aiModels.realtimeVoice,
-          voice: 'alloy',
-        }),
-      },
-    )
-
-    if (!response.ok) {
-      const errorData = await response.json()
-      throw new Error(
-        errorData.error?.message ||
-          `Failed to create session: ${response.statusText}`,
-      )
-    }
-
-    const data = await response.json()
-    return {
-      success: true,
-      token: data.client_secret.value,
-      sessionId: data.id,
-    }
-  } catch {
-    console.error('Error creating realtime session')
-    return {
-      success: false,
-      error: 'Request failed',
-    }
-  }
 }
 
 export async function generateTextResponse(prompt: string) {
@@ -127,6 +74,7 @@ export async function generateTextResponse(prompt: string) {
     if (!input.success) return { success: false, error: 'Input too large' }
     const { text } = await generateText({
       model: getOpenAIProvider()(aiModels.text),
+      providerOptions: textProviderOptions,
       prompt: input.data,
     })
 
@@ -151,6 +99,7 @@ export async function streamTextResponse(prompt: string) {
     if (!input.success) return { success: false, error: 'Input too large' }
     const result = await streamText({
       model: getOpenAIProvider()(aiModels.text),
+      providerOptions: textProviderOptions,
       prompt: input.data,
     })
 
@@ -181,7 +130,7 @@ export async function generateStructuredResponse(prompt: string) {
         }),
       }),
       prompt: input.data,
-      temperature: 0.2,
+      providerOptions: textProviderOptions,
     })
 
     return {
@@ -207,49 +156,14 @@ export async function transcribeAudio(
     const prepared = prepareAudioFile(audioBase64, filename)
     if ('error' in prepared) return { success: false, error: prepared.error }
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: prepared.file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-    })
+    const transcription = await transcribeRecordedCall(prepared.file)
 
     return {
       success: true,
-      text: transcription.text,
+      ...transcription,
     }
   } catch {
     console.error('Error transcribing audio')
-    return {
-      success: false,
-      error: 'Request failed',
-    }
-  }
-}
-
-export async function generateSpeech(
-  text: string,
-  voice: 'alloy' | 'echo' | 'fable' | 'onyx' | 'nova' | 'shimmer' = 'alloy',
-) {
-  try {
-    const denied = await authorizeAIAction()
-    if (denied) return denied
-    const input = textSchema.safeParse(text)
-    if (!input.success) return { success: false, error: 'Input too large' }
-    const mp3 = await getOpenAIClient().audio.speech.create({
-      model: aiModels.speech,
-      voice: voice,
-      input: input.data,
-      response_format: 'mp3',
-    })
-
-    const buffer = Buffer.from(await mp3.arrayBuffer())
-    return {
-      success: true,
-      audio: buffer.toString('base64'),
-      contentType: 'audio/mpeg',
-    }
-  } catch {
-    console.error('Error generating speech')
     return {
       success: false,
       error: 'Request failed',
@@ -269,6 +183,7 @@ export async function chatCompletion(
     }
     const { text } = await generateText({
       model: getOpenAIProvider()(aiModels.text),
+      providerOptions: textProviderOptions,
       allowSystemInMessages: true,
       messages: input.map((msg) => ({
         role: msg.role,

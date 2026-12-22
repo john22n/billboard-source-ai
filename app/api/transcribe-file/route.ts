@@ -1,28 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server'
-import OpenAI from 'openai'
 import { generateText, Output } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
-import { logOpenAIDurationUsage, logOpenAITokenUsage } from '@/lib/dal'
+import {
+  createPendingLog,
+  logOpenAIDurationUsage,
+  logOpenAITokenUsage,
+} from '@/lib/dal'
 import {
   configErrorResponseBody,
   isMissingConfig,
   serverConfig,
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
+import { transcribeRecordedCall } from '@/packages/call-transcription/server'
 
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
-
-let openaiClient: OpenAI | null = null
-
-function getOpenAIClient() {
-  openaiClient ??= new OpenAI({
-    apiKey: serverConfig.openai.requireApiKey(),
-  })
-  return openaiClient
-}
 
 const fullAnalysisSchema = z.object({
   summary: z
@@ -118,24 +113,24 @@ export async function POST(req: NextRequest) {
       apiKey: serverConfig.openai.requireApiKey(),
     })
 
-    const transcription = await getOpenAIClient().audio.transcriptions.create({
-      file: file,
-      model: aiModels.fileTranscription,
-      language: 'en',
-      prompt:
-        'Billboard, billboard advertising, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, LED, Nutshell, Billboard Source',
-      response_format: 'verbose_json',
-      timestamp_granularities: ['segment'],
-    })
+    const transcription = await transcribeRecordedCall(file)
 
     const transcript = transcription.text
-    await logOpenAIDurationUsage({
-      userId: session.userId,
-      model: aiModels.fileTranscription,
-      durationSeconds: transcription.usage?.seconds ?? transcription.duration,
-      sessionId: 'transcribe-file:audio',
-    })
-    console.log('✅ Transcription complete, analyzing...')
+    if (transcription.durationSeconds === undefined)
+      await createPendingLog(
+        session.userId,
+        'transcribe-file:audio',
+        aiModels.fileTranscription,
+      )
+    else
+      await logOpenAIDurationUsage({
+        userId: session.userId,
+        model: aiModels.fileTranscription,
+        durationSeconds: transcription.durationSeconds,
+        sessionId: 'transcribe-file:audio',
+      })
+    if (!transcript)
+      return NextResponse.json({ ...transcription, analysis: null })
 
     const analysisResult = await generateText({
       model: openaiProvider(aiModels.text),
@@ -143,7 +138,7 @@ export async function POST(req: NextRequest) {
       system: `You are a sales call analyst. Analyze this sales call transcript and extract all relevant information.
 Be thorough and only include information that was explicitly mentioned. Use null for missing fields.`,
       prompt: transcript,
-      temperature: 0.2,
+      providerOptions: textProviderOptions,
     })
     await logOpenAITokenUsage({
       userId: session.userId,
@@ -156,8 +151,7 @@ Be thorough and only include information that was explicitly mentioned. Use null
     console.log('✅ Analysis complete')
 
     return NextResponse.json({
-      text: transcript,
-      segments: transcription.segments,
+      ...transcription,
       analysis,
     })
   } catch (error: unknown) {

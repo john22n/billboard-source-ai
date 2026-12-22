@@ -1,0 +1,261 @@
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+import type { TranscriptItem } from '@/types/sales-call'
+import { bareBrand, speechRmsFloor } from './config'
+import { cleanSpeech, partialText, sentences, type Reason } from './speech'
+
+type Speaker = NonNullable<TranscriptItem['speaker']>
+export type RawTurn = {
+  id: string
+  timestamp: number
+  speaker: Speaker
+  rawText: string
+  peakRms?: number
+  interrupted?: boolean
+}
+export type CaptureGap = {
+  speaker?: Speaker
+  reason:
+    | 'track-unavailable'
+    | 'channel-failed'
+    | 'telemetry-unavailable'
+    | 'realtime-error'
+    | 'transcription-failed'
+    | 'turn-interrupted'
+    | 'all-quarantined'
+}
+type RawRecord = Omit<RawTurn, 'speaker'> & { speaker?: Speaker }
+type Quarantine = RawRecord & { reason: Reason; fragment: string }
+
+function freezeItems<T extends object>(items: T[]) {
+  items.forEach((item) => Object.freeze(item))
+  Object.freeze(items)
+  return items
+}
+
+const encoder = new TextEncoder()
+
+function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
+  records: RawRecord[],
+  quarantined: T[],
+  formatted: string,
+  contentHash = bytesToHex(sha256(encoder.encode(JSON.stringify(records)))),
+) {
+  const captureGaps: CaptureGap[] = []
+  if (!formatted && records.some((record) => record.rawText.trim()))
+    captureGaps.push({ reason: 'all-quarantined' })
+  return {
+    sourceVersion: Object.freeze({
+      records: freezeItems(records),
+      contentHash,
+    }),
+    quarantined: freezeItems(quarantined),
+    captureGaps: freezeItems(captureGaps),
+  }
+}
+
+function silentStub(text: string, peakRms?: number) {
+  return (
+    peakRms !== undefined &&
+    peakRms < speechRmsFloor &&
+    (bareBrand.test(text) ||
+      /^(?:thank you|thanks for watching|bye)[.!?,]*$/i.test(text))
+  )
+}
+
+type Fragment = {
+  text: string
+  index: number
+  record: RawRecord
+  speaker?: Speaker
+}
+
+const nameRequest =
+  /\b(?:repeat|say|spell|confirm|tell me|give me)\b.{0,60}\b(?:name|company|again)\b/i
+
+function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
+  let previousClause = ''
+  return speech.filter(({ text, record }, position) => {
+    if (!bareBrand.test(text)) {
+      previousClause = text
+      return true
+    }
+    const repeat = (offset: number) =>
+      speech[position + offset]?.speaker === record.speaker &&
+      bareBrand.test(speech[position + offset]?.text ?? '')
+    if (
+      record.peakRms === undefined &&
+      previousClause &&
+      !previousClause.endsWith('?') &&
+      !nameRequest.test(previousClause) &&
+      (repeat(-1) || repeat(1))
+    ) {
+      quarantined.push({ ...record, reason: 'repetition', fragment: text })
+      return false
+    }
+    return true
+  })
+}
+
+function prepare(record: RawRecord) {
+  const fragments: Fragment[] = []
+  const rejected: Quarantine[] = []
+  if (record.interrupted)
+    rejected.push({
+      ...record,
+      reason: 'interrupted',
+      fragment: record.rawText,
+    })
+  else
+    for (const text of sentences(record.rawText)) {
+      if (silentStub(text, record.peakRms))
+        rejected.push({ ...record, reason: 'silence', fragment: text })
+      else fragments.push({ text, index: 0, record, speaker: record.speaker })
+    }
+  return { fragments, rejected }
+}
+
+function filterTurns(
+  records: ReturnType<typeof prepare>[],
+  quarantined: Quarantine[],
+) {
+  const fragments = records.flatMap(({ fragments, rejected }, index) => {
+    for (const item of rejected) quarantined.push(item)
+    for (const fragment of fragments) fragment.index = index
+    return fragments
+  })
+  const discard = ({ record, text }: Fragment, reason: Reason) =>
+    quarantined.push({ ...record, reason, fragment: text })
+  let speech = fragments
+  let lecture: Fragment | undefined
+  while (speech.length) {
+    const previousLength = speech.length
+    const cleaned = cleanSpeech(speech, discard)
+    lecture ??= cleaned.lecture
+    speech = removeRepetitions(cleaned.speech, quarantined)
+    if (speech.length === previousLength) break
+  }
+  const kept = records.map((): string[] => [])
+  for (const { text, index } of speech) kept[index].push(text)
+  return {
+    lines: kept.map((parts) => parts.join(' ')),
+    lecture: lecture?.record,
+  }
+}
+
+function formatSpeech(text: string, speaker?: Speaker) {
+  if (!speaker) return text
+  return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
+}
+
+export function createProjection() {
+  const records: RawTurn[] = []
+  const prepared: ReturnType<typeof prepare>[] = []
+  const visible = new Map<RawTurn, TranscriptItem>()
+  const prefixes = [sha256.create().update(encoder.encode('['))]
+  let lecture: RawRecord | undefined
+
+  function insertionPoint(timestamp: number) {
+    return records.findLastIndex((item) => item.timestamp <= timestamp) + 1
+  }
+
+  function snapshot(offset: number) {
+    prefixes.length = offset + 1
+    for (let i = offset; i < records.length; i++) {
+      const json = (i ? ',' : '') + JSON.stringify(records[i])
+      prefixes.push(prefixes[i].clone().update(encoder.encode(json)))
+    }
+    const digest = prefixes[records.length]
+      .clone()
+      .update(encoder.encode(']'))
+      .digest()
+    const quarantined: Quarantine[] = []
+    const filtered = filterTurns(prepared, quarantined)
+    lecture = filtered.lecture
+    const turns: TranscriptItem[] = []
+    filtered.lines.forEach((text, index) => {
+      if (!text) return
+      const record = records[index]
+      let turn = visible.get(record)
+      if (turn?.text !== text) {
+        const { id, timestamp, speaker } = record
+        turn = { id, timestamp, speaker, text, isFinal: true }
+        visible.set(record, turn)
+      }
+      turns.push(turn)
+    })
+    const formatted = turns
+      .map((turn) => formatSpeech(turn.text, turn.speaker))
+      .join('\n')
+    return {
+      turns: freezeItems(turns),
+      formatted,
+      extractionReady: formatted.length > 50,
+      ...evidence([...records], quarantined, formatted, bytesToHex(digest)),
+    }
+  }
+
+  return {
+    initial: snapshot(0),
+    append(turn: RawTurn) {
+      const record = Object.freeze({ ...turn })
+      const offset = insertionPoint(turn.timestamp)
+      records.splice(offset, 0, record)
+      prepared.splice(offset, 0, prepare(record))
+      return snapshot(offset)
+    },
+    partialText(raw: string, speaker: Speaker, timestamp: number) {
+      const end = insertionPoint(timestamp)
+      const context =
+        end === records.length
+          ? lecture
+          : filterTurns(prepared.slice(0, end), []).lecture
+      return partialText(raw, context?.speaker === speaker)
+    },
+  }
+}
+
+function cleanLines(raw: string, quarantined: Quarantine[]) {
+  const lines = raw.split(/\r?\n/).map((line, index): RawRecord => {
+    const label = line.match(/^\s*(Sales Rep|Caller):\s*/i)
+    const speaker = label
+      ? label[1].toLowerCase() === 'caller'
+        ? 'caller'
+        : 'agent'
+      : undefined
+    return {
+      id: String(index),
+      timestamp: 0,
+      speaker,
+      rawText: line.slice(label?.[0].length ?? 0),
+    }
+  })
+  return filterTurns(lines.map(prepare), quarantined)
+    .lines.map(
+      (text, index) => text && formatSpeech(text, lines[index].speaker),
+    )
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function sanitizeCallTranscript(raw: string) {
+  return cleanLines(raw, [])
+}
+
+export function recordedEvidence(rawText: string) {
+  const quarantined: Quarantine[] = []
+  const text = cleanLines(rawText, quarantined)
+  const record = { id: 'recording', timestamp: 0, rawText }
+  return {
+    text,
+    ...evidence(
+      [record],
+      quarantined.map(({ reason, fragment }) => ({
+        id: record.id,
+        reason,
+        fragment,
+      })),
+      text,
+    ),
+  }
+}

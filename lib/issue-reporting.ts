@@ -6,7 +6,7 @@ import twilio from 'twilio'
 import { z } from 'zod'
 import { isConfigError, serverConfig } from '@/lib/config'
 import { logOpenAITokenUsage } from '@/lib/dal'
-import { aiModels } from '@/lib/ai-models'
+import { aiModels, textProviderOptions } from '@/lib/ai-models'
 import type {
   IssueDiagnosis,
   IssueReportInput,
@@ -736,6 +736,7 @@ async function analyzeDiagnostics(
     )
     const result = await generateText({
       model: openai(aiModels.text),
+      providerOptions: textProviderOptions,
       output: Output.object({ schema: diagnosisSchema }),
       abortSignal: AbortSignal.timeout(35_000),
       system: `You are a production incident triage assistant for a Next.js application that uses Twilio Voice and TaskRouter on Vercel.
