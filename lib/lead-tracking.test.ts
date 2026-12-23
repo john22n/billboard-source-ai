@@ -801,6 +801,125 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'tracks verified web notifications after cleanup without enrolling unrelated leads',
+  async () => {
+    const hydration = await import('./lead-notifications/hydrate')
+    const { POST: webhook } = await import('../app/api/webhooks/nutshell/route')
+    const { deleteExpiredNotifications } =
+      await import('./lead-notifications/store')
+    vi.stubEnv('NUTSHELL_WEBHOOK_SECRET', 's'.repeat(32))
+    vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
+    vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2025-01-01T00:00:00Z')
+    vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'rep@example.test')
+    const hydrate = vi
+      .spyOn(hydration, 'hydrateLead')
+      .mockImplementation(async (id) =>
+        id === '505-leads'
+          ? {
+              status: 'eligible',
+              companyName: 'Company',
+              leadCreatedAt: new Date(created),
+              leadUrl: 'https://app.nutshell.com/lead/505',
+              assigneeEmail: 'rep@example.test',
+              assigneeId: '2-users',
+              assignmentEventId: '1-events',
+            }
+          : { status: 'excluded', reason: 'source_or_cutoff' },
+      )
+    const send = (action: string, event: number) =>
+      webhook(
+        new Request(
+          `http://localhost/api/webhooks/nutshell?token=${'s'.repeat(32)}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              events: [
+                {
+                  id: `${event}-events`,
+                  payloadType: 'leads',
+                  action,
+                  links: { payloads: ['505-leads', '999-leads'] },
+                },
+              ],
+            }),
+          },
+        ),
+      )
+    try {
+      await send('create', 5001)
+      await Promise.all(tasks.map((task) => task()))
+      await pool.query(
+        `UPDATE lead_notifications SET cleared_at=now()-interval '8 days'`,
+      )
+      expect(await deleteExpiredNotifications()).toBe(1)
+      const customFields = {
+        "ADV's Budget": '$700 per month',
+        Budget: '100',
+        'Rate Estimate': '$950',
+        'Notes:': 'private',
+      }
+      vi.stubGlobal('fetch', async () =>
+        Response.json({
+          result: {
+            id: 505,
+            rev: 'a',
+            status: 0,
+            milestone: null,
+            stageset: null,
+            assignee: null,
+            sources: [{ id: 35 }],
+            customFields,
+            value: { amount: 6000, currency: 'USD' },
+          },
+        }),
+      )
+      vi.setSystemTime(new Date('2026-01-01T01:00:00Z'))
+      await pool.query('UPDATE lead_tracking_inbox SET next_attempt_at=now()')
+      expect(await processLeadTracking()).toMatchObject({
+        processed: 1,
+        failed: 0,
+      })
+      customFields['Rate Estimate'] = '$990'
+      expect(await (await send('update', 5002)).json()).toMatchObject({
+        trackingAccepted: 1,
+      })
+      expect(await (await send('update', 5002)).json()).toMatchObject({
+        trackingAccepted: 0,
+      })
+      await processLeadTracking()
+      const { history } = await readTrackedLead(505)
+      expect(history.map((row) => row.kind)).toEqual(['baseline', 'value'])
+      expect(history[0].current).toMatchObject({
+        budget: { low: '700' },
+        rateEstimate: { low: '950' },
+        value: '6000',
+      })
+      expect(await report(deadline)).toMatchObject([
+        {
+          lead_id: 505,
+          channel: 'web',
+          intake: null,
+          nutshell_budget: { low: '700' },
+          nutshell_rate_estimate: { low: '990' },
+          latest_amount: '6000',
+          won_amount: null,
+        },
+      ])
+      expect(
+        (
+          await pool.query(
+            'SELECT * FROM nutshell_leads WHERE nutshell_lead_id=505',
+          )
+        ).rowCount,
+      ).toBe(0)
+    } finally {
+      hydrate.mockRestore()
+      vi.useRealTimers()
+    }
+  },
+)
+
+it.skipIf(!enabled)(
   'failed recovery leads do not starve later stale leads',
   async () => {
     await pool.query(
