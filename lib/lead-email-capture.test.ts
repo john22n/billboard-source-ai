@@ -288,7 +288,7 @@ test('captures verified web exchanges and measures the first human email to a li
     { to: rep },
   ]
   const contacts = [
-    { id: '3-contacts', emails: [{ value: buyer }] },
+    { id: '3-contacts', emails: [{ value: null }, { value: buyer }] },
     { id: '4-contacts', emails: [{ value: 'other@client.test' }] },
   ]
   const emails = messages.map(
@@ -390,6 +390,17 @@ test('captures verified web exchanges and measures the first human email to a li
     },
   ])
   expect(JSON.stringify(rows)).not.toMatch(/@|Private email/)
+  expect(
+    (
+      await pool.query(
+        `SELECT email_id, customer_outreach FROM lead_email_versions WHERE email_id IN ('108-emails','110-emails','111-emails') ORDER BY email_id`,
+      )
+    ).rows,
+  ).toEqual([
+    { email_id: '108-emails', customer_outreach: true },
+    { email_id: '110-emails', customer_outreach: false },
+    { email_id: '111-emails', customer_outreach: null },
+  ])
   expect(
     (await pool.query('SELECT email_capture_request_id FROM web_leads')).rows[0]
       .email_capture_request_id,

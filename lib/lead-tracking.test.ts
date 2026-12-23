@@ -803,9 +803,15 @@ it.skipIf(!enabled)(
   },
 )
 
-it.skipIf(!enabled)(
-  'enrolls a verified web lead once while its notification awaits a unique email',
-  async () => {
+it
+  .skipIf(!enabled)
+  .each([
+    'assignee_email_ambiguous',
+    'company_join_missing',
+    'display_name_missing',
+  ])(
+  'enrolls a verified web lead once while notification is pending: %s',
+  async (reason) => {
     const { processLeadNotifications } =
       await import('./lead-notifications/processor')
     vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
@@ -819,14 +825,19 @@ it.skipIf(!enabled)(
       leads: [
         {
           id,
-          name: 'Example',
+          name: reason === 'display_name_missing' ? ' ' : 'Example',
           createdTime: { timestamp: 1800000000 },
           htmlUrl: 'https://app.nutshell.com/lead/506',
-          links: { sources: ['35-sources'], accounts: [] },
+          links: {
+            sources: ['35-sources'],
+            accounts: reason === 'company_join_missing' ? ['20-accounts'] : [],
+          },
         },
       ],
     }
-    const emails = ['first@example.test', 'second@example.test']
+    const emails = ['first@example.test']
+    if (reason === 'assignee_email_ambiguous')
+      emails.push('second@example.test')
     const history = {
       meta: {},
       events: [
@@ -871,7 +882,7 @@ it.skipIf(!enabled)(
           `SELECT status,last_reason FROM nutshell_webhook_inbox WHERE lead_id='506-leads'`,
         )
       ).rows,
-    ).toEqual([{ status: 'pending', last_reason: 'assignee_email_ambiguous' }])
+    ).toEqual([{ status: 'pending', last_reason: reason }])
     expect(
       (
         await pool.query(
@@ -888,7 +899,9 @@ it.skipIf(!enabled)(
     ).toEqual([
       { initial_assignee: '302-users', assignment_event_id: '511-events' },
     ])
-    emails.pop()
+    emails.length = 1
+    lead.leads[0].name = 'Example'
+    lead.leads[0].links.accounts = []
     await pool.query(
       `UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id='506-leads'`,
     )

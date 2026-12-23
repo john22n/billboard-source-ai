@@ -9,24 +9,26 @@ it.each([
   'Caller: I can spend $500 per month?',
   'Caller: My budget is $900. Or maybe $1,500.',
   'Caller: My monthly budget is $2,500 per 4 weeks.',
+  'Caller: My monthly budget is $2,500 for the entire campaign.',
+  'Caller: My monthly budget is $2,500 for the year.',
+  'Caller: I can spend $2,500 per month for the whole campaign.',
 ])('does not infer a definite budget from %s', (speech) => {
   expect(spokenBudget(speech)).toBeUndefined()
 })
 
-it.each(['$2,500 per market', '$2,500 per month per market'])(
-  'keeps the monthly period and market scope for %s',
-  (value) => {
-    expect(
-      spokenBudget(`Caller: My monthly budget is ${value}.`),
-    ).toMatchObject({
-      text: '$2,500 per month per market',
-      low: '2500',
-      currency: 'USD',
-      period: 'month',
-      scope: 'market',
-    })
-  },
-)
+it.each([
+  '$2,500 per market',
+  '$2,500 per month per market',
+  '$2,500 per market for Denver',
+])('keeps the monthly period and market scope for %s', (value) => {
+  expect(spokenBudget(`Caller: My monthly budget is ${value}.`)).toMatchObject({
+    text: '$2,500 per month per market',
+    low: '2500',
+    currency: 'USD',
+    period: 'month',
+    scope: 'market',
+  })
+})
 
 it('keeps missing currency unknown and preserves monetary ranges', () => {
   expect(spokenBudget('Caller: Our budget is 2500 per month.')).toEqual({
