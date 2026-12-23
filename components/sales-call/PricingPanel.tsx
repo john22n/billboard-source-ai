@@ -57,7 +57,7 @@ export function PricingPanel() {
       } catch {
         replaceInquiry(pending, { ...pending, status: 'failed' })
       }
-    }, 800)
+    }, 300)
     return () => clearTimeout(timer)
   }, [inquiry, currentLocation, replaceInquiry])
 

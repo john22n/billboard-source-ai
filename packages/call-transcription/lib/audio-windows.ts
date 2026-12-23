@@ -15,7 +15,6 @@ export function trackAudioWindows(
   let lastVoiceAt: number | undefined
   let peakRms: number | undefined
   let missingSamples = false
-  let streaming = false
   let capturing = true
 
   function measure() {
@@ -48,7 +47,6 @@ export function trackAudioWindows(
     windowStartedAt = Date.now()
     speechStartedAt = lastVoiceAt = peakRms = undefined
     missingSamples = false
-    streaming = false
   }
 
   function tick() {
@@ -101,8 +99,7 @@ export function trackAudioWindows(
     tick,
     flush() {
       capturing = false
-      if (!streaming && (speechStartedAt !== undefined || missingSamples))
-        commitWindow()
+      if (speechStartedAt !== undefined || missingSamples) commitWindow()
     },
     reject,
     acknowledge,
@@ -114,7 +111,6 @@ export function trackAudioWindows(
     partial(id: string) {
       const window = acknowledged.get(id) ?? pending.values().next().value
       if (window) return window
-      streaming = true
       speechStartedAt ??= Date.now()
       return current()
     },

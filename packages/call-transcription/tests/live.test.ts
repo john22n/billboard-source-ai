@@ -203,6 +203,7 @@ it('commits the last words on hangup and closes on the final without waiting for
   const call = harness()
   await call.start({ caller: stream, agent: stream })
   call.sample(0.12, 320)
+  call.emit(0, delta, 'last', 'My number')
   call.stop()
   call.stop()
   expect(call.channels[0].captureSignal.aborted).toBe(true)
@@ -213,7 +214,7 @@ it('commits the last words on hangup and closes on the final without waiting for
     'input_audio_buffer.commit',
   ])
   call.emit(0, 'input_audio_buffer.committed', 'last')
-  call.emit(0, delta, 'last', 'My number')
+  call.emit(0, delta, 'last', ' is')
   expect(call.channels[0].signal.aborted).toBe(false)
   call.emit(0, completed, 'last', 'My number is 555-1234.')
   expect(call.channels[0].signal.aborted).toBe(true)
@@ -252,8 +253,12 @@ it('records an interrupted turn as a gap and stops sending after hangup', async 
   call.emit(0, delta, 'incomplete', ' My number')
   call.emit(0, delta, 'incomplete', ' is ')
   call.stop()
+  expect(call.send).toHaveBeenLastCalledWith({
+    type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
+  })
   call.sample(0, 20000)
-  expect(call.send).toHaveBeenCalledTimes(1)
+  expect(call.send).toHaveBeenCalledTimes(2)
   expect(call.getSnapshot().captureGaps).toContainEqual({
     speaker: 'caller',
     reason: 'turn-interrupted',
