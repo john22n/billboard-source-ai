@@ -69,7 +69,7 @@ interface NutshellLeadRequest {
   notes: string
   sendOver: string[]
 
-  budget: string
+  budget?: string
 
   ballpark: string
 
@@ -348,7 +348,7 @@ function addMappedCustomFields(
 ) {
   const mappings: [keyof NutshellLeadRequest, string][] = [
     ['boardType', 'OOH Type of Interest'],
-    ['budget', 'Budget'],
+    ['budget', "ADV's Budget"],
     ['ballpark', 'Rate Estimate'],
     ['yearsInBusiness', 'Business Age'],
     ['targetAudience', 'Consumer Target'],
@@ -630,7 +630,10 @@ export async function POST(req: NextRequest) {
     const contactIds = await resolveContacts(data, accountId, credentials)
     const tags = buildTags(data)
     const pipeline = await resolvePipeline(credentials)
-    const customFields = buildCustomFields(data)
+    const customFields = buildCustomFields({
+      ...data,
+      budget: capture.intake.budget?.text,
+    })
     const noteParts = buildNote(data)
     const sourceId = await resolveSource(credentials)
     const { lead, description } = buildLeadPayload({

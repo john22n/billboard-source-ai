@@ -84,7 +84,8 @@ beforeAll(async () => {
   }
   await source.query(`DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
     DROP TABLE lead_tracking_history,lead_tracking_inbox,lead_tracking_state;
-    DROP TABLE lead_market_inquiries;
+    DROP VIEW tracking_candidates;
+    DROP TABLE web_leads,lead_market_inquiries;
     DROP TABLE lead_notifications,nutshell_webhook_inbox,nutshell_lead_summary_snapshot,lead_discovery_state;
     ALTER TABLE art_wizard_settings DROP COLUMN image_settings;
     ALTER TABLE nutshell_leads DROP COLUMN intake;

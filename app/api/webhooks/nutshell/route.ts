@@ -6,6 +6,7 @@ import {
   leadTrackingInbox,
   nutshellWebhookInbox,
   nutshellLeads,
+  trackingCandidates,
 } from '@/db/schema'
 import { leadIdPattern, secretsMatch } from '@/lib/lead-notifications/store'
 
@@ -164,26 +165,24 @@ async function acceptReferences(
         ),
       ),
     ]
-    const platformIds = candidateIds.length
+    const candidates = candidateIds.length
       ? await db
-          .select({ id: nutshellLeads.nutshellLeadId })
-          .from(nutshellLeads)
-          .where(
-            and(
-              inArray(nutshellLeads.nutshellLeadId, candidateIds),
-              isNotNull(nutshellLeads.platformCreatedAt),
-            ),
-          )
+          .select({
+            id: trackingCandidates.leadId,
+            channel: trackingCandidates.channel,
+          })
+          .from(trackingCandidates)
+          .where(inArray(trackingCandidates.leadId, candidateIds))
       : []
-    const eligible = new Set(platformIds.map((row) => row.id))
-    const platformChanges = changes.filter((row) =>
-      eligible.has(Number(row.leadId.split('-')[0])),
+    const channels = new Map(candidates.map((row) => [row.id, row.channel]))
+    const trackedChanges = changes.filter((row) =>
+      channels.has(Number(row.leadId.split('-')[0])),
     )
     const emailLeadIds = [
       ...new Set(
         emailCandidates
           .map((row) => Number(row.leadId.split('-')[0]))
-          .filter((id) => eligible.has(id)),
+          .filter((id) => channels.get(id) === 'call'),
       ),
     ]
     const inserted = rows.length
@@ -193,11 +192,11 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    const tracked = platformChanges.length
+    const tracked = trackedChanges.length
       ? await db
           .insert(leadTrackingInbox)
           .values(
-            platformChanges.map((row) => ({
+            trackedChanges.map((row) => ({
               key: `${row.eventId}:${row.leadId}`,
               leadId: Number(row.leadId.split('-')[0]),
               eventId: row.eventId,

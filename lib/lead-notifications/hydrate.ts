@@ -87,6 +87,7 @@ const historyResponse = z.object({
 
 export type NotificationEligibleWebLead = {
   status: 'eligible'
+  sourceIds: number[]
   companyName: string
   leadUrl: string
   leadCreatedAt: Date
@@ -163,10 +164,11 @@ function resolveLeadDisplay(raw: unknown, leadId: string, cutoff: Date) {
   if (matches.length !== 1) throw new PendingEvidence('lead_join_missing')
   const lead = matches[0]
   const leadCreatedAt = new Date(lead.createdTime.timestamp * 1000)
-  if (
-    !lead.links.sources.some((source) => eligibleWebSources.has(source)) ||
-    leadCreatedAt < cutoff
-  )
+  const sourceIds = lead.links.sources
+    .filter((source) => eligibleWebSources.has(source))
+    .map(parseNumericPrefix)
+    .map(Number)
+  if (!sourceIds.length || leadCreatedAt < cutoff)
     return { status: 'excluded' as const, reason: 'source_or_cutoff' as const }
   const leadUrl = leadBrowserUrl(lead.htmlUrl)
   const firstAccount = lead.links.accounts[0]
@@ -179,6 +181,7 @@ function resolveLeadDisplay(raw: unknown, leadId: string, cutoff: Date) {
   if (!companyName) throw new PendingEvidence('display_name_missing')
   return {
     status: 'eligible' as const,
+    sourceIds,
     companyName,
     leadUrl,
     leadCreatedAt,

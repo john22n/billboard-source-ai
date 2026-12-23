@@ -204,6 +204,13 @@
       "when": 1797189871378,
       "tag": "0028_lead_sync_coverage",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798050001605,
+      "tag": "0029_web_lead_tracking",
+      "breakpoints": true
     }
   ]
 }

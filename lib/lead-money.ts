@@ -56,7 +56,7 @@ export function money(text?: string): MoneyRange | undefined {
 export function spokenBudget(transcript?: string | null) {
   if (!transcript) return undefined
   const statement =
-    /^(?:(?:(?:my|our|the) |(?:we|I) have a )?budget(?: is|:| of)|(?:I|we) can spend)\s+(.+)$/i
+    /^(?:(?:(?:my|our|the) |(?:we|I) have a )?(monthly )?budget(?: is|:| of)|(?:I|we) can spend)\s+(.+)$/i
   const sentences = transcript.split('\n').flatMap((line) => {
     const caller = /^(?:Caller|Client):\s*(.*)$/i.exec(line.trim())
     return caller ? caller[1].split(/[.!](?:\s+|$)/) : []
@@ -69,7 +69,8 @@ export function spokenBudget(transcript?: string | null) {
         return undefined
       continue
     }
-    const amount = money(match[1].replace(/\s+for [a-z .'-]+$/i, '').trim())
+    const text = match[2].replace(/\s+for [a-z .'-]+$/i, '').trim()
+    const amount = money(match[1] ? `${text} per month` : text)
     if (!amount || (budget && budget.text !== amount.text)) return undefined
     budget = amount
   }

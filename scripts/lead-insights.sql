@@ -1,11 +1,12 @@
 WITH cohort AS (
-  SELECT id, nutshell_lead_id AS lead_id, platform_created_at AS created_at,
-         created_by_user_id AS creator_id, intake,
-         platform_created_at + $4::integer * interval '24 hours' AS deadline
-  FROM nutshell_leads
-  WHERE platform_created_at IS NOT NULL
-    AND platform_created_at >= $1::timestamptz AND platform_created_at < $2::timestamptz
-    AND platform_created_at <= $3::timestamptz AND $4::integer > 0
+  SELECT l.id, t.lead_id, t.channel, t.created_at, l.created_by_user_id AS creator_id, l.intake,
+         w.source_ids AS web_source_ids, w.initial_assignee,
+         t.created_at + $4::integer * interval '24 hours' AS deadline
+  FROM tracking_candidates t LEFT JOIN nutshell_leads l
+    ON t.channel = 'call' AND l.nutshell_lead_id = t.lead_id
+  LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
+  WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
+    AND t.created_at <= $3::timestamptz AND $4::integer > 0
 ), requests AS (
   SELECT c.lead_id, i.id, inquiry,
          ARRAY[lower(trim(inquiry->>'city')), lower(trim(inquiry->>'state')),
@@ -61,6 +62,9 @@ WITH cohort AS (
          snapshot->>'status' AS status, (snapshot->>'isComplete')::boolean AS complete,
          qualified, (snapshot->>'value')::numeric AS latest_amount,
          snapshot->'budget' AS nutshell_budget,
+         snapshot->'rateEstimate' AS nutshell_rate_estimate,
+         snapshot->'outcome' AS outcome, snapshot->'campaign' AS campaign,
+         snapshot->'sourceIds' AS source_ids,
          snapshot->>'currency' AS latest_currency, snapshot->>'closedAt' AS crm_closed_at,
          snapshot->>'assigneeId' AS assignee_id
   FROM timeline ORDER BY lead_id, observed_at DESC, id DESC NULLS FIRST
@@ -70,8 +74,11 @@ WITH cohort AS (
          bool_or(qualified AND observed_at <= deadline) AS qualified_in_window
   FROM timeline GROUP BY lead_id
 ), results AS (
-  SELECT lead_id, c.created_at, c.creator_id, c.intake,
-         l.nutshell_budget,
+  SELECT lead_id, c.channel, c.created_at, c.creator_id, c.intake,
+         c.web_source_ids, c.initial_assignee,
+         c.intake->'budget' AS original_budget, c.intake->'rateEstimate' AS original_estimate,
+         l.nutshell_budget, l.nutshell_rate_estimate, l.outcome, l.campaign, l.source_ids,
+         CASE WHEN l.qualified THEN l.latest_amount END AS won_amount,
          coalesce(l.nutshell_budget, budget, c.intake->'rateEstimate') AS budget_signal,
          CASE WHEN l.nutshell_budget IS NOT NULL THEN 'nutshell'
               WHEN budget IS NOT NULL THEN coalesce(c.intake->>'budgetSource', 'explicit')

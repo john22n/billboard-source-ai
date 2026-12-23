@@ -3,14 +3,17 @@ import { serverConfig, type ServerConfig } from '@/lib/config'
 import {
   leadDiscoveryState,
   leadNotifications,
+  leadTrackingInbox,
   nutshellWebhookInbox,
   user,
+  webLeads,
 } from '@/db/schema'
 import { discoverLeadNotifications, recoveryFetch } from './discovery'
 import {
   hydrateLead,
   type HydrationExclusionReason,
   type HydrationPendingReason,
+  type NotificationEligibleWebLead,
 } from './hydrate'
 import { clearedEventId } from './store'
 
@@ -113,6 +116,27 @@ async function readDeliveryState(db: Database, claimed: InboxEntry) {
   return state
 }
 
+async function enrollWebLead(
+  db: Database,
+  claimed: InboxEntry,
+  result: NotificationEligibleWebLead,
+  config: ServerConfig,
+) {
+  const numericId = Number(claimed.leadId.split('-')[0])
+  if (!config.leadTracking.enabled || numericId > 2147483647) return
+  await db.execute(sql`
+    WITH enrolled AS (
+      INSERT INTO ${webLeads} (lead_id, created_at, event_id, source_ids, initial_assignee, assignment_event_id)
+      VALUES (${numericId}, ${result.leadCreatedAt.toISOString()}::timestamptz, ${claimed.eventId},
+        ${sql.param(result.sourceIds, webLeads.sourceIds)}, ${result.assigneeId}, ${result.assignmentEventId})
+      ON CONFLICT DO NOTHING RETURNING lead_id
+    )
+    INSERT INTO ${leadTrackingInbox} (key, lead_id, event_id, received_at)
+    SELECT 'web:' || lead_id, lead_id, ${claimed.eventId}, ${claimed.receivedAt.toISOString()}::timestamptz FROM enrolled
+    ON CONFLICT DO NOTHING
+  `)
+}
+
 async function processClaimedLead(
   db: Database,
   claimed: InboxEntry,
@@ -145,6 +169,7 @@ async function processClaimedLead(
     ),
   })
   if (result.status !== 'eligible') return result
+  await enrollWebLead(db, claimed, result, config)
   await db
     .insert(leadNotifications)
     .values({

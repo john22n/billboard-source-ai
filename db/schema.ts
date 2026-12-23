@@ -4,6 +4,7 @@ import type { ImagePrompts } from '@/lib/mockup/instructions'
 import type { NoteDelivery } from '@/types/note-delivery'
 import {
   pgTable,
+  pgView,
   uuid,
   serial,
   text,
@@ -231,8 +232,37 @@ export const leadMarketInquiries = pgTable(
   ],
 )
 
+export const webLeads = pgTable('web_leads', {
+  leadId: integer('lead_id').primaryKey(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  enrolledAt: timestamp('enrolled_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  eventId: varchar('event_id', { length: 80 }).notNull(),
+  sourceIds: integer('source_ids').array().notNull(),
+  initialAssignee: varchar('initial_assignee', { length: 80 }).notNull(),
+  assignmentEventId: varchar('assignment_event_id', { length: 80 }).notNull(),
+})
+
+export const trackingCandidates = pgView('tracking_candidates', {
+  leadId: integer('lead_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  channel: text('channel').notNull(),
+}).as(sql`
+  SELECT nutshell_lead_id AS lead_id, platform_created_at AS created_at, 'call' AS channel
+  FROM nutshell_leads WHERE platform_created_at IS NOT NULL
+  UNION ALL
+  SELECT w.lead_id, w.created_at, 'web' AS channel FROM web_leads w
+  WHERE NOT EXISTS (SELECT FROM nutshell_leads l WHERE l.nutshell_lead_id = w.lead_id AND l.platform_created_at IS NOT NULL)
+`)
+
 export type SalesStatus = 'open' | 'pending' | 'won' | 'lost' | 'cancelled'
-export type OutcomeObservationKind = 'baseline' | 'stage' | 'status' | 'value'
+export type OutcomeObservationKind =
+  | 'baseline'
+  | 'stage'
+  | 'status'
+  | 'value'
+  | 'details'
 
 export interface LeadOutcomeSnapshot {
   rev: string
@@ -248,6 +278,14 @@ export interface LeadOutcomeSnapshot {
   assigneeId: `Users:${number}` | `Teams:${number}` | null
   assigneeEmail: string | null
   budget?: LeadIntake['budget']
+  rateEstimate?: LeadIntake['rateEstimate']
+  outcome?: { id: number; description: string }
+  campaign?: {
+    market?: string
+    start?: string
+    duration?: string
+    boardType?: string
+  }
   value: string | null
   currency: string | null
   sourceIds: number[]
@@ -348,7 +386,7 @@ export const leadTrackingHistory = pgTable(
     index('lead_tracking_history_lead_idx').on(table.leadId, table.id),
     check(
       'lead_tracking_history_kind',
-      sql`${table.kind} IN ('baseline', 'stage', 'status', 'value')`,
+      sql`${table.kind} IN ('baseline', 'stage', 'status', 'value', 'details')`,
     ),
     uniqueIndex('lead_tracking_history_baseline_unique')
       .on(table.leadId)
