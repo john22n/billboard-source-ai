@@ -39,6 +39,39 @@ type DiscoveredEmail = {
   reason: string
 }
 
+const contactEmail = z
+  .object({ value: z.string().trim().toLowerCase().pipe(z.email()) })
+  .nullable()
+  .catch(null)
+const contactSchema = z
+  .object({
+    id: z.string(),
+    emails: z.array(contactEmail).catch([]),
+  })
+  .nullable()
+  .catch(null)
+
+function linkedCustomerEmails(
+  ids: string[],
+  contacts: z.infer<typeof contactSchema>[],
+) {
+  const missing = new Set(ids)
+  const customerEmails = new Set<string>()
+  let complete = ids.length > 0
+  for (const contact of contacts) {
+    if (!contact || !missing.delete(contact.id)) continue
+    if (!contact.emails.length) complete = false
+    for (const email of contact.emails) {
+      if (email) customerEmails.add(email.value)
+      else complete = false
+    }
+  }
+  return {
+    customerEmails,
+    customerEmailsComplete: complete && missing.size === 0,
+  }
+}
+
 async function loadVerifiedLeadCustomerEmails(
   crmLeadId: number,
   accountId: string,
@@ -70,14 +103,7 @@ async function loadVerifiedLeadCustomerEmails(
           }),
         )
         .length(1),
-      contacts: z
-        .array(
-          z.object({
-            id: z.string(),
-            emails: z.array(z.object({ value: z.string() })).catch([]),
-          }),
-        )
-        .catch([]),
+      contacts: z.array(contactSchema).catch([]),
     })
     .parse(await response.json())
   if (
@@ -85,13 +111,9 @@ async function loadVerifiedLeadCustomerEmails(
     parsed.leads[0].id !== `${crmLeadId}-leads`
   )
     throw new Error('Lead account mismatch')
-  const linked = new Set(parsed.leads[0].links?.contacts)
-  return new Set(
-    parsed.contacts
-      .filter((contact) => linked.has(contact.id))
-      .flatMap((contact) =>
-        contact.emails.map((email) => email.value.trim().toLowerCase()),
-      ),
+  return linkedCustomerEmails(
+    parsed.leads[0].links?.contacts ?? [],
+    parsed.contacts,
   )
 }
 
@@ -499,13 +521,13 @@ async function captureEmailBatch(
     signal: AbortSignal
   },
   batch: DiscoveredEmail[],
-  customerEmails: Set<string>,
+  customerEmails: ReturnType<typeof linkedCustomerEmails>,
 ) {
   const db = await getDb()
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
     participants: {
-      customerEmails,
+      ...customerEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
     },
     pool: await getPgPool(),

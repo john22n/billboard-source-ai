@@ -36,15 +36,15 @@ const leadResponse = z.object({
   leads: z.array(
     z.object({
       id,
-      name: z.string().max(2000),
+      name: z.string().max(2000).nullish(),
       htmlUrl: z.string().url(),
       createdTime: z.object({ timestamp: seconds }),
       links: z.object({ sources: z.array(id), accounts: z.array(id) }),
     }),
   ),
   accounts: z
-    .array(z.object({ id, name: z.string().max(2000).nullable() }))
-    .default([]),
+    .array(z.object({ id, name: z.string().max(2000).nullish() }))
+    .catch([]),
 })
 const historyResponse = z.object({
   meta: z.object({ previous: z.string().nullable().optional() }),
@@ -163,7 +163,7 @@ function leadBrowserUrl(htmlUrl: string) {
 
 const eligibleWebSources = new Set(['35-sources', '115-sources'])
 
-function resolveLeadDisplay(raw: unknown, leadId: string, cutoff: Date) {
+function resolveWebLead(raw: unknown, leadId: string, cutoff: Date) {
   const data = leadResponse.parse(raw)
   const matches = data.leads.filter((lead) => lead.id === leadId)
   if (matches.length !== 1) throw new PendingEvidence('lead_join_missing')
@@ -176,21 +176,30 @@ function resolveLeadDisplay(raw: unknown, leadId: string, cutoff: Date) {
   if (!sourceIds.length || leadCreatedAt < cutoff)
     return { status: 'excluded' as const, reason: 'source_or_cutoff' as const }
   const leadUrl = leadBrowserUrl(lead.htmlUrl)
+  return {
+    status: 'candidate' as const,
+    lead,
+    accounts: data.accounts,
+    leadUrl,
+    leadCreatedAt,
+    sourceIds,
+  }
+}
+
+function resolveCompanyName(
+  lead: z.infer<typeof leadResponse>['leads'][number],
+  linkedAccounts: z.infer<typeof leadResponse>['accounts'],
+) {
   const firstAccount = lead.links.accounts[0]
-  const accounts = data.accounts.filter(
+  const accounts = linkedAccounts.filter(
     (account) => account.id === firstAccount,
   )
   if (firstAccount && accounts.length !== 1)
-    throw new PendingEvidence('company_join_missing')
-  const companyName = accounts[0]?.name?.trim() || lead.name.trim()
-  if (!companyName) throw new PendingEvidence('display_name_missing')
-  return {
-    status: 'eligible' as const,
-    sourceIds,
-    companyName,
-    leadUrl,
-    leadCreatedAt,
-  }
+    return { status: 'pending', reason: 'company_join_missing' } as const
+  const companyName = accounts[0]?.name?.trim() || lead.name?.trim()
+  if (!companyName)
+    return { status: 'pending', reason: 'display_name_missing' } as const
+  return { status: 'eligible', companyName } as const
 }
 
 const cursorParameters = z
@@ -424,27 +433,30 @@ export async function hydrateLead(
   if (!isLeadId(leadId)) return { status: 'pending', reason: 'invalid_lead_id' }
   const read = createRestReader(options)
   try {
-    const display = resolveLeadDisplay(
+    const candidate = resolveWebLead(
       await read(`leads/${leadId}`),
       leadId,
       options.cutoff,
     )
-    if (display.status === 'excluded') return display
+    if (candidate.status === 'excluded') return candidate
+    const { sourceIds, leadCreatedAt, leadUrl } = candidate
     const history = await retrieveHistory(read, leadId)
     const assignment = resolveInitialAssignment(
       history,
       leadId,
-      display.leadCreatedAt.getTime() / 1000,
+      leadCreatedAt.getTime() / 1000,
     )
+    const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
+    const display = resolveCompanyName(candidate.lead, candidate.accounts)
+    if (display.status === 'pending') return { ...display, verifiedLead }
     const recipient = resolveAssigneeEmail(history, assignment.assigneeId)
-    if (recipient.status === 'pending') {
-      const { sourceIds, leadCreatedAt } = display
-      return {
-        ...recipient,
-        verifiedLead: { sourceIds, leadCreatedAt, ...assignment },
-      }
+    if (recipient.status === 'pending') return { ...recipient, verifiedLead }
+    return {
+      ...verifiedLead,
+      leadUrl,
+      companyName: display.companyName,
+      ...recipient,
     }
-    return { ...display, ...assignment, ...recipient }
   } catch (error) {
     return {
       status: 'pending',

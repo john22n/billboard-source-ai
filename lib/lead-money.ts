@@ -80,6 +80,12 @@ export function spokenBudget(transcript?: string | null) {
         return undefined
       continue
     }
+    if (
+      /\s+for\s+.*\b(?:campaigns?|years?|quarters?|weeks?|months?|days?|duration|term|annual|total)\b/i.test(
+        match[2],
+      )
+    )
+      return undefined
     const text = match[2].replace(/\s+for [a-z .'-]+$/i, '').trim()
     const amount = callerAmount(text, Boolean(match[1]))
     if (!amount || (budget && budget.text !== amount.text)) return undefined

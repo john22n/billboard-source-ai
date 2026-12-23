@@ -324,7 +324,11 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
-type Participants = { customerEmails: Set<string>; repEmails: Set<string> }
+type Participants = {
+  customerEmails: Set<string>
+  customerEmailsComplete: boolean
+  repEmails: Set<string>
+}
 
 function mailbox(value: string) {
   const address = value.trim().match(/^(?:[^<>@]*<([^<>]+)>|([^<>]+))$/)
@@ -351,14 +355,17 @@ function customerOutreach(
   const { from, to } = email.links
   const sender = from?.length === 1 ? mailbox(from[0]) : ''
   if (!sender || !participants.repEmails.has(sender)) return false
-  return (to ?? [])
+  return matchesLinkedCustomer(to ?? [], participants)
+}
+
+function matchesLinkedCustomer(to: string[], participants: Participants) {
+  const external = to
     .map(mailbox)
-    .some(
-      (address) =>
-        address !== '' &&
-        participants.customerEmails.has(address) &&
-        !participants.repEmails.has(address),
-    )
+    .filter((address) => address && !participants.repEmails.has(address))
+  if (external.some((address) => participants.customerEmails.has(address)))
+    return true
+  if (external.length && !participants.customerEmailsComplete) return null
+  return false
 }
 
 export function createAttachmentCapture(options: {
