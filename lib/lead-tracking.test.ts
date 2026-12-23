@@ -71,7 +71,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   tasks.length = 0
   if (enabled)
-    await pool.query(`TRUNCATE nutshell_leads, web_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state CASCADE;
+    await pool.query(`TRUNCATE nutshell_leads, web_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox CASCADE;
     INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
 })
 
@@ -800,6 +800,113 @@ it.skipIf(!enabled)(
     await webhook(event())
     await processCron(retry())
     expect((await (await history()).json()).history).toHaveLength(4)
+  },
+)
+
+it.skipIf(!enabled)(
+  'enrolls a verified web lead once while its notification awaits a unique email',
+  async () => {
+    const { processLeadNotifications } =
+      await import('./lead-notifications/processor')
+    vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
+    vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2025-01-01T00:00:00Z')
+    vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'first@example.test')
+    const id = '506-leads'
+    await pool.query(
+      `INSERT INTO nutshell_webhook_inbox (event_id,lead_id) VALUES ('510-events','506-leads')`,
+    )
+    const lead = {
+      leads: [
+        {
+          id,
+          name: 'Example',
+          createdTime: { timestamp: 1800000000 },
+          htmlUrl: 'https://app.nutshell.com/lead/506',
+          links: { sources: ['35-sources'], accounts: [] },
+        },
+      ],
+    }
+    const emails = ['first@example.test', 'second@example.test']
+    const history = {
+      meta: {},
+      events: [
+        {
+          id: '510-events',
+          createdTime: 1800000000,
+          payloadType: 'leads',
+          action: 'create',
+          links: { payloads: [id] },
+        },
+        {
+          id: '511-events',
+          createdTime: 1800000001,
+          payloadType: 'assignments',
+          action: 'create',
+          links: { payloads: ['202-assignments'] },
+        },
+      ],
+      payloads: [
+        {
+          id: '202-assignments',
+          type: 'assignments',
+          links: {
+            assigneeEntity: '302-users',
+            assignmentEntity: id,
+            replacedEntityAssignment: null,
+          },
+        },
+      ],
+      assigneeEntity: [{ id: '302-users', type: 'users', emails }],
+    }
+    const run = () =>
+      processLeadNotifications({
+        leadIds: [id],
+        fetcher: async (url) =>
+          Response.json(String(url).includes('/events?') ? history : lead),
+      })
+    await run()
+    expect(
+      (
+        await pool.query(
+          `SELECT status,last_reason FROM nutshell_webhook_inbox WHERE lead_id='506-leads'`,
+        )
+      ).rows,
+    ).toEqual([{ status: 'pending', last_reason: 'assignee_email_ambiguous' }])
+    expect(
+      (
+        await pool.query(
+          `SELECT id FROM lead_notifications WHERE id='506-leads'`,
+        )
+      ).rowCount,
+    ).toBe(0)
+    expect(
+      (
+        await pool.query(
+          `SELECT initial_assignee,assignment_event_id FROM web_leads WHERE lead_id=506`,
+        )
+      ).rows,
+    ).toEqual([
+      { initial_assignee: '302-users', assignment_event_id: '511-events' },
+    ])
+    emails.pop()
+    await pool.query(
+      `UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id='506-leads'`,
+    )
+    await run()
+    expect(
+      (
+        await pool.query(
+          `SELECT id FROM lead_notifications WHERE id='506-leads'`,
+        )
+      ).rowCount,
+    ).toBe(1)
+    expect(
+      (
+        await pool.query(
+          'SELECT lead_id FROM lead_tracking_inbox WHERE lead_id=506',
+        )
+      ).rowCount,
+    ).toBe(1)
   },
 )
 
