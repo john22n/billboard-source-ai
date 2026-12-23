@@ -166,7 +166,12 @@ it('extracts each successful live transcript once, then runs the final pass', as
   ]
   try {
     await render()
-    tick()
+    for (let i = 0; i < 5; i++) {
+      act(() => {
+        vi.advanceTimersByTime(100)
+      })
+      await render()
+    }
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     expect(mocks.submit).toHaveBeenCalledWith({
       transcript:
