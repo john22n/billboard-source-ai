@@ -30,6 +30,12 @@ export function isLeadId(value: string) {
   return leadIdPattern.test(value)
 }
 
+export function parseNumericLeadId(leadId: string) {
+  if (!isLeadId(leadId)) return null
+  const numeric = BigInt(leadId.split('-')[0])
+  return numeric <= BigInt(2147483647) ? Number(numeric) : null
+}
+
 export function secretsMatch(provided: string, expected: string) {
   const digest = (value: string) => createHash('sha256').update(value).digest()
   return timingSafeEqual(digest(provided), digest(expected))

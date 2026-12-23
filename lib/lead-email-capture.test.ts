@@ -280,46 +280,34 @@ test('captures verified web exchanges and measures the first human email to a li
     { isEmailAutomation: null },
     { deletedTime: created + 100 },
     { sentTime: created + 600 },
-    { sentTime: created + 300 },
+    { sentTime: created + 300, withPdf: true },
     { sentTime: null },
+    { from: buyer, to: rep },
+    { to: 'other@client.test' },
+    { from: 'unknown@example.test' },
+    { to: rep },
   ]
   const contacts = [
     { id: '3-contacts', emails: [{ value: buyer }] },
     { id: '4-contacts', emails: [{ value: 'other@client.test' }] },
   ]
-  const emails = messages.map((flags, index) => {
-    const response = restEmail(101 + index, {
-      subject: 'Test',
-      body: 'Private email',
-      from: [rep],
-      to: [buyer],
-      withPdf: index === 7,
-    })
-    Object.assign(
-      response.emails[0],
-      { sentTime: created + 10, isEmailAutomation: false },
-      flags,
-    )
-    return response
-  })
-  for (const [from, to] of [
-    [buyer, rep],
-    [rep, 'other@client.test'],
-    ['unknown@example.test', buyer],
-    [rep, rep],
-  ]) {
-    const message = restEmail(101 + emails.length, {
-      subject: 'Test',
-      body: 'Private email',
-      from: [from],
-      to: [to],
-    })
-    Object.assign(message.emails[0], {
-      sentTime: created + 20,
-      isEmailAutomation: false,
-    })
-    emails.push(message)
-  }
+  const emails = messages.map(
+    ({ from = rep, to = buyer, withPdf, ...flags }, index) => {
+      const response = restEmail(101 + index, {
+        subject: 'Test',
+        body: 'Private email',
+        from: [from],
+        to: [to],
+        withPdf,
+      })
+      Object.assign(
+        response.emails[0],
+        { sentTime: created + 10, isEmailAutomation: false },
+        flags,
+      )
+      return response
+    },
+  )
   vi.stubGlobal('fetch', async (input: string | URL) => {
     const url = String(input)
     if (url.endsWith('/leads/502-leads'))

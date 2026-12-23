@@ -53,6 +53,17 @@ export function money(text?: string): MoneyRange | undefined {
   }
 }
 
+function callerAmount(text: string, monthly: boolean) {
+  const amount = money(text)
+  if (!amount || !monthly || amount.period === 'month') return amount
+  if (amount.period) return undefined
+  return {
+    ...amount,
+    period: 'month' as const,
+    text: text.replace(/(\s+(?:per market|total))?$/i, ' per month$1'),
+  }
+}
+
 export function spokenBudget(transcript?: string | null) {
   if (!transcript) return undefined
   const statement =
@@ -70,7 +81,7 @@ export function spokenBudget(transcript?: string | null) {
       continue
     }
     const text = match[2].replace(/\s+for [a-z .'-]+$/i, '').trim()
-    const amount = money(match[1] ? `${text} per month` : text)
+    const amount = callerAmount(text, Boolean(match[1]))
     if (!amount || (budget && budget.text !== amount.text)) return undefined
     budget = amount
   }

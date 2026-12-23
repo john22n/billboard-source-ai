@@ -9,7 +9,11 @@ import {
   trackingCandidates,
   webLeads,
 } from '@/db/schema'
-import { leadIdPattern, secretsMatch } from '@/lib/lead-notifications/store'
+import {
+  leadIdPattern,
+  parseNumericLeadId,
+  secretsMatch,
+} from '@/lib/lead-notifications/store'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -103,6 +107,7 @@ async function readEnvelope(request: Request) {
 }
 
 type LeadReference = { eventId: string; leadId: string; eventAt: Date | null }
+type TrackingReference = LeadReference & { numericId: number }
 
 function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
   const rows: LeadReference[] = []
@@ -153,18 +158,14 @@ function scheduleNotifications(rows: LeadReference[]) {
 
 async function acceptReferences(
   rows: LeadReference[],
-  changes: LeadReference[],
-  emailCandidates: LeadReference[],
+  changes: TrackingReference[],
+  emailCandidates: TrackingReference[],
 ) {
   try {
     const { getDb } = await import('@/db')
     const db = await getDb()
     const candidateIds = [
-      ...new Set(
-        [...changes, ...emailCandidates].map((row) =>
-          Number(row.leadId.split('-')[0]),
-        ),
-      ),
+      ...new Set([...changes, ...emailCandidates].map((row) => row.numericId)),
     ]
     const candidates = candidateIds.length
       ? await db
@@ -176,13 +177,11 @@ async function acceptReferences(
           .where(inArray(trackingCandidates.leadId, candidateIds))
       : []
     const channels = new Map(candidates.map((row) => [row.id, row.channel]))
-    const trackedChanges = changes.filter((row) =>
-      channels.has(Number(row.leadId.split('-')[0])),
-    )
+    const trackedChanges = changes.filter((row) => channels.has(row.numericId))
     const emailLeadIds = [
       ...new Set(
         emailCandidates
-          .map((row) => Number(row.leadId.split('-')[0]))
+          .map((row) => row.numericId)
           .filter((id) => channels.has(id)),
       ),
     ]
@@ -199,7 +198,7 @@ async function acceptReferences(
           .values(
             trackedChanges.map((row) => ({
               key: `${row.eventId}:${row.leadId}`,
-              leadId: Number(row.leadId.split('-')[0]),
+              leadId: row.numericId,
               eventId: row.eventId,
               eventAt: row.eventAt,
             })),
@@ -246,27 +245,23 @@ async function acceptReferences(
   }
 }
 
-function parseNumericLeadId(leadId: string) {
-  const numeric = BigInt(leadId.split('-')[0])
-  return numeric <= BigInt(2147483647) ? Number(numeric) : null
-}
-
 function trackingReferences(
   parsed: z.infer<typeof envelope>,
   hasNotificationRows: boolean,
 ) {
   const raw = leadReferences(parsed, false)
   if (raw instanceof Response) return hasNotificationRows ? [] : raw
-  const valid: LeadReference[] = []
+  const valid: TrackingReference[] = []
   for (const row of raw) {
-    if (parseNumericLeadId(row.leadId) === null) {
+    const numericId = parseNumericLeadId(row.leadId)
+    if (numericId === null) {
       if (!hasNotificationRows) {
         reportValidationFailure('unsupported_lead_id')
         return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
       }
       continue
     }
-    valid.push(row)
+    valid.push({ ...row, numericId })
   }
   return valid
 }

@@ -39,7 +39,7 @@ type DiscoveredEmail = {
   reason: string
 }
 
-async function verifyLeadAccount(
+async function loadVerifiedLeadCustomerEmails(
   crmLeadId: number,
   accountId: string,
   credentials: string,
@@ -229,14 +229,7 @@ type CaptureLead = {
   emailCaptureRequestId: string | null
 }
 
-async function captureCandidates(
-  leadId: number | undefined,
-  now: Date,
-  limit: number,
-) {
-  const pool = await getPgPool()
-  const result = await pool.query<CaptureLead>(
-    `
+const dueCaptureCandidates = `
     WITH candidates AS (
       SELECT t.channel, t.lead_id, coalesce(l.closed_at,
         CASE WHEN pg_input_is_valid(s.snapshot->>'closedAt', 'timestamp with time zone')
@@ -248,18 +241,13 @@ async function captureCandidates(
       LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
       LEFT JOIN lead_tracking_state s ON s.lead_id = w.lead_id
       WHERE $1::integer IS NULL OR t.lead_id = $1
-    )
-    SELECT channel, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
-      CASE WHEN $3 = 1 THEN checkpoint END AS "emailCapture", request_id AS "emailCaptureRequestId"
-    FROM candidates
-    WHERE $1 IS NOT NULL OR checkpoint IS NULL
-      OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
-      OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
-    ORDER BY request_id IS NULL, checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3`,
-    [leadId, now, limit],
-  )
-  return result.rows
-}
+    ), due AS (
+      SELECT * FROM candidates
+      WHERE $1 IS NOT NULL OR checkpoint IS NULL
+        OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
+        OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
+      ORDER BY request_id IS NULL, checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
+    )`
 
 function captureTarget(lead: CaptureLead) {
   return lead.channel === 'web'
@@ -272,7 +260,15 @@ function captureTarget(lead: CaptureLead) {
 
 async function claimDueLead(leadId: number | undefined, now: Date) {
   const db = await getDb()
-  const [lead] = await captureCandidates(leadId, now, 1)
+  const pool = await getPgPool()
+  const {
+    rows: [lead],
+  } = await pool.query<CaptureLead>(
+    `${dueCaptureCandidates}
+     SELECT channel, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
+            checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due`,
+    [leadId, now, 1],
+  )
   if (!lead) return { status: 'idle' as const }
   const previous = lead.emailCapture
   if (
@@ -440,7 +436,7 @@ async function executeEmailSync(options: {
     count: number,
   ) => Promise<void>
 }) {
-  const customerEmails = await verifyLeadAccount(
+  const customerEmails = await loadVerifiedLeadCustomerEmails(
     options.crmLeadId,
     options.accountId,
     options.credentials,
@@ -638,12 +634,16 @@ export async function processEmailCaptureBatch() {
   if (!serverConfig.emailCapture.enabled) return { state: 'disabled' }
   const signal = AbortSignal.timeout(270_000)
   const batchSize = 1000
-  const due = await captureCandidates(undefined, new Date(), batchSize + 1)
+  const pool = await getPgPool()
+  const { rows: due } = await pool.query<{ lead_id: number }>(
+    `${dueCaptureCandidates} SELECT lead_id FROM due`,
+    [null, new Date(), batchSize + 1],
+  )
   if (!due.length) return { state: 'idle' }
   let processed = 0
   let failed = 0
   let partial = 0
-  for (const { nutshellLeadId: id } of due.slice(0, batchSize)) {
+  for (const { lead_id: id } of due.slice(0, batchSize)) {
     if (signal.aborted) break
     try {
       const result = await processEmailCapture(

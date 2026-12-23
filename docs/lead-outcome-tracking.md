@@ -28,7 +28,7 @@ Nutshell's numeric RPC lead ID, suffixed REST identity (such as `101-leads`), hu
 
 ### Scenarios that constrain the model
 
-- Web enrollment allows outcome tracking only. It never grants access to call transcripts, email capture or attachments. A notification does not prove that a snapshot was fetched or a customer was contacted.
+- A verified web lead enters outcome tracking even if the initial assignee has no unique email address. The notification stays pending until the recipient can be resolved. Enrolled leads qualify for [email and attachment capture](lead-attachment-capture.md#automatic-call-and-web-email-exchange-capture) when enabled. Notes and call transcripts still require platform creation. A notification does not prove that a snapshot was fetched or a customer was contacted.
 - A lead first observed as Won and Complete produces a baseline, not proof that it became Won or Complete at observation time. Later reopening preserves that baseline and appends observed changes.
 - Two emails carrying identical PDF bytes on the same lead retain separate attachment occurrences but can share one document. Joining those occurrences to outcome history must not multiply conversion counts.
 - A missing tracking snapshot means the outcome is unknown locally, not Open or Lost. A missing email body is a capture gap, not an empty message; an empty returned body remains distinct from unavailable content.

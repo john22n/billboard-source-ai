@@ -85,19 +85,24 @@ const historyResponse = z.object({
     .default([]),
 })
 
-export type NotificationEligibleWebLead = {
-  status: 'eligible'
+type VerifiedWebLead = {
   sourceIds: number[]
-  companyName: string
-  leadUrl: string
   leadCreatedAt: Date
   assigneeId: string
-  assigneeEmail: string
   assignmentEventId: string
 }
 export type HydrationResult =
-  | NotificationEligibleWebLead
-  | { status: 'pending'; reason: HydrationPendingReason }
+  | (VerifiedWebLead & {
+      status: 'eligible'
+      companyName: string
+      leadUrl: string
+      assigneeEmail: string
+    })
+  | {
+      status: 'pending'
+      reason: HydrationPendingReason
+      verifiedLead?: VerifiedWebLead
+    }
   | { status: 'excluded'; reason: HydrationExclusionReason }
 
 type HydrationOptions = {
@@ -394,21 +399,22 @@ function resolveInitialAssignment(
   if (!/^[1-9]\d{0,19}-users$/.test(assigneeId))
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
+  return { assigneeId, assignmentEventId: root.event.id }
+}
+
+function resolveAssigneeEmail(history: History, assigneeId: string) {
   const users = [...history.users.values()].filter(
     (user) => user.id === assigneeId && user.type === 'users',
   )
   if (users.length !== 1 || users[0].emails?.length !== 1)
-    throw new PendingEvidence('assignee_email_ambiguous')
+    return { status: 'pending', reason: 'assignee_email_ambiguous' } as const
   const email = z
     .string()
     .email()
     .safeParse(users[0].emails[0].trim().toLowerCase())
-  if (!email.success) throw new PendingEvidence('assignee_email_missing')
-  return {
-    assigneeId,
-    assigneeEmail: email.data,
-    assignmentEventId: root.event.id,
-  }
+  if (!email.success)
+    return { status: 'pending', reason: 'assignee_email_missing' } as const
+  return { status: 'eligible', assigneeEmail: email.data } as const
 }
 
 export async function hydrateLead(
@@ -430,7 +436,15 @@ export async function hydrateLead(
       leadId,
       display.leadCreatedAt.getTime() / 1000,
     )
-    return { ...display, ...assignment }
+    const recipient = resolveAssigneeEmail(history, assignment.assigneeId)
+    if (recipient.status === 'pending') {
+      const { sourceIds, leadCreatedAt } = display
+      return {
+        ...recipient,
+        verifiedLead: { sourceIds, leadCreatedAt, ...assignment },
+      }
+    }
+    return { ...display, ...assignment, ...recipient }
   } catch (error) {
     return {
       status: 'pending',
