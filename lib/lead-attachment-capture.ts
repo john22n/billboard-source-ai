@@ -6,9 +6,9 @@ import {
 } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { and, asc, eq, ne, isNotNull, sql } from 'drizzle-orm'
+import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { nutshellLeads } from '@/db/schema'
+import { trackingCandidates } from '@/db/schema'
 import {
   leadRecords,
   leadCaptureRuns,
@@ -324,7 +324,45 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
+type Participants = { customerEmails: Set<string>; repEmails: Set<string> }
+
+function mailbox(value: string) {
+  const address = value.trim().match(/^(?:[^<>@]*<([^<>]+)>|([^<>]+))$/)
+  const normalized = (address?.[1] ?? address?.[2] ?? '').trim().toLowerCase()
+  return z.email().safeParse(normalized).success ? normalized : ''
+}
+
+function isManualSend(email: z.infer<typeof emailSchema>) {
+  return (
+    email.failedToSend === false &&
+    email.isAutomatedReply === false &&
+    email.isEmailAutomation === false &&
+    email.sentTime != null &&
+    email.deletedTime == null
+  )
+}
+
+function customerOutreach(
+  email: z.infer<typeof emailSchema>,
+  participants?: Participants,
+) {
+  if (!participants) return null
+  if (!isManualSend(email)) return false
+  const { from, to } = email.links
+  const sender = from?.length === 1 ? mailbox(from[0]) : ''
+  if (!sender || !participants.repEmails.has(sender)) return false
+  return (to ?? [])
+    .map(mailbox)
+    .some(
+      (address) =>
+        address !== '' &&
+        participants.customerEmails.has(address) &&
+        !participants.repEmails.has(address),
+    )
+}
+
 export function createAttachmentCapture(options: {
+  participants?: Participants
   pool: Pool
   accountId: string
   credentials: string
@@ -341,22 +379,18 @@ export function createAttachmentCapture(options: {
     options.allowedLeadIds.map((id) => leadIdSchema.parse(id)),
   )
   const db = drizzle(pool)
-  async function authorize(id: number) {
+  async function authorize(id: number, callOnly = false) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
     const [created] = await db
-      .select({ id: nutshellLeads.nutshellLeadId })
-      .from(nutshellLeads)
-      .where(
-        and(
-          eq(nutshellLeads.nutshellLeadId, id),
-          isNotNull(nutshellLeads.platformCreatedAt),
-        ),
-      )
-    if (!created) throw new Error('Lead was not created by this platform')
+      .select({ channel: trackingCandidates.channel })
+      .from(trackingCandidates)
+      .where(eq(trackingCandidates.leadId, id))
+    if (!created || (callOnly && created.channel !== 'call'))
+      throw new Error('Lead was not created by this platform')
   }
-  async function lead(id: number) {
-    await authorize(id)
+  async function lead(id: number, callOnly = false) {
+    await authorize(id, callOnly)
     const [record] = await db
       .select()
       .from(leadRecords)
@@ -511,6 +545,7 @@ export function createAttachmentCapture(options: {
       .insert(leadEmailVersions)
       .values({
         ...metadata,
+        customerOutreach: customerOutreach(email, options.participants),
         leadId: recordId,
         captureRunId: runId,
         contentHash,
@@ -625,7 +660,7 @@ export function createAttachmentCapture(options: {
   }
   async function capture(input: unknown) {
     const scope = scopeSchema.parse(input)
-    await authorize(scope.leadId)
+    await authorize(scope.leadId, scope.notes.length > 0)
     const client = await pool.connect()
     const database = drizzle(client)
     let runId: string | undefined
@@ -986,7 +1021,7 @@ export function createAttachmentCapture(options: {
     ])
   }
   async function noteOriginal(id: number, noteVersionId: string) {
-    const record = await lead(id)
+    const record = await lead(id, true)
     if (!record) throw new Error('Note unavailable')
     const [note] = await db
       .select()

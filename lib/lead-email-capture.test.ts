@@ -348,7 +348,8 @@ test('captures verified web exchanges and measures the first human email to a li
     { emailCaptureScheduled: 1 },
   )
   expect(await processEmailCaptureBatch()).toMatchObject({
-    completed: 1,
+    state: 'completed',
+    processed: 1,
     failed: 0,
   })
   const reader = createAttachmentCapture({

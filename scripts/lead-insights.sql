@@ -7,6 +7,18 @@ WITH cohort AS (
   LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
     AND t.created_at <= $3::timestamptz AND $4::integer > 0
+), email_evidence AS (
+  SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, c.created_at,
+         e.source_sent_at, e.customer_outreach, e.source_deleted_at
+  FROM cohort c JOIN lead_records r ON r.nutshell_lead_id = c.lead_id
+  JOIN lead_email_versions e ON e.lead_id = r.id
+  WHERE e.first_observed_at <= $3
+  ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
+), contact AS (
+  SELECT lead_id, min(source_sent_at) AS first_email_contact_at
+  FROM email_evidence
+  WHERE customer_outreach AND source_deleted_at IS NULL AND source_sent_at BETWEEN created_at AND $3
+  GROUP BY lead_id
 ), requests AS (
   SELECT c.lead_id, i.id, inquiry,
          ARRAY[lower(trim(inquiry->>'city')), lower(trim(inquiry->>'state')),
@@ -75,6 +87,8 @@ WITH cohort AS (
   FROM timeline GROUP BY lead_id
 ), results AS (
   SELECT lead_id, c.channel, c.created_at, c.creator_id, c.intake,
+         first_email_contact_at,
+         extract(epoch FROM first_email_contact_at - c.created_at)::double precision AS first_email_contact_seconds,
          c.web_source_ids, c.initial_assignee,
          c.intake->'budget' AS original_budget, c.intake->'rateEstimate' AS original_estimate,
          l.nutshell_budget, l.nutshell_rate_estimate, l.outcome, l.campaign, l.source_ids,
@@ -112,6 +126,7 @@ WITH cohort AS (
                 THEN 'coverage_gap'
               ELSE 'negative' END AS target
   FROM cohort c LEFT JOIN markets m USING (lead_id)
+  LEFT JOIN contact USING (lead_id)
   LEFT JOIN conversions f USING (lead_id) LEFT JOIN latest l USING (lead_id)
   LEFT JOIN coverage b USING (lead_id)
   LEFT JOIN followup p USING (lead_id)

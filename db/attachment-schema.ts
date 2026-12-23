@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import {
   pgTable,
+  boolean,
   uuid,
   text,
   integer,
@@ -197,6 +198,7 @@ export const leadEmailVersions = pgTable(
     sourceCreatedAt: timestamp('source_created_at', { withTimezone: true }),
     sourceModifiedAt: timestamp('source_modified_at', { withTimezone: true }),
     sourceSentAt: timestamp('source_sent_at', { withTimezone: true }),
+    customerOutreach: boolean('customer_outreach'),
     sourceDeletedAt: timestamp('source_deleted_at', { withTimezone: true }),
     firstObservedAt: timestamp('first_observed_at', { withTimezone: true })
       .notNull()

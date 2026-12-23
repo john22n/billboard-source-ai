@@ -7,6 +7,7 @@ import {
   nutshellWebhookInbox,
   nutshellLeads,
   trackingCandidates,
+  webLeads,
 } from '@/db/schema'
 import { leadIdPattern, secretsMatch } from '@/lib/lead-notifications/store'
 
@@ -182,7 +183,7 @@ async function acceptReferences(
       ...new Set(
         emailCandidates
           .map((row) => Number(row.leadId.split('-')[0]))
-          .filter((id) => channels.get(id) === 'call'),
+          .filter((id) => channels.has(id)),
       ),
     ]
     const inserted = rows.length
@@ -206,13 +207,20 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    if (emailLeadIds.length)
+    const callIds = emailLeadIds.filter((id) => channels.get(id) === 'call')
+    const webIds = emailLeadIds.filter((id) => channels.get(id) === 'web')
+    if (webIds.length)
+      await db
+        .update(webLeads)
+        .set({ emailCaptureRequestId: crypto.randomUUID() })
+        .where(inArray(webLeads.leadId, webIds))
+    if (callIds.length)
       await db
         .update(nutshellLeads)
         .set({ emailCaptureRequestId: crypto.randomUUID() })
         .where(
           and(
-            inArray(nutshellLeads.nutshellLeadId, emailLeadIds),
+            inArray(nutshellLeads.nutshellLeadId, callIds),
             isNotNull(nutshellLeads.platformCreatedAt),
           ),
         )

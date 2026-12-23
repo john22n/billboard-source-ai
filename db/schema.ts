@@ -232,17 +232,34 @@ export const leadMarketInquiries = pgTable(
   ],
 )
 
-export const webLeads = pgTable('web_leads', {
-  leadId: integer('lead_id').primaryKey(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
-  enrolledAt: timestamp('enrolled_at', { withTimezone: true })
-    .defaultNow()
-    .notNull(),
-  eventId: varchar('event_id', { length: 80 }).notNull(),
-  sourceIds: integer('source_ids').array().notNull(),
-  initialAssignee: varchar('initial_assignee', { length: 80 }).notNull(),
-  assignmentEventId: varchar('assignment_event_id', { length: 80 }).notNull(),
-})
+export const webLeads = pgTable(
+  'web_leads',
+  {
+    leadId: integer('lead_id').primaryKey(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+    enrolledAt: timestamp('enrolled_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    eventId: varchar('event_id', { length: 80 }).notNull(),
+    sourceIds: integer('source_ids').array().notNull(),
+    initialAssignee: varchar('initial_assignee', { length: 80 }).notNull(),
+    assignmentEventId: varchar('assignment_event_id', { length: 80 }).notNull(),
+    emailCapture:
+      jsonb('email_capture').$type<
+        NonNullable<typeof nutshellLeads.$inferSelect.emailCapture>
+      >(),
+    emailCaptureRequestId: varchar('email_capture_request_id', { length: 36 }),
+  },
+  (table) => [
+    check(
+      'web_leads_email_checkpoint_check',
+      captureCheckpointCheck(
+        table.emailCapture,
+        sql`'idle','running','partial'`,
+      ),
+    ),
+  ],
+)
 
 export const trackingCandidates = pgView('tracking_candidates', {
   leadId: integer('lead_id').notNull(),
