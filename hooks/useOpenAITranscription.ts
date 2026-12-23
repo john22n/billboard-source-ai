@@ -1,6 +1,12 @@
 'use client'
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import type { Call } from '@twilio/voice-sdk'
 import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
@@ -14,9 +20,12 @@ export function useOpenAITranscription({
     controller.getSnapshot,
   )
   useEffect(() => controller.cancel, [controller])
+  const notifyStatus = useEffectEvent((status: string) =>
+    onStatusChange?.(status),
+  )
   useEffect(() => {
-    if (snapshot.status) onStatusChange?.(snapshot.status)
-  }, [snapshot.status, onStatusChange])
+    if (snapshot.status) notifyStatus(snapshot.status)
+  }, [snapshot.status])
   const startTranscription = useCallback(
     (call: Call) =>
       controller.start({

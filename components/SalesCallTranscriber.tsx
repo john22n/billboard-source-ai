@@ -1042,23 +1042,34 @@ function useTranscriptExtraction(
   {
     formatted: fullTranscript,
     extractionReady,
+    isDraining,
     interimTranscript,
   }: TranscriptionState,
   callActive: boolean,
   scrollRef: React.RefObject<HTMLDivElement | null>,
 ) {
   const extraction = useBillboardFormExtraction()
-  const { cleanup, clearError, extractFields, isExtracting } = extraction
+  const { cleanup, clearError, extractFields, isExtracting, cancelPending } =
+    extraction
   const hasDoneFinalExtractionRef = useRef<boolean>(false)
 
   useEffect(() => {
     if (callActive) hasDoneFinalExtractionRef.current = false
+    if (isDraining) return cancelPending()
     if (isExtracting || !extractionReady || hasDoneFinalExtractionRef.current)
       return
     if (callActive) extractFields(fullTranscript)
     else
       hasDoneFinalExtractionRef.current = extractFields(fullTranscript, 'final')
-  }, [callActive, extractFields, fullTranscript, extractionReady, isExtracting])
+  }, [
+    callActive,
+    extractFields,
+    fullTranscript,
+    extractionReady,
+    isExtracting,
+    isDraining,
+    cancelPending,
+  ])
   useEffect(() => () => cleanup(), [cleanup])
   useEffect(() => {
     if (!scrollRef.current) return

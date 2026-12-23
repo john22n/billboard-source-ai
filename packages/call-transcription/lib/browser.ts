@@ -26,6 +26,7 @@ export function createLiveCallTranscription({
   let finalized = projection.initial
   let generation = 0
   let status = ''
+  let isDraining = false
 
   function snapshot() {
     const visible: TranscriptItem[] = []
@@ -42,6 +43,7 @@ export function createLiveCallTranscription({
     return Object.freeze({
       ...finalized,
       status,
+      isDraining,
       partials: visible,
       interimText: interim?.text ?? '',
       interimSpeaker: interim?.speaker ?? null,
@@ -76,6 +78,7 @@ export function createLiveCallTranscription({
   function stop() {
     generation++
     channels.forEach(({ drain }) => drain())
+    isDraining = channels.size > 0
     status = ''
     publish()
   }
@@ -152,7 +155,17 @@ export function createLiveCallTranscription({
         publish()
       },
     })
-    signal.addEventListener('abort', turns.finish, { once: true })
+    signal.addEventListener(
+      'abort',
+      () => {
+        turns.finish()
+        if (isDraining && !channels.size) {
+          isDraining = false
+          publish()
+        }
+      },
+      { once: true },
+    )
     function drain() {
       if (capture.signal.aborted) return
       capture.abort()
