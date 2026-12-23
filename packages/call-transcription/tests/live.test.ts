@@ -112,6 +112,24 @@ it('ends a phrase over steady noise without splitting sustained speech', async (
   expect(call.send).toHaveBeenCalledTimes(2)
 })
 
+it('takes a short pause near the limit and reports the measured window', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.08, 10400)
+  call.sample(0, 360)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0, 40)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.emit(0, 'input_audio_buffer.committed', 'long')
+  call.emit(0, completed, 'long', 'Please send the rates.')
+  expect(call.getSnapshot().sourceVersion.records[0]).toMatchObject({
+    peakRms: 0.08,
+    windowMs: 10800,
+    trailingSilenceMs: 400,
+  })
+  call.stop()
+})
+
 it('still bounds uninterrupted speech at fifteen seconds', async () => {
   const call = harness()
   await call.start({ caller: stream })
