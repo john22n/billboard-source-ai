@@ -1,16 +1,15 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import type { TranscriptItem } from '@/types/sales-call'
+import type { AudioWindow } from './audio-windows'
 import { bareBrand, speechRmsFloor } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
 
 type Speaker = NonNullable<TranscriptItem['speaker']>
-export type RawTurn = {
+export type RawTurn = AudioWindow & {
   id: string
-  timestamp: number
   speaker: Speaker
   rawText: string
-  peakRms?: number
   interrupted?: boolean
 }
 export type CaptureGap = {
@@ -54,8 +53,9 @@ function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
   }
 }
 
-function silentStub(text: string, peakRms?: number) {
+function silentStub(text: string, { peakRms, trailingSilenceMs }: AudioWindow) {
   return (
+    trailingSilenceMs === undefined &&
     peakRms !== undefined &&
     peakRms < speechRmsFloor &&
     (bareBrand.test(text) ||
@@ -108,7 +108,7 @@ function prepare(record: RawRecord) {
     })
   else
     for (const text of sentences(record.rawText)) {
-      if (silentStub(text, record.peakRms))
+      if (silentStub(text, record))
         rejected.push({ ...record, reason: 'silence', fragment: text })
       else fragments.push({ text, index: 0, record, speaker: record.speaker })
     }

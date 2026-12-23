@@ -1,6 +1,26 @@
 import { speechRmsFloor } from './config'
 
-export type AudioWindow = { timestamp: number; peakRms?: number }
+export type AudioWindow = {
+  timestamp: number
+  peakRms?: number
+  windowMs?: number
+  trailingSilenceMs?: number
+}
+
+const warmupSamples = 25
+const backgroundSamples = 100
+
+function createSpeechDetector() {
+  const levels: number[] = []
+  return (rms: number) => {
+    levels.push(rms)
+    if (levels.length > backgroundSamples) levels.shift()
+    if (levels.length < warmupSamples) return rms >= speechRmsFloor
+    const background = Math.min(...levels)
+    const threshold = Math.max(0.0025, Math.min(0.012, background * 2))
+    return rms >= threshold
+  }
+}
 
 export function trackAudioWindows(
   sample: () => number | undefined,
@@ -9,6 +29,7 @@ export function trackAudioWindows(
 ) {
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
+  const isSpeech = createSpeechDetector()
   let sequence = 0
   let windowStartedAt = Date.now()
   let speechStartedAt: number | undefined
@@ -30,16 +51,22 @@ export function trackAudioWindows(
       return
     }
     peakRms = Math.max(peakRms ?? 0, value)
-    if (value >= speechRmsFloor) {
+    if (isSpeech(value)) {
       speechStartedAt ??= Date.now()
       lastVoiceAt = Date.now()
     }
   }
 
   function current(): AudioWindow {
+    const now = Date.now()
     return {
-      timestamp: speechStartedAt ?? Date.now(),
+      timestamp: speechStartedAt ?? now,
       peakRms: missingSamples ? undefined : peakRms,
+      windowMs: now - windowStartedAt,
+      trailingSilenceMs:
+        missingSamples || lastVoiceAt === undefined
+          ? undefined
+          : now - lastVoiceAt,
     }
   }
 
@@ -51,8 +78,10 @@ export function trackAudioWindows(
 
   function tick() {
     measure()
-    const elapsed = Date.now() - windowStartedAt
-    const paused = lastVoiceAt !== undefined && Date.now() - lastVoiceAt >= 600
+    const now = Date.now()
+    const elapsed = now - windowStartedAt
+    const pauseMs = elapsed >= 10000 ? 400 : 1000
+    const paused = lastVoiceAt !== undefined && now - lastVoiceAt >= pauseMs
     if (!paused && elapsed < (missingSamples ? 4000 : 15000)) return
     commitWindow()
   }
