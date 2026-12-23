@@ -212,6 +212,7 @@ If promotion or verification fails, inspect the live domain first. **Never retry
 The **Voicemail AI** admin tab reads Saturday and Sunday calls from the last
 21 days of Twilio call history, using Central Time weekend boundaries.
 Calls are included only when Twilio Call Events show a request to
+`voicemail-agent-gcp-789243463553.us-east1.run.app` or the former host
 `voicemail-agent.john22n-iii.com`; weekend timing alone is not proof of an AI call.
 The server queries only weekend ranges and follows all Twilio pages before
 returning the verified calls, newest first. No manual batching is needed.

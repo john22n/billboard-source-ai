@@ -1,5 +1,8 @@
 import twilio from 'twilio'
 
+export const voiceAgentHostname =
+  'voicemail-agent-gcp-789243463553.us-east1.run.app'
+
 export function isVoiceAgentWindow(now: Date): boolean {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/Chicago',
@@ -26,7 +29,7 @@ export function voiceAgentResponse(requestUrl: string): Response {
   })
   response.redirect(
     { method: 'POST' },
-    'https://voicemail-agent.john22n-iii.com/',
+    `https://${voiceAgentHostname}/twilio/voice`,
   )
   return new Response(response.toString(), {
     status: 200,
