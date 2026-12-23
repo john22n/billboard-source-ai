@@ -2,7 +2,7 @@ import OpenAI from 'openai'
 import { z } from 'zod'
 import { aiModels } from '@/lib/ai-models'
 import { serverConfig } from '@/lib/config'
-import { fileOptions, liveSession } from './config'
+import { fileOptions, liveSession, type Speaker } from './config'
 import { recordedEvidence } from './integrity'
 
 const clientSecret = z.object({
@@ -14,6 +14,7 @@ const clientSecret = z.object({
 
 export async function createLiveTranscriptionToken(
   apiKey: string,
+  speaker: Speaker = 'agent',
   request = fetch,
 ) {
   const response = await request(
@@ -24,7 +25,7 @@ export async function createLiveTranscriptionToken(
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ session: liveSession }),
+      body: JSON.stringify({ session: liveSession(speaker) }),
     },
   ).catch(() => null)
   if (!response?.ok) return null

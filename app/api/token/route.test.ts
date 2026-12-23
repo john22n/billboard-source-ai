@@ -20,8 +20,7 @@ it.each(['?speaker=caller', '?speaker=agent', ''])(
       .fn<typeof fetch>()
       .mockResolvedValue(Response.json({ value: 'ephemeral' }))
     vi.stubGlobal('fetch', request)
-    const issueToken: (request: Request) => Promise<Response> = GET
-    const response = await issueToken(
+    const response = await GET(
       new Request(`https://app.example/api/token${query}`),
     )
     expect(response.status).toBe(200)

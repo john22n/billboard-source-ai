@@ -2,10 +2,9 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import type { TranscriptItem } from '@/types/sales-call'
 import type { AudioWindow } from './audio-windows'
-import { bareBrand, speechRmsFloor } from './config'
+import { bareBrand, speechRmsFloor, type Speaker } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
 
-type Speaker = NonNullable<TranscriptItem['speaker']>
 export type RawTurn = AudioWindow & {
   id: string
   speaker: Speaker
