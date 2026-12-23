@@ -41,6 +41,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it.each(['caller', 'agent'] as const)(
+  'only filters the rep microphone for the %s session',
+  async (speaker) => {
+    const call = harness()
+    await call.start({ [speaker]: stream })
+    const input = call.send.mock.calls[0][0].session.audio.input
+    expect(input.noise_reduction).toEqual(
+      speaker === 'caller' ? null : { type: 'near_field' },
+    )
+    expect(input.transcription.delay).toBe('low')
+    call.cancel()
+  },
+)
+
 it('uses native hints and commits a client-detected turn after a pause, not mid-speech', async () => {
   const call = harness()
   await call.start({ caller: stream })
@@ -54,7 +68,6 @@ it('uses native hints and commits a client-detected turn after a pause, not mid-
     model: 'gpt-live-transcribe',
     languages: ['en'],
     keywords: expect.arrayContaining([...sellerBrands, 'Nutshell']),
-    delay: expect.stringMatching(/low|medium/),
   })
   expect(input.transcription).not.toHaveProperty('prompt')
   expect(input.transcription).not.toHaveProperty('language')
@@ -635,6 +648,7 @@ it('cancels an in-flight token fetch on stop', async () => {
   const call = createLiveCallTranscription({ monitor: () => () => 0 })
   const pending = call.start({ caller: stream })
   call.stop()
+  expect(request.mock.calls[0][0]).toBe('/api/token?speaker=caller')
   expect(request.mock.calls[0][1].signal.aborted).toBe(true)
   await pending
   expect(call.getSnapshot().status).toBe('')
