@@ -71,7 +71,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   tasks.length = 0
   if (enabled)
-    await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state CASCADE;
+    await pool.query(`TRUNCATE nutshell_leads, web_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state CASCADE;
     INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
 })
 
@@ -540,6 +540,9 @@ it.skipIf(!enabled)(
     expect(rows).toMatchObject([
       {
         lead_id: 101,
+        channel: 'call',
+        original_budget: { low: '200' },
+        won_amount: '16200',
         market_count: 3,
         priced_count: 1,
         budget_fit: null,
@@ -817,6 +820,7 @@ it.skipIf(!enabled)(
         id === '505-leads'
           ? {
               status: 'eligible',
+              sourceIds: [115],
               companyName: 'Company',
               leadCreatedAt: new Date(created),
               leadUrl: 'https://app.nutshell.com/lead/505',
@@ -856,14 +860,17 @@ it.skipIf(!enabled)(
         "ADV's Budget": '$700 per month',
         Budget: '100',
         'Rate Estimate': '$950',
+        'Target Market(s) - City/State/Area': 'Denver, CO',
         'Notes:': 'private',
       }
+      const outcome = { id: 7, description: 'Price above budget' }
       vi.stubGlobal('fetch', async () =>
         Response.json({
           result: {
             id: 505,
             rev: 'a',
-            status: 0,
+            status: 12,
+            outcome,
             milestone: null,
             stageset: null,
             assignee: null,
@@ -874,7 +881,6 @@ it.skipIf(!enabled)(
         }),
       )
       vi.setSystemTime(new Date('2026-01-01T01:00:00Z'))
-      await pool.query('UPDATE lead_tracking_inbox SET next_attempt_at=now()')
       expect(await processLeadTracking()).toMatchObject({
         processed: 1,
         failed: 0,
@@ -887,8 +893,24 @@ it.skipIf(!enabled)(
         trackingAccepted: 0,
       })
       await processLeadTracking()
+      outcome.id = 8
+      outcome.description = 'No response'
+      vi.setSystemTime(new Date('2026-01-01T02:00:00Z'))
+      await refreshTrackedLead(505)
+      await refreshTrackedLead(505)
       const { history } = await readTrackedLead(505)
-      expect(history.map((row) => row.kind)).toEqual(['baseline', 'value'])
+      expect(history.map((row) => row.kind)).toEqual([
+        'baseline',
+        'value',
+        'details',
+      ])
+      expect(history[0].triggerEventId).toBe('5001-events')
+      expect(history[1].triggerEventId).toBe('5002-events')
+      expect(history[2].previous?.outcome).toEqual({
+        id: 7,
+        description: 'Price above budget',
+      })
+      expect(JSON.stringify(history)).not.toContain('private')
       expect(history[0].current).toMatchObject({
         budget: { low: '700' },
         rateEstimate: { low: '950' },
@@ -898,6 +920,11 @@ it.skipIf(!enabled)(
         {
           lead_id: 505,
           channel: 'web',
+          web_source_ids: [115],
+          source_ids: [35],
+          initial_assignee: '2-users',
+          outcome,
+          campaign: { market: 'Denver, CO' },
           intake: null,
           nutshell_budget: { low: '700' },
           nutshell_rate_estimate: { low: '990' },

@@ -70,6 +70,7 @@ it('hydrates joined initial assignment and first linked company, never owner or 
   })
   expect(result).toMatchObject({
     status: 'eligible',
+    sourceIds: [35],
     companyName: 'First',
     assigneeId: '301-users',
     assigneeEmail: 'rep@example.test',
@@ -173,6 +174,7 @@ it('includes Free Estimtes Form (115-sources) leads alongside Contact Us Page', 
     }),
   ).toEqual({
     status: 'eligible',
+    sourceIds: [115],
     companyName: 'First',
     leadUrl: 'https://app.nutshell.com/lead/101',
     leadCreatedAt: new Date(1800000000000),
