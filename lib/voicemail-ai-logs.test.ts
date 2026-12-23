@@ -74,6 +74,13 @@ const aiEvent = {
 describe('voicemail AI log provider', () => {
   it('requires the exact event request hostname', () => {
     expect(hasAIEvent([aiEvent])).toBe(true)
+    const agent = 'voicemail-agent-gcp-789243463553.us-east1.run.app'
+    expect(
+      hasAIEvent([{ request: { url: `https://${agent}/twilio/voice` } }]),
+    ).toBe(true)
+    expect(
+      hasAIEvent([{ request: { url: `https://${agent}.evil.test/` } }]),
+    ).toBe(false)
     expect(
       hasAIEvent([
         {
