@@ -8,7 +8,7 @@ import {
   vi,
 } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
@@ -125,7 +125,9 @@ beforeEach(async () => {
   state.cronSecret = 'test-cron-secret'
   state.tasks.length = 0
   if (!enabled) return
-  await pool.query('DELETE FROM lead_records; DELETE FROM nutshell_leads')
+  await pool.query(
+    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads',
+  )
 })
 
 afterEach(() => {
@@ -259,6 +261,151 @@ test('skips non-platform leads, respects feature flag, and enforces cron auth', 
   expect(
     (await GET(new Request('http://localhost/api/cron/capture-emails'))).status,
   ).toBe(503)
+})
+
+test('captures verified web exchanges and measures the first human email to a linked customer', async () => {
+  const { processEmailCaptureBatch } = await import(workerEntry)
+  const { POST } = await import('../app/api/webhooks/nutshell/route')
+  const created = 1796320000
+  await pool.query(`INSERT INTO "User" (id,email) VALUES ('sales','rep@example.test');
+    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+      VALUES (502,to_timestamp(1796320000),'50-events','{35}','2-users','51-events')`)
+  const rep = 'Rep <REP@example.test>'
+  const buyer = 'buyer@client.test'
+  const messages = [
+    { sentTime: created - 1 },
+    { failedToSend: true },
+    { isEmailAutomation: true },
+    { isAutomatedReply: true },
+    { isEmailAutomation: null },
+    { deletedTime: created + 100 },
+    { sentTime: created + 600 },
+    { sentTime: created + 300 },
+    { sentTime: null },
+  ]
+  const contacts = [
+    { id: '3-contacts', emails: [{ value: buyer }] },
+    { id: '4-contacts', emails: [{ value: 'other@client.test' }] },
+  ]
+  const emails = messages.map((flags, index) => {
+    const response = restEmail(101 + index, {
+      subject: 'Test',
+      body: 'Private email',
+      from: [rep],
+      to: [buyer],
+      withPdf: index === 7,
+    })
+    Object.assign(
+      response.emails[0],
+      { sentTime: created + 10, isEmailAutomation: false },
+      flags,
+    )
+    return response
+  })
+  for (const [from, to] of [
+    [buyer, rep],
+    [rep, 'other@client.test'],
+    ['unknown@example.test', buyer],
+    [rep, rep],
+  ]) {
+    const message = restEmail(101 + emails.length, {
+      subject: 'Test',
+      body: 'Private email',
+      from: [from],
+      to: [to],
+    })
+    Object.assign(message.emails[0], {
+      sentTime: created + 20,
+      isEmailAutomation: false,
+    })
+    emails.push(message)
+  }
+  vi.stubGlobal('fetch', async (input: string | URL) => {
+    const url = String(input)
+    if (url.endsWith('/leads/502-leads'))
+      return Response.json({
+        meta: { instanceId: 'synthetic-account' },
+        leads: [{ id: '502-leads', links: { contacts: ['3-contacts'] } }],
+        contacts,
+      })
+    if (url.endsWith('/api/v1/json'))
+      return Response.json({
+        result: emails.map((_, i) => ({
+          id: 101 + i,
+          entityType: 'Emails',
+          leads: [502],
+        })),
+      })
+    if (url.endsWith('/files/1080-files'))
+      return new Response(samplePdf, {
+        headers: { 'content-type': 'application/pdf' },
+      })
+    const match = url.match(/emails\/(\d+)-emails$/)
+    if (!match) throw new Error('Unexpected URL')
+    return Response.json(emails[Number(match[1]) - 101])
+  })
+  expect(await (await POST(emailWebhook([502, 999], 50))).json()).toMatchObject(
+    { emailCaptureScheduled: 1 },
+  )
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    completed: 1,
+    failed: 0,
+  })
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    credentials: 'unused',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    allowedLeadIds: [502],
+  })
+  const trace = await reader.read(502)
+  expect(trace.emails).toHaveLength(emails.length)
+  expect(await reader.original(502, trace.attachments[0].documentId!)).toEqual(
+    samplePdf,
+  )
+  expect(await reader.emailOriginal(502, trace.emails[0].id)).toMatchObject({
+    body: 'Private email',
+  })
+  await expect(
+    reader.capture({
+      leadId: 502,
+      notes: [
+        {
+          noteId: 1,
+          decision: 'confirmed',
+          reviewer: 'test',
+          reviewedAt: new Date().toISOString(),
+          reason: 'test',
+        },
+      ],
+    }),
+  ).rejects.toThrow('platform')
+  const report = async (cutoff: Date) =>
+    (
+      await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+        new Date(created * 1000),
+        new Date((created + 3600) * 1000),
+        cutoff,
+        1,
+      ])
+    ).rows
+  expect(await report(new Date((created + 900) * 1000))).toMatchObject([
+    { first_email_contact_at: null },
+  ])
+  const rows = await report(new Date(Date.now() + 1000))
+  expect(rows).toMatchObject([
+    {
+      channel: 'web',
+      first_email_contact_at: new Date((created + 300) * 1000),
+      first_email_contact_seconds: 300,
+    },
+  ])
+  expect(JSON.stringify(rows)).not.toMatch(/@|Private email/)
+  expect(
+    (await pool.query('SELECT email_capture_request_id FROM web_leads')).rows[0]
+      .email_capture_request_id,
+  ).toBeNull()
+  expect((await pool.query('SELECT * FROM nutshell_leads')).rowCount).toBe(0)
 })
 
 test('defers webhook email exchanges until nightly capture, isolates uncertain emails, and deduplicates', async () => {
