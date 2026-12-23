@@ -11,8 +11,11 @@ it('subscribes to the same controller across renders and stops it on unmount', a
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const root = createRoot(document.createElement('div'))
   let transcript = ''
+  const statusChanged = vi.fn()
   function Harness() {
-    transcript = useOpenAITranscription().formatted
+    transcript = useOpenAITranscription({
+      onStatusChange: (status) => statusChanged(status),
+    }).formatted
     return null
   }
   try {
@@ -30,6 +33,10 @@ it('subscribes to the same controller across renders and stops it on unmount', a
     expect(transcript).toBe('Sales Rep: Which city?')
     expect(createLiveCallTranscription).toHaveBeenCalledTimes(1)
     await act(async () => controller.start({}))
+    expect(statusChanged).toHaveBeenCalledWith('Could not start transcription')
+    statusChanged.mockClear()
+    await act(async () => root.render(createElement(Harness)))
+    expect(statusChanged).not.toHaveBeenCalled()
     await act(async () => root.unmount())
     expect(controller.getSnapshot().status).toBe('')
   } finally {
