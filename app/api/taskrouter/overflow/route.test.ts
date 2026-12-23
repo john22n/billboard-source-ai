@@ -105,7 +105,7 @@ describe('terminal overflow routing', () => {
     })
     if (voiceAgent) {
       expect(xml).toContain(
-        '<Redirect method="POST">https://voicemail-agent.john22n-iii.com/</Redirect>',
+        '<Redirect method="POST">https://voicemail-agent-gcp-789243463553.us-east1.run.app/twilio/voice</Redirect>',
       )
       expect(xml).not.toContain('<Dial')
       expect(xml).toContain('<Recording channels="dual" track="both"')

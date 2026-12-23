@@ -1,4 +1,5 @@
 import twilio from 'twilio'
+import { voiceAgentHostname } from './voice-agent-routing'
 import { getVoicemailAITranscripts } from './voicemail-ai-transcripts'
 import type {
   VoicemailAICall,
@@ -6,7 +7,7 @@ import type {
   VoicemailAIPage,
 } from './voicemail-ai-log-types'
 
-export const AI_HOSTNAME = 'voicemail-agent.john22n-iii.com'
+const legacyAgentHostname = 'voicemail-agent.john22n-iii.com'
 export const CALL_SID = /^CA[0-9a-fA-F]{32}$/
 export const RECORDING_SID = /^RE[0-9a-fA-F]{32}$/
 const TWILIO_CHILD_RECORD_LIMIT = 100
@@ -31,7 +32,8 @@ export function hasAIEvent(events: Array<{ request?: unknown }>): boolean {
     const value = eventUrl(event)
     if (!value) return false
     try {
-      return new URL(value).hostname === AI_HOSTNAME
+      const { hostname } = new URL(value)
+      return hostname === voiceAgentHostname || hostname === legacyAgentHostname
     } catch {
       return false
     }
