@@ -2,14 +2,44 @@
 
 import { experimental_useObject as useObject } from '@ai-sdk/react'
 import { billboardLeadSchema } from '@/lib/schemas'
-import { useCallback, useRef, useState, useEffect } from 'react'
+import {
+  useCallback,
+  useRef,
+  useState,
+  useEffect,
+  useLayoutEffect,
+} from 'react'
 import type { z } from 'zod'
 import { useFormStore } from '@/stores/formStore'
 
 type ExtractedLead = z.infer<typeof billboardLeadSchema>
 
-export function useBillboardFormExtraction() {
+function useExtractionTimer(submit: (input: { transcript: string }) => void) {
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
+  const latestSubmit = useRef(submit)
+  useLayoutEffect(() => {
+    latestSubmit.current = submit
+  }, [submit])
+  const cancelPending = useCallback(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current)
+  }, [])
+  const schedule = useCallback(
+    (transcript: string, onStart: () => void, onError: () => void) => {
+      debounceTimerRef.current = setTimeout(() => {
+        onStart()
+        try {
+          latestSubmit.current({ transcript })
+        } catch {
+          onError()
+        }
+      }, 500)
+    },
+    [],
+  )
+  return { schedule, cancelPending }
+}
+
+export function useBillboardFormExtraction() {
   const lastSubmittedTranscript = useRef<string | null>(null)
   const [callSession, setCallSession] = useState(() => new AbortController())
 
@@ -49,6 +79,8 @@ export function useBillboardFormExtraction() {
     },
   })
 
+  const { schedule, cancelPending } = useExtractionTimer(submit)
+
   useEffect(() => {
     if (completedFormData) updateFromAI(completedFormData)
   }, [completedFormData, extractionCount, updateFromAI])
@@ -73,33 +105,32 @@ export function useBillboardFormExtraction() {
         return false
       }
 
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current)
-      }
+      cancelPending()
 
       if (phase === 'live' && newTranscript === lastSubmittedTranscript.current)
         return false
 
       stop()
 
-      debounceTimerRef.current = setTimeout(() => {
-        try {
-          console.log(
-            '🚀 Starting extraction, transcript length:',
-            newTranscript.length,
-          )
+      schedule(
+        newTranscript,
+        () => {
           setIsExtracting(true)
           lastSubmittedTranscript.current = newTranscript
-          submit({ transcript: newTranscript })
-
           setRetryCount((prev) => prev + 1)
-        } catch {
-          reportExtractionFailure()
-        }
-      }, 500)
+        },
+        reportExtractionFailure,
+      )
       return true
     },
-    [submit, retryCount, isExtracting, stop, reportExtractionFailure],
+    [
+      retryCount,
+      isExtracting,
+      stop,
+      reportExtractionFailure,
+      cancelPending,
+      schedule,
+    ],
   )
 
   const clearError = useCallback(() => {
@@ -108,11 +139,9 @@ export function useBillboardFormExtraction() {
   }, [])
 
   const cleanup = useCallback(() => {
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current)
-    }
+    cancelPending()
     stop()
-  }, [stop])
+  }, [stop, cancelPending])
 
   const reset = useCallback(() => {
     callSession.abort()
@@ -133,6 +162,7 @@ export function useBillboardFormExtraction() {
     streamingFormData: isExtracting ? object : completedFormData,
     extractionCount,
     isExtracting,
+    cancelPending,
     extractFields,
     error: extractionError,
     overallConfidence: completedFormData?.confidence.overall ?? 0,

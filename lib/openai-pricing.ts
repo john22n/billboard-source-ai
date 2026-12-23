@@ -1,4 +1,6 @@
-export const REALTIME_TRANSCRIPTION_MODEL = 'gpt-realtime-whisper'
+import { aiModels } from './ai-models'
+
+export const REALTIME_TRANSCRIPTION_MODEL: string = aiModels.transcription
 
 interface TokenPricing {
   inputPerMillion: number
@@ -31,6 +33,8 @@ export interface NormalizedTokenUsage {
 }
 
 const TOKEN_PRICING: Record<string, TokenPricing> = {
+  'gpt-6-luna': { inputPerMillion: 0.1, outputPerMillion: 0.5 },
+  'gpt-5.4-mini': { inputPerMillion: 0.75, outputPerMillion: 4.5 },
   'gpt-4o': { inputPerMillion: 2.5, outputPerMillion: 10 },
   'gpt-4o-mini': { inputPerMillion: 0.15, outputPerMillion: 0.6 },
 }
@@ -40,29 +44,27 @@ const EMBEDDING_PRICING: Record<string, EmbeddingPricing> = {
 }
 
 const DURATION_PRICING: Record<string, DurationPricing> = {
-  [REALTIME_TRANSCRIPTION_MODEL]: { perMinute: 0.017 },
+  'gpt-live-transcribe': { perMinute: 0.017 },
+  'gpt-transcribe': { perMinute: 0.0045 },
+  'gpt-realtime-whisper': { perMinute: 0.017 },
   'gpt-4o-transcribe': { perMinute: 0.006 },
   'gpt-4o-mini-transcribe': { perMinute: 0.003 },
   'whisper-1': { perMinute: 0.006 },
 }
 
-const MODEL_PREFIXES: Array<[string, string]> = [
-  ['gpt-4o-mini-transcribe', 'gpt-4o-mini-transcribe'],
-  ['gpt-4o-transcribe', 'gpt-4o-transcribe'],
-  ['whisper-1', 'whisper-1'],
-  ['text-embedding-3-small', 'text-embedding-3-small'],
-  ['gpt-4o-mini', 'gpt-4o-mini'],
-  ['gpt-4o', 'gpt-4o'],
-]
+const MODEL_PREFIXES = [
+  ...Object.keys(TOKEN_PRICING),
+  ...Object.keys(EMBEDDING_PRICING),
+  ...Object.keys(DURATION_PRICING),
+].sort((a, b) => b.length - a.length)
 
 function normalizeModelId(model: string): string {
   const normalized = model.toLowerCase()
   if (normalized.includes('gpt-realtime-whisper')) {
-    return REALTIME_TRANSCRIPTION_MODEL
+    return 'gpt-realtime-whisper'
   }
   return (
-    MODEL_PREFIXES.find(([prefix]) => normalized.startsWith(prefix))?.[1] ??
-    normalized
+    MODEL_PREFIXES.find((prefix) => normalized.startsWith(prefix)) ?? normalized
   )
 }
 

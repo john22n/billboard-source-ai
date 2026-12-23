@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createPendingLog } from '@/lib/dal'
-import { callTranscriptionOptions } from '@/lib/call-transcription'
+import { createLiveTranscriptionToken } from '@/packages/call-transcription/server'
 import {
   configErrorResponseBody,
   isMissingConfig,
@@ -31,53 +31,27 @@ export async function GET() {
 
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const response = await fetch(
-      'https://api.openai.com/v1/realtime/client_secrets',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openaiApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          session: {
-            type: 'transcription',
-            audio: {
-              input: {
-                transcription: callTranscriptionOptions,
-                noise_reduction: {
-                  type: 'near_field',
-                },
-              },
-            },
-          },
-        }),
-      },
-    )
+    const token = await createLiveTranscriptionToken(openaiApiKey)
 
-    if (!response.ok) {
-      console.error('OpenAI token request failed with status:', response.status)
+    if (!token) {
       return NextResponse.json(
         { error: 'Failed to generate token' },
         { status: 502 },
       )
     }
 
-    const data = await response.json()
-    const sessionId = data.session?.id || data.id || 'unknown'
-
     const logEntry = await createPendingLog(
       session.userId,
-      sessionId,
-      callTranscriptionOptions.model,
+      token.sessionId,
+      token.model,
     )
 
     return NextResponse.json({
-      value: data.value,
-      session_id: sessionId,
+      value: token.value,
+      session_id: token.sessionId,
       logId: logEntry.id,
-      model: callTranscriptionOptions.model,
-      expires_at: data.expires_at,
+      model: token.model,
+      expires_at: token.expiresAt,
     })
   } catch (error) {
     if (isMissingConfig(error)) {

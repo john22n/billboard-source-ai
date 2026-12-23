@@ -1,0 +1,572 @@
+import { createHash } from 'node:crypto'
+import { afterEach, expect, it, vi } from 'vitest'
+import { createLiveCallTranscription } from '../live'
+import { sanitizeCallTranscript, sellerBrands } from '../server'
+
+type Options = NonNullable<Parameters<typeof createLiveCallTranscription>[0]>
+type Channel = Parameters<NonNullable<Options['connect']>>[0]
+const stream = { getAudioTracks: () => [{}] } as unknown as MediaStream
+const delta = 'conversation.item.input_audio_transcription.delta'
+const completed = 'conversation.item.input_audio_transcription.completed'
+
+function harness(options: Options = {}) {
+  vi.useFakeTimers()
+  const channels: Channel[] = []
+  const send = vi.fn()
+  let rms: number | undefined = 0
+  const controller = createLiveCallTranscription({
+    connect: async (channel) => {
+      channels.push(channel)
+      return send
+    },
+    monitor: () => () => rms,
+    ...options,
+  })
+  const emit = (channel: number, type: string, item_id: string, text = '') =>
+    channels[channel].receive({ type, item_id, delta: text, transcript: text })
+  return {
+    ...controller,
+    emit,
+    send,
+    channels,
+    sample(value: number | undefined, ms: number) {
+      rms = value
+      vi.advanceTimersByTime(ms)
+    },
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+it('uses native hints and commits a client-detected turn after a pause, not mid-speech', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  expect(call.send).toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'session.update' }),
+  )
+  const input = call.send.mock.calls[0][0].session.audio.input
+  expect(input.turn_detection).toBeNull()
+  expect(sellerBrands).toEqual(['Billboard Source'])
+  expect(input.transcription).toMatchObject({
+    model: 'gpt-live-transcribe',
+    languages: ['en'],
+    keywords: expect.arrayContaining([...sellerBrands, 'Nutshell']),
+    delay: expect.stringMatching(/low|medium/),
+  })
+  expect(input.transcription).not.toHaveProperty('prompt')
+  expect(input.transcription).not.toHaveProperty('language')
+  call.sample(0.1, 1500)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0, 1000)
+  expect(call.send).toHaveBeenLastCalledWith({
+    type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
+  })
+  call.emit(0, 'input_audio_buffer.committed', 'one')
+  call.emit(0, completed, 'one', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  call.stop()
+})
+
+it('discards only the rejected audio window before matching later acknowledgements', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.1, 400)
+  call.sample(0, 600)
+  call.sample(0, 15000)
+  const rejected = call.send.mock.lastCall?.[0]
+  call.sample(0.2, 400)
+  call.sample(0, 600)
+  const rejection = {
+    type: 'error',
+    error: {
+      code: 'input_audio_buffer_commit_empty',
+      event_id: rejected.event_id,
+    },
+  }
+  call.channels[0].receive(rejection)
+  call.emit(0, 'input_audio_buffer.committed', 'first')
+  call.emit(0, 'input_audio_buffer.committed', 'last')
+  call.emit(0, completed, 'last', 'Billboard Source')
+  call.emit(0, completed, 'first', 'Hello.')
+  expect(call.getSnapshot().formatted).toBe(
+    'Caller: Hello.\nCaller: Billboard Source',
+  )
+  expect(
+    call.getSnapshot().sourceVersion.records.map((r) => r.peakRms),
+  ).toEqual([0.1, 0.2])
+  expect(call.getSnapshot().captureGaps).toContainEqual({
+    speaker: 'caller',
+    reason: 'realtime-error',
+  })
+  call.stop()
+})
+
+it('quarantines each silent stub without losing real clauses or audible greetings', () => {
+  const call = createLiveCallTranscription()
+  const greeting = 'Billboard Source. Billboard Source.'
+  const turns = [
+    { id: '1', timestamp: 1, peakRms: 0.2, rawText: greeting },
+    { id: '2', timestamp: 2, peakRms: 0, rawText: greeting },
+    {
+      id: '3',
+      timestamp: 3,
+      peakRms: 0,
+      rawText: 'Thank you. I work at Mazda. Bye.',
+    },
+  ]
+  for (const turn of turns) call.appendTurn({ ...turn, speaker: 'caller' })
+  const snapshot = call.getSnapshot()
+  expect(snapshot.formatted).toBe(
+    `Caller: ${greeting}\nCaller: I work at Mazda.`,
+  )
+  expect(snapshot.quarantined).toMatchObject([
+    { id: '2', reason: 'silence', fragment: 'Billboard Source.' },
+    { id: '2', reason: 'silence', fragment: 'Billboard Source.' },
+    { id: '3', reason: 'silence', fragment: 'Thank you.' },
+    { id: '3', reason: 'silence', fragment: 'Bye.' },
+  ])
+  expect(snapshot.sourceVersion.records).toMatchObject(turns)
+})
+
+it('does not apply a rejected silent window to the next greeting without an event id', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0, 15000)
+  const rejection = {
+    type: 'error',
+    error: { code: 'input_audio_buffer_commit_empty' },
+  }
+  call.channels[0].receive(rejection)
+  call.sample(0.1, 400)
+  call.sample(0, 600)
+  call.emit(0, 'input_audio_buffer.committed', 'spoken')
+  call.emit(0, completed, 'spoken', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  call.stop()
+})
+
+it('preserves a requested company name, format question and commercial offer through server cleanup', () => {
+  const call = createLiveCallTranscription()
+  const dialogue = [
+    'Please repeat the company name.',
+    'Billboard Source',
+    'Billboard Source',
+    'Bulletins, posters, digital billboards and LED?',
+    'Posters are a cheaper option. They include installation.',
+  ]
+  dialogue.forEach((rawText, timestamp) =>
+    call.appendTurn({
+      id: String(timestamp),
+      timestamp,
+      speaker: timestamp === 0 ? 'caller' : 'agent',
+      rawText,
+      peakRms: 0.12,
+    }),
+  )
+  const expected = dialogue
+    .map((text, i) => `${i === 0 ? 'Caller' : 'Sales Rep'}: ${text}`)
+    .join('\n')
+  expect.soft(call.getSnapshot().formatted).toBe(expected)
+  expect.soft(sanitizeCallTranscript(expected)).toBe(expected)
+  expect(sanitizeCallTranscript(call.getSnapshot().formatted)).toBe(expected)
+})
+
+it('keeps partial evidence until a well-formed completion arrives', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(0, delta, 'one', 'I need ')
+  call.channels[0].receive({ type: completed, item_id: 'one' })
+  expect(call.getSnapshot().interimText).toBe('I need ')
+  expect(call.getSnapshot().sourceVersion.records).toEqual([])
+  call.emit(0, completed, 'one', 'I need pricing.')
+  expect(call.getSnapshot().formatted).toBe('Caller: I need pricing.')
+  call.stop()
+})
+
+it('keeps measuring an unacknowledged turn after the first partial', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0, 120)
+  call.emit(0, delta, 'one', 'Bill')
+  call.sample(0.12, 160)
+  call.emit(0, completed, 'one', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(1)
+})
+
+it('commits the last words on hangup and closes on the final without waiting for a pause', async () => {
+  const call = harness()
+  await call.start({ caller: stream, agent: stream })
+  call.sample(0.12, 320)
+  call.emit(0, delta, 'last', 'My number')
+  call.stop()
+  call.stop()
+  expect(call.channels[0].captureSignal.aborted).toBe(true)
+  expect(call.send.mock.calls.map(([event]) => event.type)).toEqual([
+    'session.update',
+    'session.update',
+    'input_audio_buffer.commit',
+    'input_audio_buffer.commit',
+  ])
+  call.emit(0, 'input_audio_buffer.committed', 'last')
+  call.emit(0, delta, 'last', ' is')
+  expect(call.channels[0].signal.aborted).toBe(false)
+  call.emit(0, completed, 'last', 'My number is 555-1234.')
+  expect(call.channels[0].signal.aborted).toBe(true)
+  expect(call.getSnapshot().formatted).toBe('Caller: My number is 555-1234.')
+  expect(call.getSnapshot().captureGaps).toEqual([])
+  call.sample(0, 3000)
+  expect(call.channels[1].signal.aborted).toBe(true)
+  expect(call.getSnapshot().captureGaps).toEqual([
+    { speaker: 'agent', reason: 'turn-interrupted' },
+  ])
+  call.emit(1, completed, 'late', 'Too late.')
+  expect(call.getSnapshot().sourceVersion.records).toHaveLength(1)
+})
+
+it('drains an existing commit once and cancels the drain on restart', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.12, 320)
+  call.sample(0, 640)
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(2)
+  expect(call.channels[0].signal.aborted).toBe(false)
+  await call.start({ caller: stream })
+  expect(call.channels[0].signal.aborted).toBe(true)
+  call.emit(0, completed, 'late', 'Previous call.')
+  call.sample(0, 3000)
+  expect(call.getSnapshot().sourceVersion.records).toEqual([])
+  expect(call.channels[1].signal.aborted).toBe(false)
+  call.stop()
+})
+
+it('records an interrupted turn as a gap and stops sending after hangup', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.15, 500)
+  call.emit(0, delta, 'incomplete', ' My number')
+  call.emit(0, delta, 'incomplete', ' is ')
+  call.stop()
+  expect(call.send).toHaveBeenLastCalledWith({
+    type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
+  })
+  call.sample(0, 20000)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  expect(call.getSnapshot().captureGaps).toContainEqual({
+    speaker: 'caller',
+    reason: 'turn-interrupted',
+  })
+  expect(call.getSnapshot().partials).toEqual([])
+  expect(call.getSnapshot().formatted).toBe('')
+  expect(call.getSnapshot()).toMatchObject({
+    turns: [],
+    sourceVersion: { records: [{ rawText: ' My number is ' }] },
+    quarantined: [{ reason: 'interrupted', fragment: ' My number is ' }],
+  })
+})
+
+it('hides complete assistant replies and glossaries but streams the unfinished suffix verbatim', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(
+    0,
+    delta,
+    'one',
+    'Sure! What do you need help with regarding billboard advertising sales?',
+  )
+  expect(call.getSnapshot().partials).toEqual([])
+  call.emit(
+    0,
+    delta,
+    'one',
+    ' Billboard Source, Nutshell, bulletin, poster, LED. I need  bill board sour ',
+  )
+  expect(call.getSnapshot().interimText).toBe('I need  bill board sour ')
+  call.stop()
+})
+
+it('hides completed lecture sentences without editing an unfinished delta', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.emit(
+    0,
+    delta,
+    'one',
+    'Yes. Out-of-home (OOH) advertising refers to advertising outside the home. It includes billboards. I want  to ',
+  )
+  expect(call.getSnapshot().interimText).toBe('Yes. I want  to ')
+  call.stop()
+})
+
+it('keeps lecture context across a final and a partial without losing source turns', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  const definition =
+    'Out-of-home (OOH) advertising refers to advertising outside the home.'
+  const continuation = 'It includes billboards.'
+  call.emit(0, completed, 'first', definition)
+  call.emit(0, delta, 'second', `${continuation} I want  to `)
+  expect(call.getSnapshot().interimText).toBe('I want  to ')
+  const final = `${continuation} I want to advertise.`
+  call.emit(0, completed, 'second', final)
+  const snapshot = call.getSnapshot()
+  expect(snapshot.formatted).toBe('Caller: I want to advertise.')
+  expect(
+    snapshot.sourceVersion.records.map((record) => record.rawText),
+  ).toEqual([definition, final])
+  expect(snapshot.quarantined).toMatchObject([
+    { reason: 'lecture', fragment: definition, rawText: definition },
+    { reason: 'lecture', fragment: continuation, rawText: final },
+  ])
+  call.stop()
+})
+
+it('publishes eligible speech immediately and reuses unaffected turns after a late insertion', () => {
+  const call = createLiveCallTranscription()
+  const updates = vi.fn(() => call.getSnapshot())
+  call.subscribe(updates)
+  const first = {
+    id: 'one',
+    timestamp: 1,
+    speaker: 'caller' as const,
+    rawText: 'I need a digital billboard near Denver airport for three months.',
+  }
+  const last = {
+    ...first,
+    id: 'three',
+    timestamp: 3,
+    rawText: 'Please send me the pricing.',
+  }
+  const late = {
+    ...first,
+    id: 'two',
+    timestamp: 2,
+    rawText: 'Our budget is $5000.',
+  }
+  call.appendTurn(first)
+  const initial = call.getSnapshot()
+  expect(updates).toHaveReturnedWith(initial)
+  expect(initial.extractionReady).toBe(true)
+  expect(initial.formatted).toBe(`Caller: ${first.rawText}`)
+  call.appendTurn(last)
+  const before = call.getSnapshot()
+  call.appendTurn(late)
+  const after = call.getSnapshot()
+  expect(updates).toHaveBeenCalledTimes(3)
+  expect(after.turns.map((turn) => turn.id)).toEqual(['one', 'two', 'three'])
+  expect(after.turns[0]).toBe(initial.turns[0])
+  expect(after.turns[2]).toBe(before.turns[1])
+  expect(before.sourceVersion.records).toEqual([first, last])
+  expect(after.sourceVersion.contentHash).toBe(
+    createHash('sha256')
+      .update(JSON.stringify([first, late, last]))
+      .digest('hex'),
+  )
+  call.clear()
+  call.appendTurn(last)
+  expect(call.getSnapshot().sourceVersion.contentHash).toBe(
+    createHash('sha256')
+      .update(JSON.stringify([last]))
+      .digest('hex'),
+  )
+})
+
+it('matches batch cleanup when late repetitions trigger another pass across speakers', () => {
+  const call = createLiveCallTranscription()
+  const lines = [
+    'I work at Mazda.',
+    'Billboard Source.',
+    'Billboard Source.',
+    'Please send pricing.',
+    'Posters are printed advertisements.',
+    'Out-of-home (OOH) advertising refers to outdoor ads.',
+    'They include signs.',
+    'I need Denver. ###',
+  ]
+  const arrived: string[] = []
+  for (const timestamp of [0, 1, 3, 4, 5, 6, 7, 2]) {
+    const speaker = timestamp === 4 || timestamp === 6 ? 'agent' : 'caller'
+    const rawText = lines[timestamp]
+    call.appendTurn({ id: String(timestamp), timestamp, speaker, rawText })
+    arrived[timestamp] =
+      `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${rawText}`
+    expect(call.getSnapshot().formatted).toBe(
+      sanitizeCallTranscript(arrived.filter(Boolean).join('\n')),
+    )
+  }
+  expect(call.getSnapshot().quarantined.map(({ id }) => id)).toEqual([
+    '7',
+    '5',
+    '1',
+    '2',
+    '4',
+    '6',
+  ])
+})
+
+it('revises a partial immediately when a delayed final changes its preceding context', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  const raw = 'It includes billboards. I need  a '
+  call.emit(0, delta, 'second', raw)
+  const onset = call.getSnapshot().partials[0].timestamp
+  const previous = {
+    speaker: 'caller' as const,
+    id: 'one',
+    timestamp: onset - 2,
+    rawText:
+      'Out-of-home (OOH) advertising refers to advertising outside the home.',
+  }
+  call.appendTurn(previous)
+  expect(call.getSnapshot().interimText).toBe('I need  a ')
+  call.appendTurn({
+    ...previous,
+    id: 'later',
+    timestamp: onset + 1,
+    rawText: 'Which market?',
+  })
+  expect(call.getSnapshot().interimText).toBe('I need  a ')
+  call.appendTurn({
+    ...previous,
+    id: 'between',
+    timestamp: onset - 1,
+    rawText: 'What does that include?',
+  })
+  expect(call.getSnapshot().interimText).toBe(raw)
+  call.stop()
+})
+
+it('preserves overlapping partials and orders late finals by onset across channels', async () => {
+  const call = harness()
+  await call.start({ caller: stream, agent: stream })
+  const unfinished = 'I wanted to ask about '.repeat(20) + 'Billboard Sour'
+  call.emit(0, 'input_audio_buffer.speech_started', 'one')
+  call.emit(0, delta, 'one', unfinished)
+  call.sample(0, 100)
+  call.emit(1, 'input_audio_buffer.speech_started', 'one')
+  call.emit(1, delta, 'one', 'Which ')
+  call.emit(1, delta, 'one', 'city?')
+  expect(call.getSnapshot()).toMatchObject({
+    interimSpeaker: 'agent',
+    interimText: 'Which city?',
+    partials: [{ text: unfinished }, { text: 'Which city?' }],
+  })
+  call.emit(1, completed, 'one', 'Which city?')
+  expect(call.getSnapshot().interimText).toBe(unfinished)
+  call.emit(0, completed, 'one', 'I found Billboard Source online.')
+  call.emit(0, completed, 'one', 'duplicate')
+  expect(call.getSnapshot().formatted).toBe(
+    'Caller: I found Billboard Source online.\nSales Rep: Which city?',
+  )
+  call.stop()
+})
+
+it('retains the original lead 27364 artifacts for audit without projecting them into intake', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  const glossary =
+    'Billboard Source, Nutshell, bulletin, poster, digital billboard, static bulletin, out-of-home, OOH, CPM, impressions, DEC, daily effective circulation, vinyl, trivision, and LED.'
+  const artifacts = [
+    glossary,
+    glossary.replace('and LED', 'LED'),
+    'Sure! What do you need help with regarding billboard advertising sales?',
+    'Out-of-home (OOH) advertising refers to advertising outside the home. It includes billboards. Posters are printed advertisements. CPM stands for cost per thousand. DEC measures daily effective circulation.',
+    '###',
+    'Billboard Source',
+    'Billboard Source',
+  ]
+  call.emit(0, delta, '0', glossary)
+  expect(call.getSnapshot().partials).toEqual([])
+  artifacts.forEach((raw, i) => call.emit(0, completed, String(i), raw))
+  const evidence = call.getSnapshot()
+  expect(
+    evidence.sourceVersion.records.map((record) => record.rawText),
+  ).toEqual(artifacts)
+  expect(evidence.formatted).toBe('')
+  expect(evidence.captureGaps).toContainEqual({ reason: 'all-quarantined' })
+  expect(evidence.quarantined.map((item) => item.reason)).toEqual(
+    expect.arrayContaining(['glossary', 'lecture', 'silence']),
+  )
+  call.emit(
+    0,
+    completed,
+    'real',
+    'Thanks for calling Billboard Source. We can help with Denver.',
+  )
+  expect(call.getSnapshot().extractionReady).toBe(true)
+  expect(evidence.sourceVersion.records).toHaveLength(artifacts.length)
+  expect(Object.isFrozen(evidence.sourceVersion.records[0])).toBe(true)
+  call.stop()
+})
+
+it('commits on a fallback timer without assuming silence when monitoring fails', async () => {
+  const call = harness({
+    monitor() {
+      throw Error('unsupported')
+    },
+  })
+  await call.start({ caller: stream })
+  call.sample(undefined, 4100)
+  expect(call.send).toHaveBeenLastCalledWith({
+    type: 'input_audio_buffer.commit',
+    event_id: expect.any(String),
+  })
+  call.emit(0, 'input_audio_buffer.committed', 'first')
+  call.emit(0, completed, 'first', 'Billboard Source')
+  expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
+  expect(call.getSnapshot().captureGaps).toEqual(
+    expect.arrayContaining([
+      { reason: 'telemetry-unavailable', speaker: 'caller' },
+      { reason: 'track-unavailable', speaker: 'agent' },
+    ]),
+  )
+  call.stop()
+})
+
+it('continues the surviving speaker and rejects events from stopped and restarted calls', async () => {
+  const channels: Channel[] = []
+  const call = harness({
+    connect: async (channel) => {
+      channels.push(channel)
+      if (channels.length === 1) throw Error('offline')
+      return () => undefined
+    },
+  })
+  await call.start({ caller: stream, agent: stream })
+  expect(call.getSnapshot().captureGaps).toContainEqual({
+    speaker: 'caller',
+    reason: 'channel-failed',
+  })
+  const event = { type: completed, item_id: 'one', transcript: 'Welcome!' }
+  channels[1].receive(event)
+  expect(call.getSnapshot().formatted).toBe('Sales Rep: Welcome!')
+  await call.start({ caller: stream })
+  expect(channels[1].signal.aborted).toBe(true)
+  channels[1].receive({ ...event, item_id: 'late' })
+  call.stop()
+  channels[2].receive(event)
+  expect(call.getSnapshot().turns).toEqual([])
+})
+
+it('cancels an in-flight token fetch on stop', async () => {
+  const request = vi.fn(
+    (_url: string, { signal }: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason)),
+      ),
+  )
+  vi.stubGlobal('fetch', request)
+  const call = createLiveCallTranscription({ monitor: () => () => 0 })
+  const pending = call.start({ caller: stream })
+  call.stop()
+  expect(request.mock.calls[0][1].signal.aborted).toBe(true)
+  await pending
+  expect(call.getSnapshot().status).toBe('')
+})

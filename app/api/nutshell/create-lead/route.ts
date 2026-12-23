@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import { cleanTranscript } from '@/lib/transcript-cleanup'
+import { sanitizeCallTranscript } from '@/packages/call-transcription/server'
 import { nutshellRequest } from '@/lib/nutshell'
 import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
@@ -588,7 +588,7 @@ export async function POST(req: NextRequest) {
     if (invalid) return invalid
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
-    data.transcript = cleanTranscript(data.transcript ?? '')
+    data.transcript = sanitizeCallTranscript(data.transcript ?? '')
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (

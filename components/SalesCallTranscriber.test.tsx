@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
@@ -19,7 +20,7 @@ const mocks = vi.hoisted(() => ({
     {
       id: '1',
       text: 'Looking for billboards.',
-      speaker: 'caller',
+      speaker: 'caller' as const,
       timestamp: Date.parse('2026-09-24T14:35:00Z'),
     },
   ],
@@ -36,10 +37,21 @@ vi.mock('@/components/providers/TwilioProvider', () => ({
     microphoneStatus: 'connected',
   }),
 }))
+function extractionFixture() {
+  const call = createLiveCallTranscription()
+  for (const { text, ...turn } of mocks.transcripts) {
+    call.appendTurn({ ...turn, rawText: text })
+  }
+  const { formatted, extractionReady } = call.getSnapshot()
+  return { formatted, extractionReady }
+}
+
+vi.mock('@/packages/call-transcription/live', { spy: true })
 vi.mock('@/hooks/useOpenAITranscription', () => ({
-  useOpenAITranscription: () => ({
+  useOpenAITranscription: vi.fn(() => ({
     startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
+    ...extractionFixture(),
     partialTranscripts: mocks.interimTranscript.trim()
       ? [
           {
@@ -61,7 +73,7 @@ vi.mock('@/hooks/useOpenAITranscription', () => ({
     interimTranscript: mocks.interimTranscript,
     interimSpeaker: 'caller',
     clearTranscripts: mocks.clear,
-  }),
+  })),
 }))
 vi.mock('@ai-sdk/react', () => ({
   experimental_useObject: ({
@@ -74,8 +86,8 @@ vi.mock('@ai-sdk/react', () => ({
     stop: mocks.cleanup,
     submit: (input: { transcript: string }) => {
       mocks.failExtraction.mockImplementation(onError)
-      mocks.finishExtraction.mockImplementation(() =>
-        onFinish({ object: { confidence: { overall: 83 } } }),
+      mocks.finishExtraction.mockImplementation((fields = {}) =>
+        onFinish({ object: { ...fields, confidence: { overall: 83 } } }),
       )
       mocks.submit(input)
     },
@@ -122,6 +134,7 @@ vi.mock('@/components/ui/sidebar', () => ({
 }))
 
 import SalesCallTranscriber from './SalesCallTranscriber'
+import { PricingPanel } from './sales-call/PricingPanel'
 import { NavMain } from './nav-main'
 import { NavDocuments } from './nav-documents'
 import { useDashboardStore } from '@/stores/dashboardStore'
@@ -129,6 +142,129 @@ import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
+import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+
+it('prices a two-speaker call live and includes the late caller budget in the Nutshell draft', async () => {
+  const real = await vi.importActual<
+    typeof import('@/hooks/useOpenAITranscription')
+  >('@/hooks/useOpenAITranscription')
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const render = () =>
+    act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  const channels: ((event: unknown) => void)[] = []
+  const call = createLiveCallTranscription({
+    connect: async ({ receive }) => {
+      channels.push(receive)
+      return () => undefined
+    },
+    monitor: () => () => 0,
+  })
+  const stream = { getAudioTracks: () => [{}] } as unknown as MediaStream
+  const complete = (speaker: number, item_id: string, transcript: string) =>
+    act(() => {
+      channels[speaker]({
+        type: 'conversation.item.input_audio_transcription.completed',
+        item_id,
+        transcript,
+      })
+    })
+  vi.mocked(createLiveCallTranscription).mockReturnValueOnce(call)
+  vi.mocked(useOpenAITranscription).mockImplementation(
+    real.useOpenAITranscription,
+  )
+  mocks.submit.mockClear()
+  useFormStore.getState().reset()
+  useDashboardStore.getState().setActiveTab('form')
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        context: '4-Week Price Range: $2,500 - $9,500',
+        pricing: {
+          source: 'four_week',
+          ranges: [{ label: '4-Week Range', text: '$2,500 - $9,500' }],
+        },
+        receipt: 'dallas',
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({}, { status: 400 }))
+  vi.stubGlobal('fetch', fetcher)
+  const market = { targetCity: 'Dallas', state: 'TX' }
+  const budget = 'Our monthly budget is five thousand dollars.'
+  try {
+    await render()
+    await act(async () => call.start({ caller: stream, agent: stream }))
+    complete(1, 'rep', 'Which city are you interested in?')
+    await advance(100)
+    complete(
+      0,
+      'market',
+      'I need a digital billboard in Dallas, Texas for three months.',
+    )
+    await advance(500)
+    expect(mocks.submit).toHaveBeenCalledWith({
+      transcript: expect.stringMatching(
+        /Sales Rep: Which city.*\nCaller: .*Dallas/,
+      ),
+    })
+    act(() => {
+      mocks.finishExtraction(market)
+    })
+    await advance(300)
+    expect(container.textContent).toContain('$2,500 - $9,500')
+    complete(1, 'question', 'What is your monthly budget?')
+    act(() =>
+      channels[0]({
+        type: 'conversation.item.input_audio_transcription.delta',
+        item_id: 'budget',
+        delta: 'Our monthly',
+      }),
+    )
+    mocks.callActive = false
+    act(() => call.stop())
+    await render()
+    await advance(851)
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    complete(0, 'budget', budget)
+    await advance(500)
+    expect(mocks.submit).toHaveBeenCalledTimes(2)
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+      transcript: expect.stringContaining(budget),
+    })
+    act(() => {
+      mocks.finishExtraction({ ...market, notes: budget })
+    })
+    await advance(2500)
+    expect(mocks.submit).toHaveBeenCalledTimes(2)
+    const submit = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Nutshell',
+    )!
+    await act(async () => submit.click())
+    expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
+    expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
+      notes: budget,
+      transcript: expect.stringContaining(budget),
+      marketInquiries: [{ receipt: 'dallas' }],
+    })
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+    vi.mocked(useOpenAITranscription).mockReset()
+    mocks.callActive = true
+    useFormStore.getState().reset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('extracts each successful live transcript once, then runs the final pass', async () => {
   vi.useFakeTimers()
@@ -149,22 +285,29 @@ it('extracts each successful live transcript once, then runs the final pass', as
     })
   mocks.submit.mockClear()
   mocks.transcripts = [
-    {
-      ...original[0],
-      text: 'We need a digital billboard near the airport in Denver for three months.',
-    },
+    { ...original[0], text: 'We need a digital billboard.' },
+    { ...original[0], id: '2', text: 'Near the airport in Denver.' },
   ]
   try {
     await render()
-    tick()
+    for (let i = 0; i < 5; i++) {
+      act(() => {
+        vi.advanceTimersByTime(100)
+      })
+      await render()
+    }
     expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(mocks.submit).toHaveBeenCalledWith({
+      transcript:
+        'Caller: We need a digital billboard.\nCaller: Near the airport in Denver.',
+    })
     finish()
     await render()
     tick()
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     mocks.transcripts = [
       ...mocks.transcripts,
-      { ...original[0], id: '2', text: 'Start in April.' },
+      { ...original[0], id: '3', text: 'Start in April.' },
     ]
     await render()
     tick()
@@ -252,6 +395,36 @@ it.each([1, 3])(
     }
   },
 )
+
+it('requests pricing once, 300 ms after the last market edit', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ context: '' }))
+  vi.stubGlobal('fetch', fetcher)
+  const store = useFormStore.getState()
+  store.reset()
+  const root = createRoot(document.createElement('div'))
+  try {
+    act(() => root.render(<PricingPanel />))
+    act(() => store.updateFromAI({ targetCity: 'Denver', state: 'CO' }))
+    vi.advanceTimersByTime(200)
+    act(() => store.updateMarketField(0, 'targetCity', 'Boulder'))
+    vi.advanceTimersByTime(299)
+    expect(fetcher).not.toHaveBeenCalled()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toMatchObject({
+      inquiry: { city: 'Boulder', state: 'CO' },
+    })
+  } finally {
+    act(() => root.unmount())
+    store.reset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
 
 it('keeps each price receipt and campaign with its draft after reordering', () => {
   const quote = (city: string, range: string) =>

@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getDb } from '@/db'
 import { sql } from 'drizzle-orm'
-import { generateText } from 'ai'
-import { createOpenAI } from '@ai-sdk/openai'
 import { getSession } from '@/lib/auth'
-import { logOpenAIEmbeddingUsage, logOpenAITokenUsage } from '@/lib/dal'
+import { logOpenAIEmbeddingUsage } from '@/lib/dal'
 import OpenAI from 'openai'
 import {
   configErrorResponseBody,
@@ -20,8 +18,6 @@ import {
 } from '@/lib/market-pricing'
 import { signMarketReceipt } from '@/lib/market-receipt'
 
-const inquirySchema = marketTarget.optional()
-
 export const dynamic = 'force-dynamic'
 
 let openaiClient: OpenAI | null = null
@@ -31,26 +27,6 @@ function getOpenAIClient() {
     apiKey: serverConfig.openai.requireApiKey(),
   })
   return openaiClient
-}
-
-function lookupInput(body: { inquiry?: unknown; transcript?: unknown }) {
-  const parsed = inquirySchema.safeParse(body.inquiry)
-  if (!parsed.success || (parsed.data && !pricingLocation(parsed.data))) {
-    return NextResponse.json(
-      { error: 'Invalid market inquiry' },
-      { status: 400 },
-    )
-  }
-  const inquiry = parsed.data
-  const transcript = inquiry
-    ? `The customer is interested in billboard advertising in ${pricingLocation(inquiry)}.`
-    : body.transcript
-  if (typeof transcript !== 'string')
-    return NextResponse.json({ error: 'Invalid transcript' }, { status: 400 })
-  if (transcript.length > 100_000)
-    return NextResponse.json({ error: 'Input too large' }, { status: 400 })
-  if (!transcript.trim()) return NextResponse.json({ context: '' })
-  return { inquiry, transcript }
 }
 
 export async function POST(req: NextRequest) {
@@ -70,53 +46,22 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const input = lookupInput(await req.json())
-    if (input instanceof NextResponse) return input
-    const { inquiry, transcript } = input
-
-    console.log('🔍 Extracting location from transcript...')
-
-    const openaiProvider = createOpenAI({
-      apiKey: serverConfig.openai.requireApiKey(),
-    })
-
-    const locationResult = await generateText({
-      model: openaiProvider(aiModels.text),
-      prompt: `Extract the geographic location from this conversation transcript.
-
-IMPORTANT formatting rules:
-- For US states, use the TWO-LETTER abbreviation (TX, CA, NY, FL, etc.)
-- Use the full city name as commonly written
-- Format: "City, STATE" (e.g., "Dallas, TX" not "Dallas, Texas")
-- If multiple locations mentioned, return the PRIMARY one being discussed
-
-Examples:
-- "Dallas, TX"
-- "Los Angeles, CA"
-- "Miami, FL"
-
-Return ONLY the location in "City, ST" format. Nothing else.
-
-Transcript: ${transcript}`,
-    })
-    await logOpenAITokenUsage({
-      userId: session.userId,
-      model: aiModels.text,
-      usage: locationResult.usage,
-      sessionId: 'billboard-pricing:location',
-    })
-    const extractedLocation = locationResult.text.trim()
-    if (
-      !extractedLocation ||
-      (inquiry && !/^[^,]+,\s*[A-Za-z]{2}$/.test(extractedLocation))
-    ) {
-      return NextResponse.json({ context: '' })
+    const body = await req.json().catch(() => null)
+    const { data: inquiry } = marketTarget.safeParse(body?.inquiry)
+    const location =
+      inquiry &&
+      pricingLocation({ ...inquiry, state: inquiry.state.toUpperCase() })
+    if (!inquiry || !location) {
+      return NextResponse.json(
+        { error: 'Invalid market inquiry' },
+        { status: 400 },
+      )
     }
-    const [city, state] = extractedLocation.split(',').map((s) => s.trim())
+    const { city, state, area } = inquiry
 
     const embeddingResponse = await getOpenAIClient().embeddings.create({
       model: aiModels.embedding,
-      input: extractedLocation,
+      input: location,
       dimensions: 512,
     })
     await logOpenAIEmbeddingUsage({
@@ -127,6 +72,12 @@ Transcript: ${transcript}`,
     })
     const embedding = embeddingResponse.data[0].embedding
     const db = await getDb()
+    const areaFilter =
+      city && state
+        ? sql``
+        : sql`AND (
+      LOWER(market) = LOWER(${area}) OR LOWER(city || ', ' || state) = LOWER(${area})
+    )`
     const results = await db.execute(sql`
       SELECT
         id,
@@ -148,23 +99,23 @@ Transcript: ${transcript}`,
         1 - (embedding <=> ${JSON.stringify(embedding)}::vector) as similarity
       FROM billboard_locations
       WHERE embedding IS NOT NULL
-        ${city && state ? sql`AND LOWER(city) = LOWER(${city}) AND LOWER(state) = LOWER(${state})` : sql``}
-      ORDER BY 
+        ${city ? sql`AND LOWER(city) = LOWER(${city})` : sql``}
+        ${state ? sql`AND LOWER(state) = LOWER(${state})` : sql``}
+        ${areaFilter}
+      ORDER BY
         embedding <=> ${JSON.stringify(embedding)}::vector ASC
       LIMIT 5
     `)
 
     const rows = results.rows as unknown as BillboardRow[]
     const topResult = rows[0]
-    const pricing = marketPricing(extractedLocation, topResult)
-    const receipt = inquiry
-      ? await signMarketReceipt(session, inquiry, pricing)
-      : undefined
+    const pricing = marketPricing(location, topResult)
+    const receipt = await signMarketReceipt(session, inquiry, pricing)
 
     return NextResponse.json({
       context: formatResults(rows),
       topResult,
-      extractedLocation,
+      extractedLocation: location,
       pricing,
       receipt,
     })
