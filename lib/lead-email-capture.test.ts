@@ -324,14 +324,17 @@ test('captures verified web exchanges and measures the first human email to a li
   const messages = [
     { sentTime: created - 1 },
     { failedToSend: true },
-    { isEmailAutomation: true },
+    { isEmailAutomation: true, body: 'Pricing $999' },
     { isAutomatedReply: true },
     { isEmailAutomation: null },
     { deletedTime: created + 100 },
-    { sentTime: created + 600 },
-    { sentTime: created + 300, withPdf: true },
+    {
+      sentTime: created + 600,
+      body: 'Checking in\nOn Tuesday, Sales wrote:\nRate $2000',
+    },
+    { sentTime: created + 300, withPdf: true, body: 'Rate: $2,000 per month' },
     { sentTime: null },
-    { from: buyer, to: rep },
+    { from: buyer, to: rep, body: 'Our budget is $1500.' },
     { to: 'other@client.test' },
     { from: 'unknown@example.test' },
     { to: rep },
@@ -341,10 +344,10 @@ test('captures verified web exchanges and measures the first human email to a li
     { id: '4-contacts', emails: [{ value: 'other@client.test' }] },
   ]
   const emails = messages.map(
-    ({ from = rep, to = buyer, withPdf, ...flags }, index) => {
+    ({ from = rep, to = buyer, withPdf, body, ...flags }, index) => {
       const response = restEmail(101 + index, {
         subject: 'Test',
-        body: 'Private email',
+        body: body ?? 'Private email',
         from: [from],
         to: [to],
         withPdf,
@@ -428,7 +431,12 @@ test('captures verified web exchanges and measures the first human email to a li
       ])
     ).rows
   expect(await report(new Date((created + 900) * 1000))).toMatchObject([
-    { first_email_contact_at: null },
+    {
+      first_email_contact_at: null,
+      first_customer_email_at: null,
+      first_automated_email_at: null,
+      rep_pricing_emails: 0,
+    },
   ])
   const rows = await report(new Date(Date.now() + 1000))
   expect(rows).toMatchObject([
@@ -436,13 +444,24 @@ test('captures verified web exchanges and measures the first human email to a li
       channel: 'web',
       first_email_contact_at: new Date((created + 300) * 1000),
       first_email_contact_seconds: 300,
+      first_automated_email_at: new Date((created + 10) * 1000),
+      first_customer_email_at: new Date((created + 10) * 1000),
+      human_outbound_emails: 2,
+      customer_emails: 1,
+      rep_pricing_emails: 1,
+      customer_budget_emails: 1,
+      email_amount_mentions: 2,
     },
   ])
-  expect(JSON.stringify(rows)).not.toMatch(/@|Private email/)
+  expect(JSON.stringify(rows)).not.toMatch(/@|Private email|\$1500|\$2,000/)
   const metrics = await completeness()
   expect(metrics[0]).toMatchObject({
     leads: 1,
     contact_observed: 1,
+    customer_email_observed: 1,
+    automated_contact_observed: 1,
+    rep_pricing_observed: 1,
+    customer_budget_observed: 1,
     first_contact_uncertain: 1,
     email_complete_pct: 100,
     attachment_gap: 0,

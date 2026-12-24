@@ -457,6 +457,41 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled).each([
+  ['unrelated parent', '302-files', '202-emails', 'completed'],
+  ['duplicate match', '301-files', '201-emails', 'partial'],
+  ['conflicting parent', '301-files', '202-emails', 'partial'],
+  ['unlisted sibling', '302-files', '201-emails', 'partial'],
+] as const)(
+  'isolates attachment metadata with %s',
+  async (_, fileId, parent, state) => {
+    const detail = email()
+    detail.files.unshift({
+      ...email(fileId, parent).files[0],
+      filename: 'private-other.pdf',
+    })
+    const downloads: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!url.includes('/files/')) return Response.json(detail)
+      downloads.push(url)
+      return new Response(pdf, {
+        headers: { 'content-type': 'application/pdf' },
+      })
+    })
+    const capture = await importer()
+    expect((await capture.capture(scope)).state).toBe(state)
+    const result = await capture.read(101)
+    expect(JSON.stringify(result)).not.toContain('private-other.pdf')
+    expect(downloads).toEqual(
+      state === 'completed' ? [email().files[0].href] : [],
+    )
+    if (state === 'completed') {
+      expect(result.attachments).toHaveLength(1)
+      expect(result.runs[0].manifest).toMatchObject([{ ignoredFileCount: 1 }])
+    }
+  },
+)
+
+it.skipIf(!enabled).each([
   { label: 'explicit empty links', links: { files: [] }, state: 'completed' },
   {
     label: 'missing related file rows',
