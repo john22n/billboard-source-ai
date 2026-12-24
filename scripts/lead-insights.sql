@@ -1,11 +1,12 @@
 WITH cohort AS (
   SELECT l.id, t.lead_id, t.channel, t.created_at, l.created_by_user_id AS creator_id, l.intake,
-         w.source_ids AS web_source_ids, w.initial_assignee,
+         w.source_ids AS web_source_ids, w.initial_assignee, w.enrolled_at AS web_enrolled_at,
          t.created_at + $4::integer * interval '24 hours' AS deadline
   FROM tracking_candidates t LEFT JOIN nutshell_leads l
     ON t.channel = 'call' AND l.nutshell_lead_id = t.lead_id
   LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
+    AND (t.channel = 'call' OR w.enrolled_at <= $3::timestamptz)
     AND t.created_at <= $3::timestamptz AND $4::integer > 0
 ), email_evidence AS (
   SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, c.created_at,
@@ -78,7 +79,7 @@ WITH cohort AS (
          snapshot->'outcome' AS outcome, snapshot->'campaign' AS campaign,
          snapshot->'sourceIds' AS source_ids,
          snapshot->>'currency' AS latest_currency, snapshot->>'closedAt' AS crm_closed_at,
-         snapshot->>'assigneeId' AS assignee_id
+         snapshot->>'assigneeId' AS assignee_id, snapshot->>'assigneeEmailIssue' AS assignee_email_issue
   FROM timeline ORDER BY lead_id, observed_at DESC, id DESC NULLS FIRST
 ), coverage AS (
   SELECT lead_id, min(observed_at) FILTER (WHERE kind = 'baseline') AS baseline_at,
@@ -89,7 +90,7 @@ WITH cohort AS (
   SELECT lead_id, c.channel, c.created_at, c.creator_id, c.intake,
          first_email_contact_at,
          extract(epoch FROM first_email_contact_at - c.created_at)::double precision AS first_email_contact_seconds,
-         c.web_source_ids, c.initial_assignee,
+         c.web_source_ids, c.initial_assignee, c.web_enrolled_at, l.assignee_email_issue,
          c.intake->'budget' AS original_budget, c.intake->'rateEstimate' AS original_estimate,
          l.nutshell_budget, l.nutshell_rate_estimate, l.outcome, l.campaign, l.source_ids,
          CASE WHEN l.qualified THEN l.latest_amount END AS won_amount,

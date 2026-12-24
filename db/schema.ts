@@ -294,6 +294,7 @@ export interface LeadOutcomeSnapshot {
   completeStageId: number
   assigneeId: `Users:${number}` | `Teams:${number}` | null
   assigneeEmail: string | null
+  assigneeEmailIssue?: 'invalid' | 'ambiguous' | 'missing'
   budget?: LeadIntake['budget']
   rateEstimate?: LeadIntake['rateEstimate']
   outcome?: { id: number; description: string }

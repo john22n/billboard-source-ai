@@ -53,15 +53,47 @@ export function money(text?: string): MoneyRange | undefined {
   }
 }
 
-function callerAmount(text: string, monthly: boolean) {
+function callerAmount(raw: string, monthly: boolean) {
+  const duration =
+    /\s+for\s+(?:a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[1-9]\d*)\s+months?$/i
+  const withoutDuration = raw.replace(duration, '')
+  if (
+    /\s+for\s+.*\b(?:campaigns?|years?|quarters?|weeks?|months?|days?|duration|term|annual|total)\b/i.test(
+      withoutDuration,
+    )
+  )
+    return undefined
+  const text = withoutDuration.replace(/\s+for [a-z .'-]+$/i, '').trim()
   const amount = money(text)
-  if (!amount || !monthly || amount.period === 'month') return amount
+  if (!amount || amount.period === 'month') return amount
+  if (!monthly) return withoutDuration === raw ? amount : undefined
   if (amount.period) return undefined
   return {
     ...amount,
     period: 'month' as const,
     text: text.replace(/(\s+(?:per market|total))?$/i, ' per month$1'),
   }
+}
+
+function sameBudget(a: MoneyRange, b: MoneyRange) {
+  return (
+    a.low === b.low &&
+    a.high === b.high &&
+    a.currency === b.currency &&
+    a.period === b.period &&
+    a.scope === b.scope
+  )
+}
+
+function suggestsCorrection(sentence: string) {
+  return (
+    /^(?:or|maybe|actually|instead|i meant|make that|correction)\b.*\d/i.test(
+      sentence,
+    ) ||
+    /^(?:no|sorry|rather)\b.*(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d/i.test(
+      sentence,
+    )
+  )
 }
 
 export function spokenBudget(transcript?: string | null) {
@@ -76,20 +108,12 @@ export function spokenBudget(transcript?: string | null) {
   for (const sentence of sentences) {
     const match = statement.exec(sentence)
     if (!match) {
-      if (budget && /^(?:or|maybe|actually|instead)\b.*\d/i.test(sentence))
-        return undefined
+      if (budget && suggestsCorrection(sentence)) return undefined
       continue
     }
-    if (
-      /\s+for\s+.*\b(?:campaigns?|years?|quarters?|weeks?|months?|days?|duration|term|annual|total)\b/i.test(
-        match[2],
-      )
-    )
-      return undefined
-    const text = match[2].replace(/\s+for [a-z .'-]+$/i, '').trim()
-    const amount = callerAmount(text, Boolean(match[1]))
-    if (!amount || (budget && budget.text !== amount.text)) return undefined
-    budget = amount
+    const amount = callerAmount(match[2].trim(), Boolean(match[1]))
+    if (!amount || (budget && !sameBudget(budget, amount))) return undefined
+    budget ??= amount
   }
   return budget
 }

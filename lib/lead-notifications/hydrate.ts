@@ -78,7 +78,7 @@ const historyResponse = z.object({
         .object({
           id,
           type: z.string(),
-          emails: z.array(z.string()).optional(),
+          emails: z.array(z.string()).optional().catch(undefined),
         })
         .passthrough(),
     )

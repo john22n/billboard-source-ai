@@ -72,9 +72,10 @@ const rpcLead = z.object({
     .object({
       id,
       entityType: z.enum(['Users', 'Teams']),
-      emails: z.array(z.string().email()).optional(),
+      emails: z.array(z.string().trim().email()).nullish().catch(null),
     })
-    .nullable(),
+    .nullish()
+    .catch(null),
   value: z
     .object({
       amount: z
@@ -161,14 +162,22 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
 
 function snapshotAssignee(
   assignee: z.infer<typeof rpcLead>['assignee'],
-): Pick<LeadOutcomeSnapshot, 'assigneeId' | 'assigneeEmail'> {
+): Pick<
+  LeadOutcomeSnapshot,
+  'assigneeId' | 'assigneeEmail' | 'assigneeEmailIssue'
+> {
   if (!assignee) return { assigneeId: null, assigneeEmail: null }
+  const assigneeId = `${assignee.entityType}:${assignee.id}` as const
+  const { emails } = assignee
+  if (assignee.entityType === 'Teams')
+    return { assigneeId, assigneeEmail: null }
+  if (emails?.length === 1)
+    return { assigneeId, assigneeEmail: emails[0].toLowerCase() }
   return {
-    assigneeId: `${assignee.entityType}:${assignee.id}`,
-    assigneeEmail:
-      assignee.entityType === 'Users' && assignee.emails?.length === 1
-        ? assignee.emails[0].toLowerCase()
-        : null,
+    assigneeId,
+    assigneeEmail: null,
+    assigneeEmailIssue:
+      emails === null ? 'invalid' : emails?.length ? 'ambiguous' : 'missing',
   }
 }
 
@@ -192,7 +201,13 @@ function changeKinds(
   const financials = (s: LeadOutcomeSnapshot) =>
     JSON.stringify([s.budget, s.rateEstimate])
   const details = (s: LeadOutcomeSnapshot) =>
-    JSON.stringify([s.outcome, s.campaign, s.assigneeId, s.sourceIds])
+    JSON.stringify([
+      s.outcome,
+      s.campaign,
+      s.assigneeId,
+      s.assigneeEmailIssue,
+      s.sourceIds,
+    ])
   return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
     OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
     OR ${financials(before)}::jsonb IS DISTINCT FROM ${financials(current)}::jsonb
