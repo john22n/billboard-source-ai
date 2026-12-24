@@ -263,6 +263,51 @@ test('skips non-platform leads, respects feature flag, and enforces cron auth', 
   ).toBe(503)
 })
 
+async function completeness(start = '-infinity', end = 'infinity') {
+  return (
+    await pool.query(
+      readFileSync('scripts/lead-trace-completeness.sql', 'utf8'),
+      [start, end],
+    )
+  ).rows
+}
+
+test('distinguishes missing scans from empty timelines and counts each eligible lead once', async () => {
+  expect(await completeness()).toMatchObject([
+    { channel: 'all', leads: 0, email_complete_pct: null },
+  ])
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at)
+    VALUES (701, '2025-01-01Z'), (702, NULL), (703, '2025-02-01Z');
+    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+      VALUES (701,'2025-01-01Z','70-events','{35}','2-users','71-events'),
+             (702,'2025-01-02Z','72-events','{35}','2-users','73-events');
+    UPDATE web_leads SET email_capture = '{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z","lastSyncedAt":"2025-01-03T00:00:00Z","paginationComplete":true,"knownEmailCount":0}';
+    INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at)
+      VALUES (702,'1','{"status":"open"}',now() - interval '25 hours')`)
+  expect(await completeness('2025-01-01Z', '2025-02-01Z')).toMatchObject([
+    {
+      channel: 'all',
+      leads: 2,
+      email_unscanned: 1,
+      email_empty: 1,
+      email_incomplete: 0,
+      email_complete_pct: 50,
+      outcome_missing: 1,
+      outcome_stale: 1,
+      contact_unknown: 1,
+      contact_not_observed: 1,
+      budget_missing: 2,
+    },
+    { channel: 'call', leads: 1, email_unscanned: 1, transcript_missing: 1 },
+    { channel: 'web', leads: 1, email_empty: 1, transcript_missing: 0 },
+  ])
+  await pool.query(`UPDATE web_leads SET email_capture_request_id = 'pending'`)
+  expect((await completeness())[0]).toMatchObject({
+    email_empty: 0,
+    email_incomplete: 1,
+  })
+})
+
 test('captures verified web exchanges and measures the first human email to a linked customer', async () => {
   const { processEmailCaptureBatch } = await import(workerEntry)
   const { POST } = await import('../app/api/webhooks/nutshell/route')
@@ -390,6 +435,27 @@ test('captures verified web exchanges and measures the first human email to a li
     },
   ])
   expect(JSON.stringify(rows)).not.toMatch(/@|Private email/)
+  const metrics = await completeness()
+  expect(metrics[0]).toMatchObject({
+    leads: 1,
+    contact_observed: 1,
+    email_complete_pct: 100,
+    attachment_gap: 0,
+    with_attachments: 1,
+  })
+  expect(JSON.stringify(metrics)).not.toMatch(
+    /@|Private email|proposal.pdf|502|108-emails/,
+  )
+  await pool.query(`INSERT INTO lead_capture_runs (lead_id,scope,manifest,started_at,state,ended_at)
+    SELECT id,'{}','[{"emailId":"108-emails","state":"attachment_listing_failed"}]',now()-interval '1 day','partial',now() - interval '1 day' FROM lead_records`)
+  expect((await completeness())[0]).toMatchObject({ attachment_gap: 0 })
+  await pool.query(
+    `UPDATE lead_capture_runs SET started_at=clock_timestamp(),ended_at=clock_timestamp() WHERE state='partial'`,
+  )
+  expect((await completeness())[0]).toMatchObject({
+    attachment_gap: 1,
+    email_incomplete: 1,
+  })
   expect(
     (
       await pool.query(
@@ -546,6 +612,12 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   const second = await processEmailCapture(501)
   expect(second).toMatchObject({ state: 'partial', capturedEmails: 0 })
   expect(fetchedEmailUrls).toEqual([])
+  expect((await completeness())[0]).toMatchObject({
+    leads: 1,
+    email_incomplete: 1,
+    email_uncertain: 1,
+    contact_unknown: 1,
+  })
 })
 
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {
