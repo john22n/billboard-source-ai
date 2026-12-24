@@ -11,6 +11,9 @@ it.each([
   'Caller: My monthly budget is $2,500 per 4 weeks.',
   'Caller: My monthly budget is $2,500 for the entire campaign.',
   'Caller: My monthly budget is $2,500 for the year.',
+  'Caller: My monthly budget is $2,500. No, my budget is $1,000.',
+  'Caller: My budget is $2,500.\nClient: Sorry, make that $1,000.',
+  'Caller: I can spend $2,500 per 4 weeks for a month.',
   'Caller: I can spend $2,500 per month for the whole campaign.',
 ])('does not infer a definite budget from %s', (speech) => {
   expect(spokenBudget(speech)).toBeUndefined()
@@ -27,6 +30,19 @@ it.each([
     currency: 'USD',
     period: 'month',
     scope: 'market',
+  })
+})
+
+it.each([
+  'My monthly budget is $2,500 for a month.',
+  'My monthly budget is $2,500 for six months.',
+  'My monthly budget is $2,500. My budget is $2500 per month.',
+  'My monthly budget is $2,500. No, we need 2 boards.',
+])('retains an unambiguous monthly amount: %s', (text) => {
+  expect(spokenBudget(`Caller: ${text}`)).toMatchObject({
+    low: '2500',
+    currency: 'USD',
+    period: 'month',
   })
 })
 

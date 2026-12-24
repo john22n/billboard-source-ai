@@ -258,6 +258,65 @@ it.skipIf(!enabled)(
 )
 
 it.skipIf(!enabled)(
+  'records outcomes by verified ID despite incomplete assignee data and rejects another lead',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (42, now())',
+    )
+    const lead = {
+      id: 42,
+      rev: 'one',
+      status: 10,
+      milestone: { id: 19, name: 'Complete' },
+      stageset: { id: 7, name: 'Sales' },
+      sources: [],
+      value: { amount: 1200, currency: 'USD' },
+    }
+    const respond = (assignee?: unknown) =>
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ result: { ...lead, assignee } }),
+      )
+    respond({ id: 7, entityType: 'Users', emails: ['valid@example.test', ''] })
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'won',
+      isComplete: true,
+      value: '1200',
+      assigneeId: 'Users:7',
+      assigneeEmail: null,
+      assigneeEmailIssue: 'invalid',
+    })
+    lead.status = 12
+    respond({
+      id: 8,
+      entityType: 'Users',
+      emails: ['a@example.test', 'b@example.test'],
+    })
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'cancelled',
+      assigneeId: 'Users:8',
+      assigneeEmail: null,
+      assigneeEmailIssue: 'ambiguous',
+    })
+    lead.status = 11
+    respond()
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'lost',
+      assigneeId: null,
+      assigneeEmail: null,
+    })
+    lead.id = 43
+    respond(null)
+    await expect(refreshTrackedLead(42)).rejects.toThrow('identity mismatch')
+    expect(
+      (await readTrackedLead(42)).history.map((row) => row.current.status),
+    ).toEqual(['won', 'cancelled', 'lost'])
+  },
+)
+
+it.skipIf(!enabled)(
   'records value-only corrections, including currency, missing and zero without duplicate changes',
   async () => {
     await pool.query(
@@ -318,6 +377,26 @@ async function report(cutoff: string, days = 1) {
     ])
   ).rows
 }
+
+it.skipIf(!enabled)(
+  'includes a late web lead only from its exact enrollment cutoff',
+  async () => {
+    await pool.query(
+      `INSERT INTO web_leads (lead_id, created_at, enrolled_at, event_id, source_ids, initial_assignee, assignment_event_id)
+    VALUES (710, $1, $2, '50-events', '{35}', '2-users', '51-events')`,
+      [created, deadline],
+    )
+    expect(await report('2026-01-01T23:59:59.999Z')).toEqual([])
+    expect(await report(deadline)).toMatchObject([
+      {
+        lead_id: 710,
+        created_at: new Date(created),
+        web_enrolled_at: new Date(deadline),
+        target: 'unavailable',
+      },
+    ])
+  },
+)
 
 async function observe(
   id: number,
@@ -972,6 +1051,9 @@ it.skipIf(!enabled)(
     try {
       await send('create', 5001)
       await Promise.all(tasks.map((task) => task()))
+      await pool.query(
+        `UPDATE web_leads SET enrolled_at='2026-01-01T00:05:00Z' WHERE lead_id=505`,
+      )
       await pool.query(
         `UPDATE lead_notifications SET cleared_at=now()-interval '8 days'`,
       )

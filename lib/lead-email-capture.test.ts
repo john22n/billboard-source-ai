@@ -268,8 +268,8 @@ test('captures verified web exchanges and measures the first human email to a li
   const { POST } = await import('../app/api/webhooks/nutshell/route')
   const created = 1796320000
   await pool.query(`INSERT INTO "User" (id,email) VALUES ('sales','rep@example.test');
-    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
-      VALUES (502,to_timestamp(1796320000),'50-events','{35}','2-users','51-events')`)
+    INSERT INTO web_leads (lead_id,created_at,enrolled_at,event_id,source_ids,initial_assignee,assignment_event_id)
+      VALUES (502,to_timestamp(1796320000),to_timestamp(1796320060),'50-events','{35}','2-users','51-events')`)
   const rep = 'Rep <REP@example.test>'
   const buyer = 'buyer@client.test'
   const messages = [
