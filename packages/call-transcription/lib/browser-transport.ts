@@ -1,7 +1,8 @@
 import { aiModels } from '@/lib/ai-models'
-import type { liveSession } from './config'
+import type { liveSession, Speaker } from './config'
 
 type Channel = {
+  speaker: Speaker
   signal: AbortSignal
   captureSignal: AbortSignal
   stream: MediaStream
@@ -25,6 +26,7 @@ function logCost(logId: number, model: string, startedAt: number) {
 }
 
 export async function connectRealtime({
+  speaker,
   stream,
   track,
   signal,
@@ -32,7 +34,7 @@ export async function connectRealtime({
   receive,
   disconnected,
 }: Channel) {
-  const token = await fetch('/api/token', { signal })
+  const token = await fetch(`/api/token?speaker=${speaker}`, { signal })
   if (!token.ok) throw new Error('Token request failed')
   const { value, logId, model } = await token.json()
   signal.throwIfAborted()
@@ -96,7 +98,7 @@ export async function connectRealtime({
     })
   return (
     event:
-      | { type: 'session.update'; session: typeof liveSession }
+      | { type: 'session.update'; session: ReturnType<typeof liveSession> }
       | { type: 'input_audio_buffer.commit'; event_id: string },
   ) => dataChannel.send(JSON.stringify(event))
 }

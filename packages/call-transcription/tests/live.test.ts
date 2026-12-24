@@ -41,6 +41,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it.each(['caller', 'agent'] as const)(
+  'only filters the rep microphone for the %s session',
+  async (speaker) => {
+    const call = harness()
+    await call.start({ [speaker]: stream })
+    const input = call.send.mock.calls[0][0].session.audio.input
+    expect(input.noise_reduction).toEqual(
+      speaker === 'caller' ? null : { type: 'near_field' },
+    )
+    expect(input.transcription.delay).toBe('low')
+    call.cancel()
+  },
+)
+
 it('uses native hints and commits a client-detected turn after a pause, not mid-speech', async () => {
   const call = harness()
   await call.start({ caller: stream })
@@ -54,7 +68,6 @@ it('uses native hints and commits a client-detected turn after a pause, not mid-
     model: 'gpt-live-transcribe',
     languages: ['en'],
     keywords: expect.arrayContaining([...sellerBrands, 'Nutshell']),
-    delay: expect.stringMatching(/low|medium/),
   })
   expect(input.transcription).not.toHaveProperty('prompt')
   expect(input.transcription).not.toHaveProperty('language')
@@ -71,15 +84,84 @@ it('uses native hints and commits a client-detected turn after a pause, not mid-
   call.stop()
 })
 
+it('keeps a spoken name together across pauses shorter than a second', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.03, 400)
+  call.sample(0, 680)
+  call.sample(0.02, 520)
+  call.sample(0, 960)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0, 40)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(2)
+})
+
+it('recognizes quiet speech above a low background and keeps its greeting', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.0005, 1200)
+  call.sample(0.004, 480)
+  call.sample(0.0005, 1000)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.emit(0, 'input_audio_buffer.committed', 'quiet')
+  call.emit(0, completed, 'quiet', 'Thank you.')
+  expect(call.getSnapshot().formatted).toBe('Caller: Thank you.')
+  expect(call.getSnapshot().sourceVersion.records[0].peakRms).toBe(0.004)
+  call.stop()
+})
+
+it('ends a phrase over steady noise without splitting sustained speech', async () => {
+  const call = harness()
+  await call.start({ agent: stream })
+  call.sample(0.007, 1200)
+  call.sample(0.06, 3200)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0.007, 1000)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.sample(0.007, 2000)
+  call.stop()
+  expect(call.send).toHaveBeenCalledTimes(2)
+})
+
+it('takes a short pause near the limit and reports the measured window', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.08, 10400)
+  call.sample(0, 360)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0, 40)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.emit(0, 'input_audio_buffer.committed', 'long')
+  call.emit(0, completed, 'long', 'Please send the rates.')
+  expect(call.getSnapshot().sourceVersion.records[0]).toMatchObject({
+    peakRms: 0.08,
+    windowMs: 10800,
+    trailingSilenceMs: 400,
+  })
+  call.stop()
+})
+
+it('still bounds uninterrupted speech at fifteen seconds', async () => {
+  const call = harness()
+  await call.start({ caller: stream })
+  call.sample(0.08, 14960)
+  expect(call.send).toHaveBeenCalledTimes(1)
+  call.sample(0.08, 40)
+  expect(call.send).toHaveBeenCalledTimes(2)
+  call.stop()
+})
+
 it('discards only the rejected audio window before matching later acknowledgements', async () => {
   const call = harness()
   await call.start({ caller: stream })
   call.sample(0.1, 400)
-  call.sample(0, 600)
+  call.sample(0, 1000)
   call.sample(0, 15000)
   const rejected = call.send.mock.lastCall?.[0]
   call.sample(0.2, 400)
-  call.sample(0, 600)
+  call.sample(0, 1000)
   const rejection = {
     type: 'error',
     error: {
@@ -142,7 +224,7 @@ it('does not apply a rejected silent window to the next greeting without an even
   }
   call.channels[0].receive(rejection)
   call.sample(0.1, 400)
-  call.sample(0, 600)
+  call.sample(0, 1000)
   call.emit(0, 'input_audio_buffer.committed', 'spoken')
   call.emit(0, completed, 'spoken', 'Billboard Source')
   expect(call.getSnapshot().formatted).toBe('Caller: Billboard Source')
@@ -233,7 +315,7 @@ it('drains an existing commit once and cancels the drain on restart', async () =
   const call = harness()
   await call.start({ caller: stream })
   call.sample(0.12, 320)
-  call.sample(0, 640)
+  call.sample(0, 1000)
   call.stop()
   expect(call.send).toHaveBeenCalledTimes(2)
   expect(call.channels[0].signal.aborted).toBe(false)
@@ -566,6 +648,7 @@ it('cancels an in-flight token fetch on stop', async () => {
   const call = createLiveCallTranscription({ monitor: () => () => 0 })
   const pending = call.start({ caller: stream })
   call.stop()
+  expect(request.mock.calls[0][0]).toBe('/api/token?speaker=caller')
   expect(request.mock.calls[0][1].signal.aborted).toBe(true)
   await pending
   expect(call.getSnapshot().status).toBe('')

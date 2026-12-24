@@ -1,4 +1,5 @@
 import { aiModels } from '@/lib/ai-models'
+import type { TranscriptItem } from '@/types/sales-call'
 
 export const speechRmsFloor = 0.005
 export const sellerBrands = Object.freeze(['Billboard Source'])
@@ -40,17 +41,25 @@ type RecognitionHints = {
 }
 const hints: RecognitionHints = { keywords, languages: ['en'] }
 
-export const liveSession = {
-  type: 'transcription',
-  audio: {
-    input: {
-      format: { type: 'audio/pcm', rate: 24000 },
-      transcription: { ...hints, model: aiModels.transcription, delay: 'low' },
-      noise_reduction: { type: 'near_field' },
-      turn_detection: null,
+export type Speaker = NonNullable<TranscriptItem['speaker']>
+
+export function liveSession(speaker: Speaker) {
+  return {
+    type: 'transcription',
+    audio: {
+      input: {
+        format: { type: 'audio/pcm', rate: 24000 },
+        transcription: {
+          ...hints,
+          model: aiModels.transcription,
+          delay: 'low',
+        },
+        noise_reduction: speaker === 'caller' ? null : { type: 'near_field' },
+        turn_detection: null,
+      },
     },
-  },
-} as const
+  } as const
+}
 
 export const fileOptions = {
   ...hints,

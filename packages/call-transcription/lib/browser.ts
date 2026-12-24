@@ -1,10 +1,9 @@
 import type { TranscriptItem } from '@/types/sales-call'
-import { liveSession } from './config'
+import { liveSession, type Speaker } from './config'
 import { createProjection, type CaptureGap, type RawTurn } from './integrity'
 import { connectRealtime, monitorEnergy } from './browser-transport'
 import { trackTurns } from './browser-turns'
 
-type Speaker = RawTurn['speaker']
 type Sources = Partial<Record<Speaker, MediaStream | null | undefined>>
 type Options = {
   connect?: typeof connectRealtime
@@ -179,6 +178,7 @@ export function createLiveCallTranscription({
     let send: Awaited<ReturnType<typeof connect>>
     try {
       send = await connect({
+        speaker,
         stream,
         track,
         signal,
@@ -192,7 +192,7 @@ export function createLiveCallTranscription({
       })
       if (signal.aborted) return
       clearTimeout(timeout)
-      send({ type: 'session.update', session: liveSession })
+      send({ type: 'session.update', session: liveSession(speaker) })
       session.drain = drain
       const timer = setInterval(turns.tick, 40)
       capture.signal.addEventListener('abort', () => clearInterval(timer), {
