@@ -9,7 +9,7 @@ import {
 } from '@/lib/config'
 import { rateLimit } from '@/lib/rate-limit'
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const session = await getSession()
     if (!session?.userId) {
@@ -31,7 +31,11 @@ export async function GET() {
 
     const openaiApiKey = serverConfig.openai.requireApiKey()
 
-    const token = await createLiveTranscriptionToken(openaiApiKey)
+    const speaker = new URL(request.url).searchParams.get('speaker')
+    const token = await createLiveTranscriptionToken(
+      openaiApiKey,
+      speaker === 'caller' ? 'caller' : 'agent',
+    )
 
     if (!token) {
       return NextResponse.json(

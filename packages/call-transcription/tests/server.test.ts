@@ -34,7 +34,7 @@ it('mints a transcription secret with the same safe hints as file uploads', asyn
       expires_at: 123,
     }),
   )
-  expect(await createLiveTranscriptionToken('test', request)).toEqual({
+  expect(await createLiveTranscriptionToken('test', 'agent', request)).toEqual({
     value: 'ephemeral',
     sessionId: 'nested',
     expiresAt: 123,
@@ -58,11 +58,17 @@ it('accepts flat session identifiers and hides invalid provider responses', asyn
     .mockResolvedValueOnce(Response.json({ value: 'token', id: 'flat' }))
     .mockResolvedValueOnce(Response.json({ error: 'private' }, { status: 403 }))
     .mockResolvedValueOnce(Response.json({ id: 'missing-token' }))
-  expect(await createLiveTranscriptionToken('test', request)).toMatchObject({
+  expect(
+    await createLiveTranscriptionToken('test', 'agent', request),
+  ).toMatchObject({
     sessionId: 'flat',
   })
-  expect(await createLiveTranscriptionToken('test', request)).toBeNull()
-  expect(await createLiveTranscriptionToken('test', request)).toBeNull()
+  expect(
+    await createLiveTranscriptionToken('test', 'agent', request),
+  ).toBeNull()
+  expect(
+    await createLiveTranscriptionToken('test', 'agent', request),
+  ).toBeNull()
 })
 
 it('references one raw recording across noisy fragments', async () => {
