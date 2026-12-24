@@ -3,10 +3,12 @@ import { load } from 'cheerio'
 function unquotedHtmlText(html: string) {
   const $ = load(html)
   $('blockquote, .gmail_quote, .yahoo_quoted, script, style, head').remove()
-  $('#divRplyFwdMsg').each((_, element) => {
-    $(element).nextAll().remove()
-    $(element).remove()
-  })
+  $('#divRplyFwdMsg, .moz-cite-prefix, .moz-forward-container').each(
+    (_, element) => {
+      $(element).parentsUntil('body').addBack().nextAll().remove()
+      $(element).remove()
+    },
+  )
   $('br, p, div, tr').before('\n')
   return $('body').text()
 }
@@ -16,7 +18,7 @@ export function emailPricingSignals(body: string | null, html: string | null) {
   if (!text) return null
   const fresh = text
     .split(
-      /^[ \t]*(?:>|On [^\n]{1,260}wrote:|From:\s|[-_]{4,}[ \t]*(?:Original Message|Forwarded message)|Sent from my )/im,
+      /^[ \t]*(?:>|On [^\r\n]{1,260}(?:\r?\n[^\r\n]{1,260}){0,2}wrote:|From:\s|Begin forwarded message:|[-_]{4,}[ \t]*(?:Original Message|Forwarded message)|Sent from my )/im,
       1,
     )[0]
     .trim()

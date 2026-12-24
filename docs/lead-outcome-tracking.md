@@ -106,6 +106,10 @@ The first row covers all tracked leads. Each populated channel follows. Counts r
 
 ## Operator analysis
 
+Use [lead-outcomes-anonymized.sql](../scripts/lead-outcomes-anonymized.sql) for current outcome counts by channel. Bind an inclusive creation start and exclusive end through approved read-only access. The projection excludes identifiers and CRM text. Avoid sharing small cohorts that could identify a customer. The lead-level insights query below contains identifiers and potentially sensitive text and must stay internal.
+
+Web tracking requires verified source, creation time and assignment history. Missing account links or an unsafe or mismatched browser URL hold the notification without blocking enrollment. Email reports exclude disputed associations until a successful recheck. Historical insights use capture runs that ended by the observation cutoff.
+
 Apply migrations through `0031_email_trace_evidence.sql` before deploying the new writers or running [lead-insights.sql](../scripts/lead-insights.sql). If the logs show `Lead intake capture failed`, reconcile the recorded `nutshellLeadId` against Nutshell and local storage. Do not create a second lead. `Lead note delivery failed` means the intake already persisted.
 
 `first_automated_email_at` tracks matched outbound automation, excluding auto-replies. `first_customer_email_at` tracks the earliest matched inbound human email, even before the first rep email. Neither proves a reply. `rep_pricing_emails`, `customer_budget_emails` and `email_amount_mentions` count messages with pricing terms from reps, budget terms from customers and dollar amounts from either human party. Zero means no observed match. These signals never change the structured budget, forecast or revenue. Previously captured messages have no new classifications until a new version is captured.

@@ -15,12 +15,19 @@ WITH cohort AS (
   LEFT JOIN lead_records r ON r.nutshell_lead_id = t.lead_id
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
     AND t.created_at <= now() AND (t.channel = 'call' OR w.enrolled_at <= now())
-), latest_attempt AS (
-  SELECT DISTINCT ON (c.lead_id, item->>'emailId') c.lead_id, item->>'emailId' AS email_id, item
+), attempts AS (
+  SELECT c.lead_id, item->>'emailId' AS email_id, item, r.started_at, r.id
   FROM cohort c JOIN lead_capture_runs r ON r.lead_id = c.record_id
   CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
-  WHERE item ? 'emailId' AND item->>'state' <> 'rejected'
-  ORDER BY c.lead_id, item->>'emailId', r.started_at DESC, r.id DESC
+  WHERE item ? 'emailId'
+), latest_attempt AS (
+  SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id, item
+  FROM attempts ORDER BY lead_id, email_id, started_at DESC, id DESC
+), association AS (
+  SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id,
+         item->>'state' IN ('uncertain','association_conflict','rejected') AS disputed
+  FROM attempts WHERE item->>'state' IN ('uncertain','association_conflict','rejected') OR item ? 'contentState'
+  ORDER BY lead_id, email_id, started_at DESC, id DESC
 ), latest_email AS (
   SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, e.email_id, e.content_state,
          e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now() AS in_window,
@@ -30,6 +37,7 @@ WITH cohort AS (
          e.source_deleted_at IS NULL AND (e.source_sent_at IS NULL OR
            (e.source_sent_at BETWEEN c.created_at AND now() AND e.customer_outreach IS NULL)) AS unclassified
   FROM cohort c JOIN lead_email_versions e ON e.lead_id = c.record_id
+  WHERE NOT EXISTS (SELECT FROM association a WHERE a.lead_id = c.lead_id AND a.email_id = e.email_id AND a.disputed)
   ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
 ), evidence AS (
   SELECT lead_id, count(*) AS messages, bool_or(contacted) AS contacted,
@@ -41,7 +49,7 @@ WITH cohort AS (
          bool_or(in_window AND communication_kind IN ('rep','customer') AND pricing_signals IS NULL) AS pricing_unassessed,
          bool_or(item ? 'ignoredFileCount') AS extra_files,
          bool_or(unclassified) AS unclassified,
-         bool_or(item->>'state' IN ('uncertain','association_conflict')) AS uncertain,
+         bool_or(disputed) AS uncertain,
          bool_or(content_state = 'missing') AS missing_content,
          bool_or(item->>'state' IS DISTINCT FROM 'completed' OR content_state IS DISTINCT FROM 'captured') AS email_gap,
          bool_or(jsonb_array_length(item->'files') > 0) AS with_attachments,
@@ -49,6 +57,7 @@ WITH cohort AS (
            SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'
          )) AS attachment_gap
   FROM latest_attempt FULL JOIN latest_email USING (lead_id, email_id)
+  LEFT JOIN association USING (lead_id, email_id)
   GROUP BY lead_id
 ), coverage AS (
   SELECT c.*, e.messages, e.contacted, e.unclassified, e.uncertain, e.missing_content,

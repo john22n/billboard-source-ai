@@ -90,9 +90,12 @@ function suggestsCorrection(sentence: string) {
     /^(?:or|maybe|actually|instead|i meant|make that|correction)\b.*\d/i.test(
       sentence,
     ) ||
-    /^(?:no|sorry|rather)\b.*(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d/i.test(
+    (/^(?:no|sorry|rather|scratch that|change that|change it)\b/i.test(
       sentence,
-    )
+    ) &&
+      /(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d|\d\s*(?:dollars?|usd)\b/i.test(
+        sentence,
+      ))
   )
 }
 

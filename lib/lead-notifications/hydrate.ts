@@ -6,6 +6,7 @@ export type HydrationExclusionReason = 'source_or_cutoff'
 export type HydrationPendingReason =
   | 'invalid_lead_id'
   | 'unsafe_lead_url'
+  | 'account_links_missing'
   | 'lead_join_missing'
   | 'company_join_missing'
   | 'display_name_missing'
@@ -36,10 +37,13 @@ const leadResponse = z.object({
   leads: z.array(
     z.object({
       id,
-      name: z.string().max(2000).nullish(),
-      htmlUrl: z.string().url(),
+      name: z.string().max(2000).nullable().catch(null),
+      htmlUrl: z.string().url().nullable().catch(null),
       createdTime: z.object({ timestamp: seconds }),
-      links: z.object({ sources: z.array(id), accounts: z.array(id) }),
+      links: z.object({
+        sources: z.array(id),
+        accounts: z.array(id).nullable().catch(null),
+      }),
     }),
   ),
   accounts: z
@@ -147,17 +151,19 @@ function createRestReader(options: HydrationOptions): RestReader {
   }
 }
 
-function leadBrowserUrl(htmlUrl: string) {
+function leadBrowserUrl(htmlUrl: string | null, leadId: string) {
+  if (!htmlUrl) return null
   const url = new URL(htmlUrl)
   if (
     url.origin !== 'https://app.nutshell.com' ||
     url.username ||
     url.password ||
-    !/^\/leads?\/[1-9]\d*\/?$/.test(url.pathname) ||
+    url.pathname.match(/^\/leads?\/([1-9]\d*)\/?$/)?.[1] !==
+      leadId.split('-')[0] ||
     url.search ||
     url.hash
   )
-    throw new PendingEvidence('unsafe_lead_url')
+    return null
   return url.href
 }
 
@@ -175,12 +181,10 @@ function resolveWebLead(raw: unknown, leadId: string, cutoff: Date) {
     .map(Number)
   if (!sourceIds.length || leadCreatedAt < cutoff)
     return { status: 'excluded' as const, reason: 'source_or_cutoff' as const }
-  const leadUrl = leadBrowserUrl(lead.htmlUrl)
   return {
     status: 'candidate' as const,
     lead,
     accounts: data.accounts,
-    leadUrl,
     leadCreatedAt,
     sourceIds,
   }
@@ -190,6 +194,8 @@ function resolveCompanyName(
   lead: z.infer<typeof leadResponse>['leads'][number],
   linkedAccounts: z.infer<typeof leadResponse>['accounts'],
 ) {
+  if (!lead.links.accounts)
+    return { status: 'pending', reason: 'account_links_missing' } as const
   const firstAccount = lead.links.accounts[0]
   const accounts = linkedAccounts.filter(
     (account) => account.id === firstAccount,
@@ -439,7 +445,7 @@ export async function hydrateLead(
       options.cutoff,
     )
     if (candidate.status === 'excluded') return candidate
-    const { sourceIds, leadCreatedAt, leadUrl } = candidate
+    const { sourceIds, leadCreatedAt } = candidate
     const history = await retrieveHistory(read, leadId)
     const assignment = resolveInitialAssignment(
       history,
@@ -447,6 +453,9 @@ export async function hydrateLead(
       leadCreatedAt.getTime() / 1000,
     )
     const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
+    const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)
+    if (!leadUrl)
+      return { status: 'pending', reason: 'unsafe_lead_url', verifiedLead }
     const display = resolveCompanyName(candidate.lead, candidate.accounts)
     if (display.status === 'pending') return { ...display, verifiedLead }
     const recipient = resolveAssigneeEmail(history, assignment.assigneeId)

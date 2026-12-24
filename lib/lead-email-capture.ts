@@ -139,10 +139,22 @@ function classifyTimelineRow(
   }
 }
 
+function mergeTimelinePage(
+  seen: Map<string, DiscoveredEmail>,
+  rows: unknown[],
+  crmLeadId: number,
+) {
+  for (const row of rows) {
+    const classified = classifyTimelineRow(row, crmLeadId)
+    if (classified && seen.get(classified.emailId)?.decision !== 'uncertain')
+      seen.set(classified.emailId, classified)
+  }
+}
+
 async function listTimelineEmails(
   crmLeadId: number,
   credentials: string,
-  startPage: number,
+  scan: NonNullable<EmailCaptureState['scan']>,
   signal: AbortSignal,
   checkpoint: (page: {
     emails: DiscoveredEmail[]
@@ -150,7 +162,8 @@ async function listTimelineEmails(
     nextPage: number
   }) => Promise<void>,
 ) {
-  const seen = new Map<string, DiscoveredEmail>()
+  const startPage = scan.nextPage
+  const seen = new Map(scan.pending.map((entry) => [entry.emailId, entry]))
   const startedAt = Date.now()
   for (let page = startPage; page < startPage + MAX_TIMELINE_PAGES; page++) {
     signal.throwIfAborted()
@@ -169,27 +182,15 @@ async function listTimelineEmails(
     )
     if (response.error || !Array.isArray(response.result))
       throw new Error('Timeline lookup unavailable')
-    for (const row of response.result) {
-      const classified = classifyTimelineRow(row, crmLeadId)
-      if (classified) seen.set(classified.emailId, classified)
-    }
-    await checkpoint({
+    mergeTimelinePage(seen, response.result, crmLeadId)
+    const progress = {
       emails: [...seen.values()],
       paginationComplete: response.result.length < PAGE_SIZE,
       nextPage: page + 1,
-    })
-    if (response.result.length < PAGE_SIZE)
-      return {
-        emails: [...seen.values()],
-        paginationComplete: true,
-        nextPage: page + 1,
-      }
-    if (seen.size >= MAX_EMAILS_PER_RUN || Date.now() - startedAt >= 10_000)
-      return {
-        emails: [...seen.values()],
-        paginationComplete: false,
-        nextPage: page + 1,
-      }
+    }
+    await checkpoint(progress)
+    if (progress.paginationComplete || Date.now() - startedAt >= 10_000)
+      return progress
   }
   return {
     emails: [...seen.values()],
@@ -198,18 +199,24 @@ async function listTimelineEmails(
   }
 }
 
-async function selectPendingEmails(
+async function nextEmailBatch(
   crmLeadId: number,
-  discovered: DiscoveredEmail[],
+  scan: NonNullable<EmailCaptureState['scan']>,
 ) {
+  if (!scan.paginationComplete) return []
+  const discovered = scan.pending
   const pool = await getPgPool()
   const existing = await pool.query<{ emailId: string }>(
-    `SELECT DISTINCT entry->>'emailId' AS "emailId"
+    `WITH latest AS (
+     SELECT DISTINCT ON (entry->>'emailId') entry
      FROM lead_capture_runs runs
      JOIN lead_records leads ON leads.id = runs.lead_id,
      LATERAL jsonb_array_elements(runs.manifest) entry
      WHERE leads.nutshell_lead_id = $1
-       AND entry->>'state' = 'completed'
+       AND entry ? 'emailId'
+     ORDER BY entry->>'emailId', runs.started_at DESC, runs.id DESC
+     ) SELECT entry->>'emailId' AS "emailId" FROM latest
+     WHERE entry->>'state' = 'completed'
        AND entry->>'contentState' = 'captured'
        AND NOT EXISTS (
          SELECT 1 FROM jsonb_array_elements(entry->'files') file
@@ -223,7 +230,8 @@ async function selectPendingEmails(
       entry.decision === 'confirmed' && !capturedIds.has(entry.emailId),
   )
   const uncertain = discovered.filter((entry) => entry.decision === 'uncertain')
-  return [...uncapturedConfirmed, ...uncertain]
+  scan.pending = [...uncertain, ...uncapturedConfirmed]
+  return scan.pending.slice(0, MAX_EMAILS_PER_RUN)
 }
 
 function buildLeaseClaim(
@@ -471,11 +479,11 @@ async function executeEmailSync(options: {
     hasGaps: false,
   }
   let knownEmailCount = options.previousCount
-  if (!scan.pending.length) {
+  if (!scan.paginationComplete) {
     const timeline = await listTimelineEmails(
       options.crmLeadId,
       options.credentials,
-      scan.nextPage,
+      scan,
       options.signal,
       async (page) => {
         await options.checkpoint(
@@ -485,17 +493,16 @@ async function executeEmailSync(options: {
             pending: page.emails,
             paginationComplete: page.paginationComplete,
           },
-          knownEmailCount + page.emails.length,
+          page.emails.length,
         )
       },
     )
-    knownEmailCount += timeline.emails.length
+    knownEmailCount = timeline.emails.length
     scan.nextPage = timeline.nextPage
     scan.paginationComplete = timeline.paginationComplete
     scan.pending = timeline.emails
   }
-  scan.pending = await selectPendingEmails(options.crmLeadId, scan.pending)
-  const batch = scan.pending.slice(0, MAX_EMAILS_PER_RUN)
+  const batch = await nextEmailBatch(options.crmLeadId, scan)
   const captured = batch.length
     ? await captureEmailBatch(options, batch, customerEmails)
     : { capturedEmails: 0, runId: undefined, hasGaps: false }

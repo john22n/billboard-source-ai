@@ -376,11 +376,13 @@ function communicationKind(
 }
 
 function outboundDirection(to: string[], participants: Participants) {
-  const external = to
-    .map(mailbox)
-    .filter((address) => address && !participants.repEmails.has(address))
+  const recipients = to.map(mailbox)
+  const external = recipients.filter(
+    (address) => address && !participants.repEmails.has(address),
+  )
   if (external.some((address) => participants.customerEmails.has(address)))
     return 'rep' as const
+  if (!recipients.length || recipients.includes('')) return null
   if (external.length && !participants.customerEmailsComplete) return null
   return 'unmatched' as const
 }
