@@ -888,6 +888,8 @@ it
     'assignee_email_ambiguous',
     'company_join_missing',
     'display_name_missing',
+    'unsafe_lead_url',
+    'account_links_missing',
   ])(
   'enrolls a verified web lead once while notification is pending: %s',
   async (reason) => {
@@ -906,10 +908,18 @@ it
           id,
           name: reason === 'display_name_missing' ? ' ' : 'Example',
           createdTime: { timestamp: 1800000000 },
-          htmlUrl: 'https://app.nutshell.com/lead/506',
+          htmlUrl:
+            reason === 'unsafe_lead_url'
+              ? undefined
+              : 'https://app.nutshell.com/lead/506',
           links: {
             sources: ['35-sources'],
-            accounts: reason === 'company_join_missing' ? ['20-accounts'] : [],
+            accounts:
+              reason === 'account_links_missing'
+                ? undefined
+                : reason === 'company_join_missing'
+                  ? ['20-accounts']
+                  : [],
           },
         },
       ],
@@ -980,6 +990,7 @@ it
     ])
     emails.length = 1
     lead.leads[0].name = 'Example'
+    lead.leads[0].htmlUrl = 'https://app.nutshell.com/lead/506'
     lead.leads[0].links.accounts = []
     await pool.query(
       `UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id='506-leads'`,

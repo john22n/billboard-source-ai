@@ -312,6 +312,165 @@ test('distinguishes missing scans from empty timelines and counts each eligible 
   })
 })
 
+test('shares only channel-level outcomes even with addresses in CRM text', async () => {
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at,intake)
+    VALUES(777,'2025-01-01','{"version":1,"market":"private@example.test"}');
+    INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at)
+      VALUES (777,'1','{"rev":"1","description":"Private","stageId":2,"stageName":null,
+        "pipelineId":1,"pipelineName":null,"status":"won","isComplete":true,
+        "completePipelineId":1,"completeStageId":2,"assigneeId":null,"assigneeEmail":null,
+        "campaign":{"market":"private@example.test"},"outcome":{"description":"Private"},
+        "value":null,"currency":null,"sourceIds":[],"createdAt":null,"closedAt":null}',now())`)
+  const result = await pool.query(
+    readFileSync('scripts/lead-outcomes-anonymized.sql', 'utf8'),
+    ['2025-01-01', '2025-02-01'],
+  )
+  expect(result.rows).toEqual([
+    {
+      channel: 'call',
+      leads: 1,
+      won_complete: 1,
+      lost: 0,
+      cancelled: 0,
+      open: 0,
+      pending: 0,
+      won_incomplete: 0,
+      unobserved: 0,
+    },
+  ])
+  expect(JSON.stringify(await completeness())).not.toMatch(/@|Private|777/)
+})
+
+async function emailSweep() {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(`INSERT INTO "User" (id,email) VALUES ('agent','agent@example.test') ON CONFLICT DO NOTHING;
+    INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (503,'2025-01-01')`)
+  const message = restEmail(301, {
+    subject: 'Offer',
+    body: 'Rate $500',
+    from: ['agent@example.test'],
+    to: ['buyer@example.test'],
+  })
+  Object.assign(message.emails[0], {
+    isEmailAutomation: false,
+    sentTime: 1735776000,
+  })
+  const confirmed = { entityType: 'Emails', id: 301, leads: [503] }
+  const disputed = { ...confirmed, leads: [503, 999] }
+  const reads = vi.fn(() => Response.json(message))
+  async function scan(rows: unknown[]) {
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/503-leads'))
+        return Response.json({
+          meta: message.meta,
+          leads: [{ id: '503-leads', links: { contacts: ['1-contacts'] } }],
+          contacts: [
+            { id: '1-contacts', emails: [{ value: 'buyer@example.test' }] },
+          ],
+        })
+      if (url.endsWith('/json')) {
+        const { page, limit } = JSON.parse(String(init?.body)).params
+        return Response.json({
+          result: rows.slice((page - 1) * limit, page * limit),
+        })
+      }
+      if (url.endsWith('/301-emails')) return reads()
+      throw new Error('Unexpected email fetch')
+    })
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"')`,
+    )
+    await processEmailCapture(503)
+    return (await completeness())[0]
+  }
+  return { message, confirmed, disputed, scan, reads }
+}
+
+test.each([true, false])(
+  'refuses contradictory associations across resumed pages (disputed first: %s)',
+  async (first) => {
+    const { confirmed, disputed, reads, scan } = await emailSweep()
+    const pages = [
+      first ? disputed : confirmed,
+      ...Array.from({ length: 1999 }, () => ({ entityType: 'Activities' })),
+      first ? confirmed : disputed,
+    ]
+    await scan(pages)
+    expect(reads).not.toHaveBeenCalled()
+    expect(await scan(pages)).toMatchObject({
+      email_uncertain: 1,
+      contact_unknown: 1,
+      rep_pricing_observed: 0,
+    })
+    expect(reads).not.toHaveBeenCalled()
+  },
+)
+
+test('disputes suspend attribution until reconfirmation without rewriting prior reports', async () => {
+  const { confirmed, disputed, scan } = await emailSweep()
+  const cutoff = async () =>
+    (await pool.query('SELECT clock_timestamp()::text AS cutoff')).rows[0]
+      .cutoff
+  const report = async (at: string) =>
+    (
+      await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+        '2025-01-01',
+        '2025-02-01',
+        at,
+        1,
+      ])
+    ).rows[0]
+  expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
+  const before = await cutoff()
+  expect(await scan([disputed])).toMatchObject({
+    contact_observed: 0,
+    contact_unknown: 1,
+    email_uncertain: 1,
+    rep_pricing_observed: 0,
+    email_amount_observed: 0,
+  })
+  const during = await cutoff()
+  expect(await scan([confirmed])).toMatchObject({
+    contact_observed: 1,
+    email_uncertain: 0,
+    rep_pricing_observed: 1,
+    email_complete: 1,
+  })
+  expect(await report(before)).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+  expect(await report(during)).toMatchObject({
+    first_email_contact_at: null,
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+    email_amount_mentions: 0,
+  })
+  expect(await report(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(1)
+})
+
+test.each([
+  [undefined, 'contact_unknown'],
+  [[], 'contact_unknown'],
+  [['invalid'], 'contact_unknown'],
+  [['agent@example.test'], 'contact_not_observed'],
+  [['invalid', 'buyer@example.test'], 'contact_observed'],
+] as const)('classifies recipients %j as %s', async (to, metric) => {
+  const { confirmed, message, scan } = await emailSweep()
+  Object.assign(message.emails[0].links, { to })
+  expect(await scan([confirmed])).toMatchObject({
+    email_complete: 1,
+    [metric]: 1,
+  })
+})
+
 test('captures verified web exchanges and measures the first human email to a linked customer', async () => {
   const { processEmailCaptureBatch } = await import(workerEntry)
   const { POST } = await import('../app/api/webhooks/nutshell/route')

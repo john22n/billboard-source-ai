@@ -126,11 +126,6 @@ it.each([
     { ...lead.leads[0], createdTime: { timestamp: 1700000000 } },
     'excluded',
   ],
-  [
-    'foreign browser URL',
-    { ...lead.leads[0], htmlUrl: 'https://evil.test/leads/101' },
-    'pending',
-  ],
   ['mismatched entity', { ...lead.leads[0], id: '102-leads' }, 'pending'],
 ])('does not notify for %s', async (_label, entity, status) => {
   const fetcher = vi
@@ -146,6 +141,33 @@ it.each([
   ).toMatchObject({ status })
   expect(fetcher).toHaveBeenCalledOnce()
 })
+
+it.each([
+  undefined,
+  'https://evil.test/leads/101',
+  'https://app.nutshell.com/leads/999',
+])(
+  'keeps a verified lead pending without a safe matching URL: %s',
+  async (htmlUrl) => {
+    const result = await hydrateLead('101-leads', {
+      cutoff: new Date('2026-01-01Z'),
+      email: 'rep@example.test',
+      apiKey: 'key',
+      fetcher: async (url) =>
+        Response.json(
+          String(url).includes('/events?')
+            ? history
+            : { ...lead, leads: [{ ...lead.leads[0], htmlUrl }] },
+        ),
+    })
+    expect(result).toMatchObject({
+      status: 'pending',
+      reason: 'unsafe_lead_url',
+      verifiedLead: { assigneeId: '301-users' },
+    })
+    expect(result).not.toHaveProperty('leadUrl')
+  },
+)
 
 it('includes Free Estimtes Form (115-sources) leads alongside Contact Us Page', async () => {
   const fetcher = vi
