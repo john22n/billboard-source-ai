@@ -83,6 +83,25 @@ Tracking runs daily at 05:45 UTC and email capture at 05:55 UTC. A nightly snaps
 - Short-lived Complete/Won transitions between fetches can be missed. Exact historical dates and exhaustive transition capture require a verified Nutshell history contract; they are not supplied by this implementation.
 - Email timing is different: retained `sourceSentAt` values describe provider-supplied message times, not capture time. Source timestamps can support future turnaround analysis, but chronological adjacency is not proof of a reply. See [email reply provenance](lead-attachment-capture.md#email-reply-provenance-and-response-timing); verified reply pairing and response-time calculations are not implemented.
 
+## Current trace completeness
+
+After migration 0030, run [lead-trace-completeness.sql](../scripts/lead-trace-completeness.sql) through approved read-only PostgreSQL access. Supply an inclusive creation start and exclusive end. The report measures **current** evidence for those leads. Checkpoints change in place, so save the run time and totals to compare successive runs.
+
+```sh
+{
+  echo 'BEGIN READ ONLY; PREPARE coverage AS'
+  cat scripts/lead-trace-completeness.sql
+  echo "EXECUTE coverage('2026-01-01T00:00Z','2026-02-01T00:00Z'); ROLLBACK;"
+} | psql -X -v ON_ERROR_STOP=1
+```
+
+The first row covers all tracked leads. Each populated channel follows. Counts represent distinct Nutshell leads, including those with no evidence. Calls take precedence over duplicate web enrollments. Unverified webhook references and leads that never entered tracking are outside the denominator. The query returns no customer data or lead IDs.
+
+- `email_unscanned`, `email_incomplete` and `email_complete` sum to `leads`. Complete requires a finished idle scan, no queued refresh, a matching count of distinct messages, and no unresolved capture gaps. `email_complete_pct` uses all leads in the row and is null for an empty cohort. `email_empty` counts only complete scans with zero messages. These metrics describe the last scan, not how recently it ran.
+- Gap counts overlap. `email_queued` means a refresh was requested. `email_uncertain` flags uncertain or conflicting associations. `email_content_missing` counts missing bodies. `with_attachments` counts leads with listed files. `attachment_gap` includes failed listings and files the worker did not capture. Failed listings can leave the file count unknown. Only the latest non-rejected attempt per message counts, so a successful retry clears an earlier failure.
+- `contact_observed` requires a verified, undeleted outreach email sent from lead creation through now. `first_contact_uncertain` flags observed leads with incomplete capture or unresolved message classification or timing. `contact_not_observed` requires complete, classifiable evidence. The rest are `contact_unknown`. Email evidence cannot rule out a phone call.
+- `outcome_missing` means no CRM snapshot. `outcome_stale` means the last sync was over 24 hours ago. `assignee_email_issue` counts explicit issues only. `budget_missing` means neither CRM nor intake retained a budget, regardless of rate estimates. The data cannot distinguish an ambiguous submission from an absent one. `transcript_missing` counts calls without a retained transcript note; use call leads as its denominator.
+
 ## Operator analysis
 
 Apply migrations through `0030_web_email_contact.sql` before deploying the new writers or running [lead-insights.sql](../scripts/lead-insights.sql). If the logs show `Lead intake capture failed`, reconcile the recorded `nutshellLeadId` against Nutshell and local storage. Do not create a second lead. `Lead note delivery failed` means the intake already persisted.

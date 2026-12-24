@@ -1,0 +1,80 @@
+WITH cohort AS (
+  SELECT t.lead_id, t.channel, t.created_at, r.id AS record_id,
+         coalesce(l.email_capture, w.email_capture) AS scan,
+         coalesce(l.email_capture_request_id, w.email_capture_request_id) IS NOT NULL AS queued,
+         s.synced_at, s.snapshot->>'assigneeEmailIssue' AS assignee_issue,
+         coalesce(s.snapshot->>'budget', l.intake->>'budget') IS NULL AS budget_missing,
+         t.channel = 'call' AND NOT EXISTS (
+           SELECT FROM lead_note_versions n
+           WHERE n.lead_id = r.id AND n.content_kind = 'contains_transcript'
+         ) AS transcript_missing
+  FROM tracking_candidates t
+  LEFT JOIN nutshell_leads l ON t.channel = 'call' AND l.nutshell_lead_id = t.lead_id
+  LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
+  LEFT JOIN lead_tracking_state s ON s.lead_id = t.lead_id
+  LEFT JOIN lead_records r ON r.nutshell_lead_id = t.lead_id
+  WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
+    AND t.created_at <= now() AND (t.channel = 'call' OR w.enrolled_at <= now())
+), latest_attempt AS (
+  SELECT DISTINCT ON (c.lead_id, item->>'emailId') c.lead_id, item->>'emailId' AS email_id, item
+  FROM cohort c JOIN lead_capture_runs r ON r.lead_id = c.record_id
+  CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
+  WHERE item ? 'emailId' AND item->>'state' <> 'rejected'
+  ORDER BY c.lead_id, item->>'emailId', r.started_at DESC, r.id DESC
+), latest_email AS (
+  SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, e.email_id, e.content_state,
+         e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now()
+           AND e.customer_outreach IS TRUE AS contacted,
+         e.source_deleted_at IS NULL AND (e.source_sent_at IS NULL OR
+           (e.source_sent_at BETWEEN c.created_at AND now() AND e.customer_outreach IS NULL)) AS unclassified
+  FROM cohort c JOIN lead_email_versions e ON e.lead_id = c.record_id
+  ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
+), evidence AS (
+  SELECT lead_id, count(*) AS messages, bool_or(contacted) AS contacted,
+         bool_or(unclassified) AS unclassified,
+         bool_or(item->>'state' IN ('uncertain','association_conflict')) AS uncertain,
+         bool_or(content_state = 'missing') AS missing_content,
+         bool_or(item->>'state' IS DISTINCT FROM 'completed' OR content_state IS DISTINCT FROM 'captured') AS email_gap,
+         bool_or(jsonb_array_length(item->'files') > 0) AS with_attachments,
+         bool_or(item->>'state' = 'attachment_listing_failed' OR EXISTS (
+           SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'
+         )) AS attachment_gap
+  FROM latest_attempt FULL JOIN latest_email USING (lead_id, email_id)
+  GROUP BY lead_id
+), coverage AS (
+  SELECT c.*, e.messages, e.contacted, e.unclassified, e.uncertain, e.missing_content,
+         e.with_attachments, e.attachment_gap,
+         (scan @> '{"state":"idle","paginationComplete":true}' AND NOT queued
+          AND scan->>'lastSyncedAt' IS NOT NULL
+          AND scan->'knownEmailCount' = to_jsonb(coalesce(e.messages, 0))
+          AND NOT coalesce(e.email_gap OR e.attachment_gap, false)) IS TRUE AS email_complete
+  FROM cohort c LEFT JOIN evidence e USING (lead_id)
+), classified AS (
+  SELECT *, CASE WHEN contacted THEN 'observed'
+                 WHEN email_complete AND NOT coalesce(unclassified, false) THEN 'not_observed'
+                 ELSE 'unknown' END AS contact
+  FROM coverage
+)
+SELECT coalesce(channel, 'all') AS channel, count(*)::int AS leads,
+       count(*) FILTER (WHERE scan IS NULL)::int AS email_unscanned,
+       count(*) FILTER (WHERE scan IS NOT NULL AND NOT email_complete)::int AS email_incomplete,
+       count(*) FILTER (WHERE email_complete)::int AS email_complete,
+       round(100.0 * count(*) FILTER (WHERE email_complete) / nullif(count(*), 0), 1)::float8 AS email_complete_pct,
+       count(*) FILTER (WHERE email_complete AND messages IS NULL)::int AS email_empty,
+       count(*) FILTER (WHERE queued)::int AS email_queued,
+       count(*) FILTER (WHERE uncertain)::int AS email_uncertain,
+       count(*) FILTER (WHERE missing_content)::int AS email_content_missing,
+       count(*) FILTER (WHERE with_attachments)::int AS with_attachments,
+       count(*) FILTER (WHERE attachment_gap)::int AS attachment_gap,
+       count(*) FILTER (WHERE contact = 'observed')::int AS contact_observed,
+       count(*) FILTER (WHERE contact = 'not_observed')::int AS contact_not_observed,
+       count(*) FILTER (WHERE contact = 'unknown')::int AS contact_unknown,
+       count(*) FILTER (WHERE contacted AND (NOT email_complete OR unclassified))::int AS first_contact_uncertain,
+       count(*) FILTER (WHERE synced_at IS NULL)::int AS outcome_missing,
+       count(*) FILTER (WHERE synced_at < now() - interval '24 hours')::int AS outcome_stale,
+       count(*) FILTER (WHERE assignee_issue IS NOT NULL)::int AS assignee_email_issue,
+       count(*) FILTER (WHERE budget_missing)::int AS budget_missing,
+       count(*) FILTER (WHERE transcript_missing)::int AS transcript_missing
+FROM classified
+GROUP BY GROUPING SETS ((), (channel))
+ORDER BY grouping(channel) DESC, channel;

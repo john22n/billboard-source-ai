@@ -126,7 +126,7 @@ beforeEach(async () => {
   state.tasks.length = 0
   if (!enabled) return
   await pool.query(
-    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads',
+    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads; DELETE FROM lead_tracking_state',
   )
 })
 
@@ -283,7 +283,11 @@ test('distinguishes missing scans from empty timelines and counts each eligible 
              (702,'2025-01-02Z','72-events','{35}','2-users','73-events');
     UPDATE web_leads SET email_capture = '{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z","lastSyncedAt":"2025-01-03T00:00:00Z","paginationComplete":true,"knownEmailCount":0}';
     INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at)
-      VALUES (702,'1','{"status":"open"}',now() - interval '25 hours')`)
+      VALUES (702,'1','{"rev":"1","description":null,"stageId":null,"stageName":null,
+        "pipelineId":null,"pipelineName":null,"status":"open","isComplete":false,
+        "completePipelineId":1,"completeStageId":2,"assigneeId":null,"assigneeEmail":null,
+        "value":null,"currency":null,"sourceIds":[35],"createdAt":null,"closedAt":null}',
+        now() - interval '25 hours')`)
   expect(await completeness('2025-01-01Z', '2025-02-01Z')).toMatchObject([
     {
       channel: 'all',
@@ -439,6 +443,7 @@ test('captures verified web exchanges and measures the first human email to a li
   expect(metrics[0]).toMatchObject({
     leads: 1,
     contact_observed: 1,
+    first_contact_uncertain: 1,
     email_complete_pct: 100,
     attachment_gap: 0,
     with_attachments: 1,
@@ -454,6 +459,13 @@ test('captures verified web exchanges and measures the first human email to a li
   )
   expect((await completeness())[0]).toMatchObject({
     attachment_gap: 1,
+    email_incomplete: 1,
+  })
+  await pool.query(`UPDATE lead_email_versions SET content_state='missing' WHERE email_id='101-emails';
+    UPDATE lead_capture_runs SET manifest='[{"emailId":"108-emails","state":"completed","files":[{"state":"unavailable"}]}]' WHERE state='partial'`)
+  expect((await completeness())[0]).toMatchObject({
+    attachment_gap: 1,
+    email_content_missing: 1,
     email_incomplete: 1,
   })
   expect(
