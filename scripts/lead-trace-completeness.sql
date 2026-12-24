@@ -23,6 +23,8 @@ WITH cohort AS (
   ORDER BY c.lead_id, item->>'emailId', r.started_at DESC, r.id DESC
 ), latest_email AS (
   SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, e.email_id, e.content_state,
+         e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now() AS in_window,
+         e.communication_kind, e.pricing_signals,
          e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now()
            AND e.customer_outreach IS TRUE AS contacted,
          e.source_deleted_at IS NULL AND (e.source_sent_at IS NULL OR
@@ -31,6 +33,13 @@ WITH cohort AS (
   ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
 ), evidence AS (
   SELECT lead_id, count(*) AS messages, bool_or(contacted) AS contacted,
+         bool_or(in_window AND communication_kind = 'customer') AS inbound,
+         bool_or(in_window AND communication_kind = 'automated_outbound') AS automated,
+         bool_or(in_window AND communication_kind = 'rep' AND pricing_signals @> '{"pricing":true}') AS rep_pricing,
+         bool_or(in_window AND communication_kind = 'customer' AND pricing_signals @> '{"budget":true}') AS customer_budget,
+         bool_or(in_window AND pricing_signals @> '{"amount":true}') AS amount_mentioned,
+         bool_or(in_window AND communication_kind IN ('rep','customer') AND pricing_signals IS NULL) AS pricing_unassessed,
+         bool_or(item ? 'ignoredFileCount') AS extra_files,
          bool_or(unclassified) AS unclassified,
          bool_or(item->>'state' IN ('uncertain','association_conflict')) AS uncertain,
          bool_or(content_state = 'missing') AS missing_content,
@@ -43,6 +52,7 @@ WITH cohort AS (
   GROUP BY lead_id
 ), coverage AS (
   SELECT c.*, e.messages, e.contacted, e.unclassified, e.uncertain, e.missing_content,
+         e.inbound, e.automated, e.rep_pricing, e.customer_budget, e.amount_mentioned, e.pricing_unassessed, e.extra_files,
          e.with_attachments, e.attachment_gap,
          (scan @> '{"state":"idle","paginationComplete":true}' AND NOT queued
           AND scan->>'lastSyncedAt' IS NOT NULL
@@ -66,6 +76,14 @@ SELECT coalesce(channel, 'all') AS channel, count(*)::int AS leads,
        count(*) FILTER (WHERE missing_content)::int AS email_content_missing,
        count(*) FILTER (WHERE with_attachments)::int AS with_attachments,
        count(*) FILTER (WHERE attachment_gap)::int AS attachment_gap,
+       count(*) FILTER (WHERE extra_files)::int AS unrelated_file_metadata,
+       count(*) FILTER (WHERE inbound)::int AS customer_email_observed,
+       count(*) FILTER (WHERE automated)::int AS automated_contact_observed,
+       count(*) FILTER (WHERE automated AND contacted IS NOT TRUE)::int AS automated_without_observed_human,
+       count(*) FILTER (WHERE rep_pricing)::int AS rep_pricing_observed,
+       count(*) FILTER (WHERE customer_budget)::int AS customer_budget_observed,
+       count(*) FILTER (WHERE amount_mentioned)::int AS email_amount_observed,
+       count(*) FILTER (WHERE pricing_unassessed)::int AS pricing_unassessed,
        count(*) FILTER (WHERE contact = 'observed')::int AS contact_observed,
        count(*) FILTER (WHERE contact = 'not_observed')::int AS contact_not_observed,
        count(*) FILTER (WHERE contact = 'unknown')::int AS contact_unknown,

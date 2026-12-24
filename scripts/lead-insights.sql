@@ -10,15 +10,22 @@ WITH cohort AS (
     AND t.created_at <= $3::timestamptz AND $4::integer > 0
 ), email_evidence AS (
   SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, c.created_at,
-         e.source_sent_at, e.customer_outreach, e.source_deleted_at
+         e.source_sent_at, e.customer_outreach, e.source_deleted_at, e.communication_kind, e.pricing_signals
   FROM cohort c JOIN lead_records r ON r.nutshell_lead_id = c.lead_id
   JOIN lead_email_versions e ON e.lead_id = r.id
   WHERE e.first_observed_at <= $3
   ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
 ), contact AS (
-  SELECT lead_id, min(source_sent_at) AS first_email_contact_at
+  SELECT lead_id, min(source_sent_at) FILTER (WHERE customer_outreach) AS first_email_contact_at,
+         min(source_sent_at) FILTER (WHERE communication_kind = 'automated_outbound') AS first_automated_email_at,
+         min(source_sent_at) FILTER (WHERE communication_kind = 'customer') AS first_customer_email_at,
+         count(*) FILTER (WHERE customer_outreach)::int AS human_outbound_emails,
+         count(*) FILTER (WHERE communication_kind = 'customer')::int AS customer_emails,
+         count(*) FILTER (WHERE communication_kind = 'rep' AND pricing_signals @> '{"pricing":true}')::int AS rep_pricing_emails,
+         count(*) FILTER (WHERE communication_kind = 'customer' AND pricing_signals @> '{"budget":true}')::int AS customer_budget_emails,
+         count(*) FILTER (WHERE pricing_signals @> '{"amount":true}')::int AS email_amount_mentions
   FROM email_evidence
-  WHERE customer_outreach AND source_deleted_at IS NULL AND source_sent_at BETWEEN created_at AND $3
+  WHERE source_deleted_at IS NULL AND source_sent_at BETWEEN created_at AND $3
   GROUP BY lead_id
 ), requests AS (
   SELECT c.lead_id, i.id, inquiry,
@@ -88,7 +95,12 @@ WITH cohort AS (
   FROM timeline GROUP BY lead_id
 ), results AS (
   SELECT lead_id, c.channel, c.created_at, c.creator_id, c.intake,
-         first_email_contact_at,
+         first_email_contact_at, first_automated_email_at, first_customer_email_at,
+         coalesce(human_outbound_emails, 0) AS human_outbound_emails,
+         coalesce(customer_emails, 0) AS customer_emails,
+         coalesce(rep_pricing_emails, 0) AS rep_pricing_emails,
+         coalesce(customer_budget_emails, 0) AS customer_budget_emails,
+         coalesce(email_amount_mentions, 0) AS email_amount_mentions,
          extract(epoch FROM first_email_contact_at - c.created_at)::double precision AS first_email_contact_seconds,
          c.web_source_ids, c.initial_assignee, c.web_enrolled_at, l.assignee_email_issue,
          c.intake->'budget' AS original_budget, c.intake->'rateEstimate' AS original_estimate,

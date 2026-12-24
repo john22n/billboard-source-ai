@@ -199,6 +199,22 @@ export const leadEmailVersions = pgTable(
     sourceModifiedAt: timestamp('source_modified_at', { withTimezone: true }),
     sourceSentAt: timestamp('source_sent_at', { withTimezone: true }),
     customerOutreach: boolean('customer_outreach'),
+    communicationKind: text('communication_kind', {
+      enum: [
+        'rep',
+        'customer',
+        'automated_outbound',
+        'automated_reply',
+        'automation',
+        'unmatched',
+        'excluded',
+      ],
+    }),
+    pricingSignals: jsonb('pricing_signals').$type<{
+      pricing: boolean
+      budget: boolean
+      amount: boolean
+    }>(),
     sourceDeletedAt: timestamp('source_deleted_at', { withTimezone: true }),
     firstObservedAt: timestamp('first_observed_at', { withTimezone: true })
       .notNull()
@@ -217,6 +233,10 @@ export const leadEmailVersions = pgTable(
     check(
       'lead_email_versions_state_check',
       sql`${t.contentState} in ('captured', 'missing')`,
+    ),
+    check(
+      'lead_email_versions_communication_check',
+      sql`${t.communicationKind} in ('rep', 'customer', 'automated_outbound', 'automated_reply', 'automation', 'unmatched', 'excluded')`,
     ),
     check(
       'lead_email_versions_hash_check',

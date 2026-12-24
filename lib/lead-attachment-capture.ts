@@ -8,6 +8,7 @@ import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
+import { emailPricingSignals } from './email-pricing-signals'
 import { trackingCandidates } from '@/db/schema'
 import {
   leadRecords,
@@ -165,6 +166,7 @@ type ManifestEntry = {
   emailId?: string
   emailVersionId?: string
   contentState?: string
+  ignoredFileCount?: number
   noteId?: number
   noteVersionId?: string
   versionHash?: string
@@ -336,36 +338,51 @@ function mailbox(value: string) {
   return z.email().safeParse(normalized).success ? normalized : ''
 }
 
-function isManualSend(email: z.infer<typeof emailSchema>) {
-  return (
-    email.failedToSend === false &&
-    email.isAutomatedReply === false &&
-    email.isEmailAutomation === false &&
-    email.sentTime != null &&
-    email.deletedTime == null
+function emailDirection(
+  { from, to }: z.infer<typeof emailSchema>['links'],
+  participants: Participants,
+) {
+  const sender = from?.length === 1 ? mailbox(from[0]) : ''
+  if (!sender) return null
+  if (participants.repEmails.has(sender))
+    return outboundDirection(to ?? [], participants)
+  if (
+    participants.customerEmails.has(sender) &&
+    to?.some((address) => participants.repEmails.has(mailbox(address)))
   )
+    return 'customer'
+  return 'unmatched'
 }
 
-function customerOutreach(
+function communicationKind(
   email: z.infer<typeof emailSchema>,
   participants?: Participants,
-) {
+): typeof leadEmailVersions.$inferSelect.communicationKind {
   if (!participants) return null
-  if (!isManualSend(email)) return false
-  const { from, to } = email.links
-  const sender = from?.length === 1 ? mailbox(from[0]) : ''
-  if (!sender || !participants.repEmails.has(sender)) return false
-  return matchesLinkedCustomer(to ?? [], participants)
+  if (email.failedToSend || email.deletedTime != null) return 'excluded'
+  if (email.isAutomatedReply) return 'automated_reply'
+  if (
+    [
+      email.sentTime,
+      email.failedToSend,
+      email.isAutomatedReply,
+      email.isEmailAutomation,
+    ].some((value) => value == null)
+  )
+    return null
+  const direction = emailDirection(email.links, participants)
+  if (!email.isEmailAutomation) return direction
+  return direction === 'rep' ? 'automated_outbound' : 'automation'
 }
 
-function matchesLinkedCustomer(to: string[], participants: Participants) {
+function outboundDirection(to: string[], participants: Participants) {
   const external = to
     .map(mailbox)
     .filter((address) => address && !participants.repEmails.has(address))
   if (external.some((address) => participants.customerEmails.has(address)))
-    return true
+    return 'rep' as const
   if (external.length && !participants.customerEmailsComplete) return null
-  return false
+  return 'unmatched' as const
 }
 
 export function createAttachmentCapture(options: {
@@ -509,16 +526,20 @@ export function createAttachmentCapture(options: {
       .parse(
         detail.files === undefined && listed.length === 0 ? [] : detail.files,
       )
-    const ids = files.map((f) => f.id)
+    const requested = new Set(listed)
+    const linked = files.filter((f) => requested.has(f.id))
     if (
-      new Set(ids).size !== ids.length ||
-      new Set(listed).size !== listed.length ||
-      ids.length !== listed.length ||
-      listed.some((id) => !ids.includes(id)) ||
-      files.some((f) => f.links.parent.id !== emailId)
+      requested.size !== listed.length ||
+      linked.length !== requested.size ||
+      new Set(linked.map((f) => f.id)).size !== linked.length ||
+      files.some((f) => requested.has(f.id) !== (f.links.parent.id === emailId))
     )
       throw new CaptureFailure('quarantined')
-    return files
+    return {
+      linked,
+      ignoredFileCount:
+        files.length > linked.length ? files.length - linked.length : undefined,
+    }
   }
   async function storeEmail(
     database: NodePgDatabase,
@@ -548,11 +569,17 @@ export function createAttachmentCapture(options: {
       sourceDeletedAt: date(email.deletedTime),
     }
     const versionHash = hash(JSON.stringify({ ...metadata, contentHash }))
+    const kind = communicationKind(email, options.participants)
     await database
       .insert(leadEmailVersions)
       .values({
         ...metadata,
-        customerOutreach: customerOutreach(email, options.participants),
+        customerOutreach: kind == null ? null : kind === 'rep',
+        communicationKind: kind,
+        pricingSignals:
+          kind === 'rep' || kind === 'customer'
+            ? emailPricingSignals(email.body, email.bodyHtml)
+            : null,
         leadId: recordId,
         captureRunId: runId,
         contentHash,
@@ -755,7 +782,9 @@ export function createAttachmentCapture(options: {
         await save()
         let files: File[]
         try {
-          files = filesForEmail(detail, source.emailId)
+          const listing = filesForEmail(detail, source.emailId)
+          files = listing.linked
+          entry.ignoredFileCount = listing.ignoredFileCount
         } catch {
           entry.state = 'attachment_listing_failed'
           await save()
@@ -941,6 +970,8 @@ export function createAttachmentCapture(options: {
         contentHash: leadEmailVersions.contentHash,
         versionHash: leadEmailVersions.versionHash,
         contentState: leadEmailVersions.contentState,
+        communicationKind: leadEmailVersions.communicationKind,
+        pricingSignals: leadEmailVersions.pricingSignals,
         sourceCreatedAt: leadEmailVersions.sourceCreatedAt,
         sourceModifiedAt: leadEmailVersions.sourceModifiedAt,
         sourceSentAt: leadEmailVersions.sourceSentAt,

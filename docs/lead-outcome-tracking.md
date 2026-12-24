@@ -67,7 +67,7 @@ Tracking runs daily at 05:45 UTC and email capture at 05:55 UTC. A nightly snaps
 
 ## Activation gates
 
-1. Obtain approval for the target database migration and deployment. Apply the complete journal through `0030_web_email_contact.sql` using the repository's guarded migration runner, not `db:push`. Verify that the application can read `tracking_candidates` and insert into `web_leads`. Staging validation does not authorize production migration or deployment.
+1. Obtain approval for the target database migration and deployment. Apply the complete journal through `0031_email_trace_evidence.sql` using the repository's guarded migration runner, not `db:push`. Verify that the application can read `tracking_candidates` and insert into `web_leads`. Staging validation does not authorize production migration or deployment.
 2. Verify the actual Nutshell pipeline and Complete stage IDs and set `NUTSHELL_COMPLETE_PIPELINE_ID` and `NUTSHELL_COMPLETE_STAGE_ID` to their positive numeric RPC IDs. The mapping is included in each snapshot; changing it reclassifies current snapshots on refresh but does not manufacture a stage transition or rewrite history.
 3. Configure the existing server-only `NUTSHELL_API_KEY`, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_WEBHOOK_SECRET`, and `CRON_SECRET`. Confirm the integration identity can read every intended lead. Enable `NUTSHELL_LEAD_TRACKING_ENABLED=true` only after approval. This flag is independent of lead notifications.
 4. Verify real stage and outcome webhook payloads against this receiver. The public vendor guide confirms these changes emit webhooks but does not specify every event's relationship shape. Only direct `leads` payload references are supported here; verify any other shape before implementing it. Scheduled reconciliation of known platform-created IDs is a fallback, not proof that all intermediate transitions are captured.
@@ -85,7 +85,7 @@ Tracking runs daily at 05:45 UTC and email capture at 05:55 UTC. A nightly snaps
 
 ## Current trace completeness
 
-After migration 0030, run [lead-trace-completeness.sql](../scripts/lead-trace-completeness.sql) through approved read-only PostgreSQL access. Supply an inclusive creation start and exclusive end. The report measures **current** evidence for those leads. Checkpoints change in place, so save the run time and totals to compare successive runs.
+After migration 0031, run [lead-trace-completeness.sql](../scripts/lead-trace-completeness.sql) through approved read-only PostgreSQL access. Supply an inclusive creation start and exclusive end. The report measures **current** evidence for those leads. Checkpoints change in place, so save the run time and totals to compare successive runs.
 
 ```sh
 {
@@ -102,9 +102,13 @@ The first row covers all tracked leads. Each populated channel follows. Counts r
 - `contact_observed` requires a verified, undeleted outreach email sent from lead creation through now. `first_contact_uncertain` flags observed leads with incomplete capture or unresolved message classification or timing. `contact_not_observed` requires complete, classifiable evidence. The rest are `contact_unknown`. Email evidence cannot rule out a phone call.
 - `outcome_missing` means no CRM snapshot. `outcome_stale` means the last sync was over 24 hours ago. `assignee_email_issue` counts explicit issues only. `budget_missing` means neither CRM nor intake retained a budget, regardless of rate estimates. The data cannot distinguish an ambiguous submission from an absent one. `transcript_missing` counts calls without a retained transcript note; use call leads as its denominator.
 
+- `unrelated_file_metadata` counts leads where a latest listing ignored extra rows. `automated_without_observed_human` counts matched outbound automation without observed human outreach, even if capture is incomplete. `pricing_unassessed` flags leads with human messages lacking usable text.
+
 ## Operator analysis
 
-Apply migrations through `0030_web_email_contact.sql` before deploying the new writers or running [lead-insights.sql](../scripts/lead-insights.sql). If the logs show `Lead intake capture failed`, reconcile the recorded `nutshellLeadId` against Nutshell and local storage. Do not create a second lead. `Lead note delivery failed` means the intake already persisted.
+Apply migrations through `0031_email_trace_evidence.sql` before deploying the new writers or running [lead-insights.sql](../scripts/lead-insights.sql). If the logs show `Lead intake capture failed`, reconcile the recorded `nutshellLeadId` against Nutshell and local storage. Do not create a second lead. `Lead note delivery failed` means the intake already persisted.
+
+`first_automated_email_at` tracks matched outbound automation, excluding auto-replies. `first_customer_email_at` tracks the earliest matched inbound human email, even before the first rep email. Neither proves a reply. `rep_pricing_emails`, `customer_budget_emails` and `email_amount_mentions` count messages with pricing terms from reps, budget terms from customers and dollar amounts from either human party. Zero means no observed match. These signals never change the structured budget, forecast or revenue. Previously captured messages have no new classifications until a new version is captured.
 
 Run the query only through approved, read-only PostgreSQL access. No HTTP endpoint or CRM calls are required. Bind the inclusive platform creation start, exclusive end, inclusive observation cutoff (explicit time zones, no later than now) and positive integer follow-up days. For example, from the repository root using an already authorized `psql` environment:
 

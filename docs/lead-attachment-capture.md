@@ -2,7 +2,7 @@
 
 The primary record is the lead's **full call transcripts, full sales/client email exchange, Won/Lost status, and separate Complete pipeline stage**. Attachments are supporting evidence. Capture preserves the original wording and outcome history for future analysis; it does not coach, score, send outreach, or infer why a sale closed.
 
-New platform transcript notes and email exchanges have automatic capture paths, disabled until configured. A separate operator-run importer accepts explicitly reviewed notes, emails, and attachments. Neither capture path writes to Nutshell, updates outcomes, parses PDFs, extracts signals, reconciles contracts, or sends messages.
+New platform transcript notes and email exchanges have automatic capture paths, disabled until configured. A separate operator-run importer accepts explicitly reviewed notes, emails, and attachments. Neither capture path writes to Nutshell, updates outcomes, parses PDFs, reconciles contracts, or sends messages.
 
 Email and attachment access requires both an allowed lead ID and a `tracking_candidates` record: a platform-created call or a [verified web lead](lead-outcome-tracking.md). A webhook payload, source tag or cached CRM row alone cannot enroll a lead. Notes and transcripts still require `nutshell_leads.platform_created_at`, written when the platform records the ID returned by `newLead`.
 
@@ -100,11 +100,13 @@ Local tests use synthetic responses and disposable PostgreSQL. The existing stag
 
 ## Automatic call and web email exchange capture
 
-Apply migrations through `0030_web_email_contact.sql` before deployment. Web leads keep their own checkpoint and request token in `web_leads`. Calls use the corresponding fields in `nutshell_leads`. The nightly worker picks up newly enrolled leads even if a webhook arrived before verification. A lead in both channels uses its call checkpoint.
+Apply migrations through `0031_email_trace_evidence.sql` before deployment. Web leads keep their own checkpoint and request token in `web_leads`. Calls use the corresponding fields in `nutshell_leads`. The nightly worker picks up newly enrolled leads even if a webhook arrived before verification. A lead in both channels uses its call checkpoint.
 
 Supported direct-lead updates delivered to `/api/webhooks/nutshell` mark enrolled leads for capture when `NUTSHELL_EMAIL_CAPTURE_ENABLED=true`. A failed request write returns 503. Webhooks do not start email capture. Marked idle leads bypass the normal refresh cooldown, but running leases and partial-work/failure backoff remain protected. A newer request arriving during capture survives that worker's completion.
 
 For each new automatic email version, the worker compares the sole From address against local user emails and looks for at least one non-user To address on a contact directly linked to the verified lead. It sets `customer_outreach` to true only for a match with a sent time, no deletion and explicit false values for failed send, automated reply and email automation. Each valid contact address counts independently. If a rep sends to an unmatched external address and the linked contact data is incomplete, the worker records null (unknown). Addresses remain inside encrypted evidence. Manual imports and old versions remain unclassified. There is no historical reclassification or continuous recheck of already captured messages.
+
+`communication_kind` distinguishes human rep sends, human customer sends in the reverse direction, matched outbound automation, other automation, auto-replies, unmatched messages and excluded sends. Unknown classifications stay null. Only matched human messages get `pricing_signals`: boolean indicators of pricing language, budget language and dollar amounts. The worker checks plain text first, otherwise it reads HTML text without rendering or fetching resources. It removes common quote blocks and reply headers heuristically. Missing or quote-only text stays unassessed. Original amounts and wording stay encrypted. These hints cannot establish an agreed price or overwrite a budget.
 
 The `CRON_SECRET`-protected `/api/cron/capture-emails` runs daily at 05:55 UTC. It prioritizes pending requests, then oldest due work, including missed webhooks and pagination continuations. Each run handles up to 1,000 leads within a 270-second provider budget, with at most 45 seconds per lead. Unfinished work carries over to the next night.
 
@@ -120,7 +122,7 @@ Current rollout limitations: completed emails are not automatically refreshed fo
 
 ## Local execution
 
-The CLI deliberately ignores `DATABASE_URL`, uses a Unix-domain PostgreSQL socket, and always connects to database `billboard_capture_local`. Prepare that **disposable local** database using the full migration journal through `0030`; do not skip migrations or use `db:push`. Use synthetic enrollment records for tests or an explicitly authorized copy of genuine enrollment records for a real-data run. The importer does not manufacture provenance from the supplied scope.
+The CLI deliberately ignores `DATABASE_URL`, uses a Unix-domain PostgreSQL socket, and always connects to database `billboard_capture_local`. Prepare that **disposable local** database using the full migration journal through `0031`; do not skip migrations or use `db:push`. Use synthetic enrollment records for tests or an explicitly authorized copy of genuine enrollment records for a real-data run. The importer does not manufacture provenance from the supplied scope.
 
 Required environment:
 
@@ -137,7 +139,7 @@ For synthetic data, keep local database/scope files in `.amp/in/orb-backup/`. Do
 
 ## Coverage and safe failure
 
-Email details are fetched even with empty bodies. The email ID, account instance, attachment IDs and parent IDs must agree. Related file rows must exactly cover the email's `links.files`; missing or malformed attachment listing data produces a visible `attachment_listing_failed` gap while retaining the email, not an empty success. This importer makes explicit single-email detail reads, not timeline pagination; `pages_retrieved` counts validated email details. There is no opaque cursor to resume. Rerun the same bounded scope to recover; completed observations deduplicate.
+Each ID in `links.files` must have exactly one metadata row with the email as its parent. Unlisted files belonging to other parents are never downloaded or retained. The manifest records only their `ignoredFileCount`. Missing rows, duplicate matches, conflicting parents, malformed listings and unlisted files claiming this email produce `attachment_listing_failed` while retaining the email. The importer reads individual emails; `pages_retrieved` counts validated details. Rerun the same bounded scope to recover; completed observations deduplicate.
 
 For notes, a REST lead read validates account/lead identity, then one read-only `getLead` RPC supplies its notes. Only the reviewed note IDs are retained. Missing IDs, malformed/stub-only notes or inconsistent associations produce gaps, never invented transcripts. The lead-response ceiling is 5 MiB; an oversized response fails visibly rather than silently dropping notes. A completed run is not a claim that the RPC returned every historical note. `pages_retrieved` also counts the two validated lead reads when both succeed. No extra timeline crawl or transcript extraction is performed.
 
