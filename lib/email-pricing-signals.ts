@@ -3,12 +3,17 @@ import { load } from 'cheerio'
 function unquotedHtmlText(html: string) {
   const $ = load(html)
   $('blockquote, .gmail_quote, .yahoo_quoted, script, style, head').remove()
-  $('#divRplyFwdMsg, .moz-cite-prefix, .moz-forward-container').each(
-    (_, element) => {
-      $(element).parentsUntil('body').addBack().nextAll().remove()
-      $(element).remove()
-    },
-  )
+  const boundary = $(
+    '#divRplyFwdMsg, .moz-cite-prefix, .moz-forward-container',
+  ).first()
+  boundary
+    .parentsUntil('body')
+    .addBack()
+    .each((_, node) => {
+      const siblings = $(node).parent().contents()
+      siblings.slice(siblings.toArray().indexOf(node) + 1).remove()
+    })
+  boundary.remove()
   $('br, p, div, tr').before('\n')
   return $('body').text()
 }

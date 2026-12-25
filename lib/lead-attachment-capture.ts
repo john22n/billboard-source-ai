@@ -387,6 +387,36 @@ function outboundDirection(to: string[], participants: Participants) {
   return 'unmatched' as const
 }
 
+export const timelineReviewer = 'system:verified-lead-timeline'
+
+async function retainReviewedRejections(
+  client: PoolClient,
+  recordId: string,
+  emails: z.infer<typeof scopeSchema>['emails'],
+) {
+  const automatic = emails.filter(
+    (source) => source.reviewer === timelineReviewer,
+  )
+  if (!automatic.length) return
+  const result = await client.query<{ email_id: string }>(
+    `WITH reviews AS (
+       SELECT DISTINCT ON (item->>'emailId') item->>'emailId' AS email_id, item->>'state' AS state
+       FROM lead_capture_runs r CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
+       WHERE r.lead_id = $1 AND item ? 'emailId'
+         AND (item->>'state' = 'rejected' OR (item ? 'emailVersionId' AND r.ended_at IS NOT NULL))
+         AND NOT r.scope @> jsonb_build_array(jsonb_build_object('emailId',item->>'emailId','reviewer',$2::text))
+       ORDER BY item->>'emailId', r.started_at DESC, r.id DESC
+     ) SELECT email_id FROM reviews WHERE state = 'rejected'`,
+    [recordId, timelineReviewer],
+  )
+  const rejected = new Set(result.rows.map((row) => row.email_id))
+  for (const source of automatic) {
+    if (!rejected.has(source.emailId)) continue
+    source.decision = 'rejected'
+    source.reason = 'Existing reviewer rejection retained'
+  }
+}
+
 export function createAttachmentCapture(options: {
   participants?: Participants
   pool: Pool
@@ -719,6 +749,7 @@ export function createAttachmentCapture(options: {
         .select()
         .from(leadRecords)
         .where(eq(leadRecords.nutshellLeadId, scope.leadId))
+      await retainReviewedRejections(client, record.id, scope.emails)
       const [run] = await database
         .insert(leadCaptureRuns)
         .values({ leadId: record.id, scope: [...scope.emails, ...scope.notes] })

@@ -11,4 +11,6 @@ LEFT JOIN lead_tracking_state s ON s.lead_id = t.lead_id
 LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
 WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
   AND t.created_at <= now() AND (t.channel = 'call' OR w.enrolled_at <= now())
-GROUP BY t.channel ORDER BY t.channel;
+GROUP BY t.channel
+HAVING count(*) >= 5
+ORDER BY t.channel;

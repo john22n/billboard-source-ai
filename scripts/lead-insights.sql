@@ -8,23 +8,27 @@ WITH cohort AS (
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
     AND (t.channel = 'call' OR w.enrolled_at <= $3::timestamptz)
     AND t.created_at <= $3::timestamptz AND $4::integer > 0
-), association AS (
-  SELECT DISTINCT ON (r.lead_id, item->>'emailId') r.lead_id, item->>'emailId' AS email_id,
-         item->>'state' IN ('uncertain','association_conflict','rejected') AS disputed
-  FROM cohort c JOIN lead_records l ON l.nutshell_lead_id = c.lead_id
-  JOIN lead_capture_runs r ON r.lead_id = l.id
+), observations_by_email AS (
+  SELECT l.account_id, r.lead_id, item->>'emailId' AS email_id, item, r.ended_at, r.id
+  FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id
   CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
   WHERE r.ended_at <= $3 AND item ? 'emailId'
-    AND (item->>'state' IN ('uncertain','association_conflict','rejected') OR item ? 'contentState')
-  ORDER BY r.lead_id, item->>'emailId', r.started_at DESC, r.id DESC
+), claims AS (
+  SELECT DISTINCT ON (lead_id, email_id) account_id, email_id, item->>'state' AS state
+  FROM observations_by_email WHERE item->>'state' IN ('association_conflict','rejected')
+  ORDER BY lead_id, email_id, ended_at DESC, id DESC
+), association AS (
+  SELECT DISTINCT ON (lead_id, email_id) account_id, lead_id, email_id, item->>'emailVersionId' AS version_id
+  FROM observations_by_email
+  WHERE item->>'state' IN ('uncertain','association_conflict','rejected') OR item ? 'emailVersionId'
+  ORDER BY lead_id, email_id, ended_at DESC, id DESC
 ), email_evidence AS (
-  SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, c.created_at,
+  SELECT c.lead_id, c.created_at,
          e.source_sent_at, e.customer_outreach, e.source_deleted_at, e.communication_kind, e.pricing_signals
   FROM cohort c JOIN lead_records r ON r.nutshell_lead_id = c.lead_id
-  JOIN lead_email_versions e ON e.lead_id = r.id
-  WHERE e.first_observed_at <= $3
-    AND NOT EXISTS (SELECT FROM association a WHERE a.lead_id = e.lead_id AND a.email_id = e.email_id AND a.disputed)
-  ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
+  JOIN association a ON a.lead_id = r.id
+  JOIN lead_email_versions e ON e.lead_id = a.lead_id AND e.email_id = a.email_id AND e.id::text = a.version_id
+  WHERE NOT EXISTS (SELECT FROM claims x WHERE x.account_id = a.account_id AND x.email_id = a.email_id AND x.state = 'association_conflict')
 ), contact AS (
   SELECT lead_id, min(source_sent_at) FILTER (WHERE customer_outreach) AS first_email_contact_at,
          min(source_sent_at) FILTER (WHERE communication_kind = 'automated_outbound') AS first_automated_email_at,

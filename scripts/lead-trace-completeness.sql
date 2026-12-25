@@ -16,29 +16,35 @@ WITH cohort AS (
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
     AND t.created_at <= now() AND (t.channel = 'call' OR w.enrolled_at <= now())
 ), attempts AS (
-  SELECT c.lead_id, item->>'emailId' AS email_id, item, r.started_at, r.id
-  FROM cohort c JOIN lead_capture_runs r ON r.lead_id = c.record_id
+  SELECT l.account_id, l.nutshell_lead_id AS lead_id, item->>'emailId' AS email_id, item, r.started_at, r.ended_at, r.id
+  FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id
   CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
   WHERE item ? 'emailId'
 ), latest_attempt AS (
   SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id, item
-  FROM attempts ORDER BY lead_id, email_id, started_at DESC, id DESC
+  FROM attempts JOIN cohort USING (lead_id) ORDER BY lead_id, email_id, started_at DESC, attempts.id DESC
+), claims AS (
+  SELECT DISTINCT ON (lead_id, email_id) account_id, email_id, item->>'state' AS state
+  FROM attempts WHERE item->>'state' IN ('association_conflict','rejected')
+  ORDER BY lead_id, email_id, started_at DESC, id DESC
 ), association AS (
-  SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id,
-         item->>'state' IN ('uncertain','association_conflict','rejected') AS disputed
-  FROM attempts WHERE item->>'state' IN ('uncertain','association_conflict','rejected') OR item ? 'contentState'
+  SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id, item->>'emailVersionId' AS version_id,
+         item->>'state' IN ('uncertain','association_conflict','rejected') OR EXISTS (
+           SELECT FROM claims x WHERE x.account_id = a.account_id AND x.email_id = a.email_id AND x.state = 'association_conflict'
+         ) AS disputed
+  FROM attempts a WHERE item->>'state' IN ('uncertain','association_conflict','rejected') OR (ended_at IS NOT NULL AND item ? 'emailVersionId')
   ORDER BY lead_id, email_id, started_at DESC, id DESC
 ), latest_email AS (
-  SELECT DISTINCT ON (c.lead_id, e.email_id) c.lead_id, e.email_id, e.content_state,
+  SELECT c.lead_id, e.email_id, e.content_state,
          e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now() AS in_window,
          e.communication_kind, e.pricing_signals,
          e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now()
            AND e.customer_outreach IS TRUE AS contacted,
          e.source_deleted_at IS NULL AND (e.source_sent_at IS NULL OR
            (e.source_sent_at BETWEEN c.created_at AND now() AND e.customer_outreach IS NULL)) AS unclassified
-  FROM cohort c JOIN lead_email_versions e ON e.lead_id = c.record_id
-  WHERE NOT EXISTS (SELECT FROM association a WHERE a.lead_id = c.lead_id AND a.email_id = e.email_id AND a.disputed)
-  ORDER BY c.lead_id, e.email_id, e.first_observed_at DESC, e.id DESC
+  FROM cohort c JOIN association a USING (lead_id)
+  JOIN lead_email_versions e ON e.lead_id = c.record_id AND e.email_id = a.email_id AND e.id::text = a.version_id
+  WHERE NOT a.disputed
 ), evidence AS (
   SELECT lead_id, count(*) AS messages, bool_or(contacted) AS contacted,
          bool_or(in_window AND communication_kind = 'customer') AS inbound,
@@ -56,7 +62,7 @@ WITH cohort AS (
          bool_or(item->>'state' = 'attachment_listing_failed' OR EXISTS (
            SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'
          )) AS attachment_gap
-  FROM latest_attempt FULL JOIN latest_email USING (lead_id, email_id)
+  FROM latest_attempt LEFT JOIN latest_email USING (lead_id, email_id)
   LEFT JOIN association USING (lead_id, email_id)
   GROUP BY lead_id
 ), coverage AS (

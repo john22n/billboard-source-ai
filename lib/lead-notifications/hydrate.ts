@@ -279,7 +279,15 @@ function mergeHistoryPage(
   const previousCount = history.events.size
   mergeEntities(history.events, page.events)
   mergeEntities(history.payloads, page.payloads)
-  mergeEntities(history.users, page.assigneeEntity)
+  for (const user of page.assigneeEntity) {
+    const previous = history.users.get(user.id)
+    history.users.set(
+      user.id,
+      previous && !isDeepStrictEqual(previous, user)
+        ? { ...user, emails: undefined }
+        : user,
+    )
+  }
   if (!page.events.length || history.events.size === previousCount)
     throw new PendingEvidence('history_no_progress')
   const boundary = {

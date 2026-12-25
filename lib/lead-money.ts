@@ -85,16 +85,25 @@ function sameBudget(a: MoneyRange, b: MoneyRange) {
   )
 }
 
-function suggestsCorrection(sentence: string) {
+function suggestsCorrection(sentence: string, hasBudget: boolean) {
+  const financial = /(?:\$|\busd\b)\s*\d|\d\s*(?:dollars?|usd)\b/i.test(
+    sentence,
+  )
+  if (financial && /\b(?:budget|spend|spending)\b/i.test(sentence)) return true
+  if (!hasBudget) return false
+  const withoutQuantities = sentence.replace(
+    /\b\d+\s*(?:billboards?|boards?|days?|weeks?|months?|years?)\b/gi,
+    '',
+  )
   return (
     /^(?:or|maybe|actually|instead|i meant|make that|correction)\b.*\d/i.test(
-      sentence,
+      withoutQuantities,
     ) ||
     (/^(?:no|sorry|rather|scratch that|change that|change it)\b/i.test(
       sentence,
     ) &&
       /(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d|\d\s*(?:dollars?|usd)\b/i.test(
-        sentence,
+        withoutQuantities,
       ))
   )
 }
@@ -111,7 +120,7 @@ export function spokenBudget(transcript?: string | null) {
   for (const sentence of sentences) {
     const match = statement.exec(sentence)
     if (!match) {
-      if (budget && suggestsCorrection(sentence)) return undefined
+      if (suggestsCorrection(sentence, Boolean(budget))) return undefined
       continue
     }
     const amount = callerAmount(match[2].trim(), Boolean(match[1]))

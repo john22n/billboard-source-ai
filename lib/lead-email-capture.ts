@@ -3,7 +3,10 @@ import { z } from 'zod'
 import { getDb, getPgPool } from '@/db'
 import { nutshellLeads, webLeads, user } from '@/db/schema'
 import { serverConfig } from './config'
-import { createAttachmentCapture } from './lead-attachment-capture'
+import {
+  createAttachmentCapture,
+  timelineReviewer,
+} from './lead-attachment-capture'
 import { nutshellRequest } from './nutshell'
 
 const origin = 'https://app.nutshell.com'
@@ -551,7 +554,7 @@ async function captureEmailBatch(
     emails: batch.map((entry) => ({
       emailId: entry.emailId,
       decision: entry.decision,
-      reviewer: 'system:verified-lead-timeline',
+      reviewer: timelineReviewer,
       reason: entry.reason,
       reviewedAt,
     })),
