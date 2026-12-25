@@ -2,6 +2,9 @@ import { expect, it } from 'vitest'
 import { spokenBudget } from './lead-money'
 
 it.each([
+  'Caller: My budget is $2,500. Our actual budget is $1,000.',
+  'Caller: Our actual budget is 1000 dollars. My budget is $2,500.',
+  'Caller: My budget is $2,500. We can only spend USD 900.',
   'Caller: Our budget is $1,000, maybe $2,000.',
   'Caller: My budget is $1,000 for Dallas or $2,000 for Denver.',
   'Caller: My budget is $1,000.\nCaller: My budget is $2,000.',
@@ -42,6 +45,7 @@ it.each([
   'My monthly budget is $2,500. My budget is $2500 per month.',
   'My monthly budget is $2,500. No, we need 2 boards.',
   'My monthly budget is $2,500. Change that to 3 boards.',
+  'My monthly budget is $2,500. Actually we need 3 boards for 6 months.',
 ])('retains an unambiguous monthly amount: %s', (text) => {
   expect(spokenBudget(`Caller: ${text}`)).toMatchObject({
     low: '2500',

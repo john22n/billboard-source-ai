@@ -321,21 +321,32 @@ test('shares only channel-level outcomes even with addresses in CRM text', async
         "completePipelineId":1,"completeStageId":2,"assigneeId":null,"assigneeEmail":null,
         "campaign":{"market":"private@example.test"},"outcome":{"description":"Private"},
         "value":null,"currency":null,"sourceIds":[],"createdAt":null,"closedAt":null}',now())`)
-  const result = await pool.query(
-    readFileSync('scripts/lead-outcomes-anonymized.sql', 'utf8'),
-    ['2025-01-01', '2025-02-01'],
+  const shared = async () =>
+    (
+      await pool.query(
+        readFileSync('scripts/lead-outcomes-anonymized.sql', 'utf8'),
+        ['2025-01-01', '2025-02-01'],
+      )
+    ).rows
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at)
+    SELECT n,'2025-01-01' FROM generate_series(778,780) n;
+    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+    VALUES (800,'2025-01-01','81-events','{35}','2-users','82-events')`)
+  expect(await shared()).toEqual([])
+  await pool.query(
+    `INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at) VALUES (781,'2025-01-01')`,
   )
-  expect(result.rows).toEqual([
+  expect(await shared()).toEqual([
     {
       channel: 'call',
-      leads: 1,
+      leads: 5,
       won_complete: 1,
       lost: 0,
       cancelled: 0,
       open: 0,
       pending: 0,
       won_incomplete: 0,
-      unobserved: 0,
+      unobserved: 4,
     },
   ])
   expect(JSON.stringify(await completeness())).not.toMatch(/@|Private|777/)
@@ -407,20 +418,120 @@ test.each([true, false])(
   },
 )
 
+async function reviewEmail(leadId: number, decision: 'confirmed' | 'rejected') {
+  const capture = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    credentials: 'synthetic',
+    encryptionKey: Buffer.alloc(32, 9),
+    allowedLeadIds: [leadId],
+  })
+  return capture.capture({
+    leadId,
+    emails: [
+      {
+        emailId: '301-emails',
+        decision,
+        reviewer: 'reviewer',
+        reason: 'association review',
+        reviewedAt: new Date().toISOString(),
+      },
+    ],
+  })
+}
+
+const cutoff = async () =>
+  (await pool.query('SELECT clock_timestamp()::text AS cutoff')).rows[0].cutoff
+const report = async (at: string) =>
+  (
+    await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+      '2025-01-01',
+      '2025-02-01',
+      at,
+      1,
+    ])
+  ).rows[0]
+test('automatic sweeps cannot override a reviewed rejection', async () => {
+  const { confirmed, disputed, scan, reads } = await emailSweep()
+  await reviewEmail(503, 'rejected')
+  await scan([disputed])
+  expect(await scan([confirmed])).toMatchObject({
+    contact_unknown: 1,
+    contact_observed: 0,
+  })
+  expect(reads).not.toHaveBeenCalled()
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(0)
+  await reviewEmail(503, 'confirmed')
+  expect(reads).toHaveBeenCalledTimes(1)
+  await scan([disputed])
+  await scan([confirmed])
+  expect(reads).toHaveBeenCalledTimes(2)
+})
+
+test('an out-of-cohort ownership conflict suspends attribution until the conflicting claim is rejected', async () => {
+  const { confirmed, scan } = await emailSweep()
+  await scan([confirmed])
+  const before = await cutoff()
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES(504,'2025-03-01')`,
+  )
+  await reviewEmail(504, 'confirmed')
+  const during = await cutoff()
+  expect((await completeness('2025-01-01', '2025-02-01'))[0]).toMatchObject({
+    contact_unknown: 1,
+    email_uncertain: 1,
+    rep_pricing_observed: 0,
+  })
+  await reviewEmail(504, 'rejected')
+  expect(await report(before)).toMatchObject({ human_outbound_emails: 1 })
+  expect(await report(during)).toMatchObject({
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+  })
+  expect(await report(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+  })
+})
+
+test('a stored version is not historical evidence until its run ends', async () => {
+  const { confirmed, scan } = await emailSweep()
+  await scan([confirmed])
+  const { stored, ended } = (
+    await pool.query(
+      `SELECT first_observed_at::text AS stored, ended_at::text AS ended FROM lead_email_versions e JOIN lead_capture_runs r ON r.id=e.capture_run_id`,
+    )
+  ).rows[0]
+  expect(await report(stored)).toMatchObject({
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+  })
+  expect(await report(ended)).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+})
+
+test('reports follow the last observed version when content reverts', async () => {
+  const { confirmed, disputed, scan, message } = await emailSweep()
+  await scan([confirmed])
+  await scan([disputed])
+  message.emails[0].body = 'Thanks'
+  await scan([confirmed])
+  const middle = await cutoff()
+  await scan([disputed])
+  message.emails[0].body = 'Rate $500'
+  expect(await scan([confirmed])).toMatchObject({ rep_pricing_observed: 1 })
+  expect(await report(middle)).toMatchObject({ rep_pricing_emails: 0 })
+  expect(await report(await cutoff())).toMatchObject({ rep_pricing_emails: 1 })
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(2)
+})
+
 test('disputes suspend attribution until reconfirmation without rewriting prior reports', async () => {
   const { confirmed, disputed, scan } = await emailSweep()
-  const cutoff = async () =>
-    (await pool.query('SELECT clock_timestamp()::text AS cutoff')).rows[0]
-      .cutoff
-  const report = async (at: string) =>
-    (
-      await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
-        '2025-01-01',
-        '2025-02-01',
-        at,
-        1,
-      ])
-    ).rows[0]
   expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
   const before = await cutoff()
   expect(await scan([disputed])).toMatchObject({

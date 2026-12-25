@@ -15,6 +15,17 @@ it.each([
   expect(emailPricingSignals(quoted, null)).toBeNull()
 })
 
+it('discards raw quoted text following nested HTML reply markers', () => {
+  const quote =
+    '<div><div id="divRplyFwdMsg">From: Sales</div>Rate $900</div>Budget $400'
+  expect(emailPricingSignals(null, quote)).toBeNull()
+  expect(emailPricingSignals(null, `<p>Thanks</p>${quote}`)).toEqual({
+    pricing: false,
+    budget: false,
+    amount: false,
+  })
+})
+
 it('keeps new HTML pricing separate from the forwarded budget', () => {
   expect(
     emailPricingSignals(

@@ -398,7 +398,15 @@ it.each(['events', 'payloads', 'assigneeEntity'] as const)(
         apiKey: 'key',
         fetcher,
       }),
-    ).toMatchObject({ status: 'pending', reason: 'history_id_conflict' })
+    ).toMatchObject(
+      collection === 'assigneeEntity'
+        ? {
+            status: 'pending',
+            reason: 'assignee_email_ambiguous',
+            verifiedLead: { assigneeId: '301-users', sourceIds: [35] },
+          }
+        : { status: 'pending', reason: 'history_id_conflict' },
+    )
   },
 )
 
