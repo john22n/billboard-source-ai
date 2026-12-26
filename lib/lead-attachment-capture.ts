@@ -403,12 +403,13 @@ export function createAttachmentCapture(options: {
   async function authorize(id: number, callOnly = false) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
-    const [trackedLead] = await db
+    const [trackingCandidate] = await db
       .select({ channel: trackingCandidates.channel })
       .from(trackingCandidates)
       .where(eq(trackingCandidates.leadId, id))
-    if (!trackedLead) throw new Error('Not a Tracked Lead')
-    if (callOnly && trackedLead.channel !== 'call')
+    if (!trackingCandidate)
+      throw new Error('Not eligible for Tracked Lead capture')
+    if (callOnly && trackingCandidate.channel !== 'call')
       throw new Error('Note capture requires a Platform-created Lead')
   }
   async function lead(id: number, callOnly = false) {

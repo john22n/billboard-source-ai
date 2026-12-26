@@ -55,28 +55,28 @@ const contactSchema = z
   .nullable()
   .catch(null)
 
-function linkedCustomerEmails(
+function linkedContactEmails(
   ids: string[],
   contacts: z.infer<typeof contactSchema>[],
 ) {
   const missing = new Set(ids)
-  const customerEmails = new Set<string>()
+  const contactEmails = new Set<string>()
   let complete = ids.length > 0
   for (const contact of contacts) {
     if (!contact || !missing.delete(contact.id)) continue
     if (!contact.emails.length) complete = false
     for (const email of contact.emails) {
-      if (email) customerEmails.add(email.value)
+      if (email) contactEmails.add(email.value)
       else complete = false
     }
   }
   return {
-    customerEmails,
-    customerEmailsComplete: complete && missing.size === 0,
+    contactEmails,
+    contactEmailsComplete: complete && missing.size === 0,
   }
 }
 
-async function loadVerifiedLeadCustomerEmails(
+async function loadVerifiedLeadContactEmails(
   crmLeadId: number,
   accountId: string,
   credentials: string,
@@ -115,7 +115,7 @@ async function loadVerifiedLeadCustomerEmails(
     parsed.leads[0].id !== `${crmLeadId}-leads`
   )
     throw new Error('Lead account mismatch')
-  return linkedCustomerEmails(
+  return linkedContactEmails(
     parsed.leads[0].links?.contacts ?? [],
     parsed.contacts,
   )
@@ -469,7 +469,7 @@ async function executeEmailSync(options: {
     count: number,
   ) => Promise<void>
 }) {
-  const customerEmails = await loadVerifiedLeadCustomerEmails(
+  const contactEmails = await loadVerifiedLeadContactEmails(
     options.crmLeadId,
     options.accountId,
     options.credentials,
@@ -508,7 +508,7 @@ async function executeEmailSync(options: {
   }
   const { batch, remaining } = await selectEmailBatch(options.crmLeadId, scan)
   const captured = batch.length
-    ? await captureEmailBatch(options, batch, customerEmails)
+    ? await captureEmailBatch(options, batch, contactEmails)
     : { capturedEmails: 0, runId: undefined, hasGaps: false }
   options.signal.throwIfAborted()
   scan.pending = remaining
@@ -532,14 +532,14 @@ async function captureEmailBatch(
     signal: AbortSignal
   },
   batch: DiscoveredEmail[],
-  customerEmails: ReturnType<typeof linkedCustomerEmails>,
+  contactEmails: ReturnType<typeof linkedContactEmails>,
 ) {
   const db = await getDb()
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
     automaticTimeline: true,
     participants: {
-      ...customerEmails,
+      ...contactEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
     },
     pool: await getPgPool(),

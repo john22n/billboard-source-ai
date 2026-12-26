@@ -22,7 +22,7 @@ it.each([
   [stranger, [rep], false, true, 'unmatched'],
 ] as const)(
   'classifies %s to %j (automated %s, complete Contacts %s) as %s',
-  (from, to, isEmailAutomation, customerEmailsComplete, expected) => {
+  (from, to, isEmailAutomation, contactEmailsComplete, expected) => {
     const kind = communicationKind(
       {
         links: { from: [from], to },
@@ -32,8 +32,8 @@ it.each([
         failedToSend: false,
       },
       {
-        customerEmailsComplete,
-        customerEmails: new Set([contact]),
+        contactEmailsComplete,
+        contactEmails: new Set([contact]),
         repEmails: new Set([rep]),
       },
     )

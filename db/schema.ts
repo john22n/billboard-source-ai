@@ -284,14 +284,21 @@ export const emailManifestObservations = pgView('email_manifest_observations', {
   emailId: text('email_id'),
   state: text('state'),
   versionId: text('version_id'),
-  item: jsonb('item').notNull(),
+  item: jsonb('item'),
 }).as(sql`
   SELECT l.account_id, l.nutshell_lead_id AS lead_id, l.id AS record_id,
-         r.id AS run_id, r.started_at, r.ended_at, item->>'emailId' AS email_id,
+         r.id AS run_id, r.started_at, r.ended_at, email_id,
          item->>'state' AS state, item->>'emailVersionId' AS version_id, item
   FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id
-  CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
-  WHERE item ? 'emailId'
+  CROSS JOIN LATERAL (
+    SELECT item->>'emailId' AS email_id, item
+    FROM jsonb_array_elements(r.manifest) item WHERE item ? 'emailId'
+    UNION ALL
+    SELECT source->>'emailId', NULL::jsonb
+    FROM jsonb_array_elements(r.scope) source
+    WHERE r.ended_at IS NULL AND source ? 'emailId'
+      AND NOT r.manifest @> jsonb_build_array(jsonb_build_object('emailId', source->>'emailId'))
+  ) attempts
 `)
 
 export type SalesStatus = 'open' | 'pending' | 'won' | 'lost' | 'cancelled'

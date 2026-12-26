@@ -466,14 +466,17 @@ export async function hydrateLead(
       return { status: 'pending', reason: 'unsafe_lead_url', verifiedLead }
     const display = resolveCompanyName(candidate.lead, candidate.accounts)
     if (display.status === 'pending') return { ...display, verifiedLead }
-    const assigneeEmail = resolveAssigneeEmail(history, assignment.assigneeId)
-    if (assigneeEmail.status === 'pending')
-      return { ...assigneeEmail, verifiedLead }
+    const assigneeEmailResult = resolveAssigneeEmail(
+      history,
+      assignment.assigneeId,
+    )
+    if (assigneeEmailResult.status === 'pending')
+      return { ...assigneeEmailResult, verifiedLead }
     return {
       ...verifiedLead,
       leadUrl,
       companyName: display.companyName,
-      ...assigneeEmail,
+      ...assigneeEmailResult,
     }
   } catch (error) {
     return {

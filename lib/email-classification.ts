@@ -1,10 +1,12 @@
 import { z } from 'zod'
 
 export type Participants = {
-  customerEmails: ReadonlySet<string>
-  customerEmailsComplete: boolean
+  contactEmails: ReadonlySet<string>
+  contactEmailsComplete: boolean
   repEmails: ReadonlySet<string>
 }
+
+type Recipients = { addresses: string[]; incomplete: boolean }
 
 type Headers = {
   from: readonly string[] | null
@@ -27,28 +29,26 @@ function mailbox(value: string) {
 }
 
 function outboundDirection(
-  recipients: string[],
-  incomplete: boolean,
-  { repEmails, customerEmails, customerEmailsComplete }: Participants,
+  { addresses, incomplete }: Recipients,
+  { repEmails, contactEmails, contactEmailsComplete }: Participants,
 ): 'rep' | 'unmatched' | null {
-  const external = recipients.filter((address) => !repEmails.has(address))
-  if (external.some((address) => customerEmails.has(address))) return 'rep'
-  if (incomplete || (external.length && !customerEmailsComplete)) return null
+  const external = addresses.filter((address) => !repEmails.has(address))
+  if (external.some((address) => contactEmails.has(address))) return 'rep'
+  if (incomplete || (external.length && !contactEmailsComplete)) return null
   return 'unmatched'
 }
 
 function inboundDirection(
   sender: string,
-  recipients: string[],
-  incomplete: boolean,
-  { repEmails, customerEmails, customerEmailsComplete }: Participants,
+  { addresses, incomplete }: Recipients,
+  { repEmails, contactEmails, contactEmailsComplete }: Participants,
 ): 'customer' | 'unmatched' | null {
-  const toRep = recipients.some((address) => repEmails.has(address))
-  if (customerEmails.has(sender)) {
+  const toRep = addresses.some((address) => repEmails.has(address))
+  if (contactEmails.has(sender)) {
     if (toRep) return 'customer'
     return incomplete ? null : 'unmatched'
   }
-  if (!customerEmailsComplete && (toRep || incomplete)) return null
+  if (!contactEmailsComplete && (toRep || incomplete)) return null
   return 'unmatched'
 }
 
@@ -58,11 +58,14 @@ function emailDirection(
 ): 'rep' | 'customer' | 'unmatched' | null {
   const sender = from?.length === 1 ? mailbox(from[0]) : ''
   if (!sender) return null
-  const recipients = (to ?? []).map(mailbox)
-  const incomplete = !recipients.length || recipients.includes('')
+  const addresses = (to ?? []).map(mailbox)
+  const recipients = {
+    addresses,
+    incomplete: !addresses.length || addresses.includes(''),
+  }
   return participants.repEmails.has(sender)
-    ? outboundDirection(recipients, incomplete, participants)
-    : inboundDirection(sender, recipients, incomplete, participants)
+    ? outboundDirection(recipients, participants)
+    : inboundDirection(sender, recipients, participants)
 }
 
 export function communicationKind(email: Email, participants?: Participants) {

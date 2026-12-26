@@ -2646,10 +2646,10 @@
           "name": "item",
           "type": "jsonb",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         }
       },
-      "definition": "\n  SELECT l.account_id, l.nutshell_lead_id AS lead_id, l.id AS record_id,\n         r.id AS run_id, r.started_at, r.ended_at, item->>'emailId' AS email_id,\n         item->>'state' AS state, item->>'emailVersionId' AS version_id, item\n  FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id\n  CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item\n  WHERE item ? 'emailId'\n",
+      "definition": "\n  SELECT l.account_id, l.nutshell_lead_id AS lead_id, l.id AS record_id,\n         r.id AS run_id, r.started_at, r.ended_at, email_id,\n         item->>'state' AS state, item->>'emailVersionId' AS version_id, item\n  FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id\n  CROSS JOIN LATERAL (\n    SELECT item->>'emailId' AS email_id, item\n    FROM jsonb_array_elements(r.manifest) item WHERE item ? 'emailId'\n    UNION ALL\n    SELECT source->>'emailId', NULL::jsonb\n    FROM jsonb_array_elements(r.scope) source\n    WHERE r.ended_at IS NULL AND source ? 'emailId'\n      AND NOT r.manifest @> jsonb_build_array(jsonb_build_object('emailId', source->>'emailId'))\n  ) attempts\n",
       "name": "email_manifest_observations",
       "schema": "public",
       "isExisting": false,
