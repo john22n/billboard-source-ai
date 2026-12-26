@@ -530,52 +530,58 @@ test.each(['none', 'legacy', 'interrupted'])(
   },
 )
 
-test('honors scope-only rejections from interrupted mixed imports', async () => {
-  const { confirmed, scan, reads } = await emailSweep()
-  expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
-  reads.mockClear()
-  const rejection = await reviewEmail(503, 'rejected')
-  await pool.query(
-    `UPDATE lead_capture_runs SET state='running',ended_at=NULL,
+test.each(['running', 'failed'])(
+  'honors scope-only rejections from %s mixed imports',
+  async (state) => {
+    const { confirmed, scan, reads } = await emailSweep()
+    expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
+    reads.mockClear()
+    const rejection = await reviewEmail(503, 'rejected')
+    await pool.query(
+      `UPDATE lead_capture_runs SET state=$2,ended_at=CASE WHEN $2='failed' THEN ended_at END,
     scope='[{"emailId":"302-emails","decision":"confirmed","reviewer":"human"}]'::jsonb || scope,
     manifest='[{"emailId":"302-emails","state":"listing"}]' WHERE id=$1`,
-    [rejection.id],
-  )
-  expect(await scan([confirmed])).toMatchObject({
-    contact_observed: 0,
-    rep_pricing_observed: 0,
-  })
-  expect(reads).not.toHaveBeenCalled()
-  expect(
-    (
-      await pool.query(`SELECT id FROM lead_capture_runs WHERE ended_at IS NOT NULL
+      [rejection.id, state],
+    )
+    expect(await scan([confirmed])).toMatchObject({
+      contact_observed: 0,
+      rep_pricing_observed: 0,
+    })
+    expect(reads).not.toHaveBeenCalled()
+    expect(
+      (
+        await pool.query(`SELECT id FROM lead_capture_runs WHERE ended_at IS NOT NULL
     AND manifest @> '[{"emailId":"301-emails","state":"rejected"}]'`)
-    ).rowCount,
-  ).toBe(1)
-  expect(await report(await cutoff())).toMatchObject({
-    human_outbound_emails: 0,
-    rep_pricing_emails: 0,
-  })
-})
+      ).rowCount,
+    ).toBe(1)
+    expect(await report(await cutoff())).toMatchObject({
+      human_outbound_emails: 0,
+      rep_pricing_emails: 0,
+    })
+  },
+)
 
-test('flags a manual recapture interrupted before its first entry without losing finalized attribution', async () => {
-  const { confirmed, scan } = await emailSweep()
-  expect(await scan([confirmed])).toMatchObject({ email_complete: 1 })
-  const recapture = await reviewEmail(503, 'confirmed')
-  await pool.query(
-    `UPDATE lead_capture_runs SET state='running', ended_at=NULL, manifest='[]' WHERE id=$1`,
-    [recapture.id],
-  )
-  expect((await completeness())[0]).toMatchObject({
-    email_incomplete: 1,
-    contact_observed: 1,
-    rep_pricing_observed: 1,
-  })
-  expect(await report(await cutoff())).toMatchObject({
-    human_outbound_emails: 1,
-    rep_pricing_emails: 1,
-  })
-})
+test.each(['running', 'failed'])(
+  'flags a %s manual recapture before its first entry without losing finalized attribution',
+  async (state) => {
+    const { confirmed, scan } = await emailSweep()
+    expect(await scan([confirmed])).toMatchObject({ email_complete: 1 })
+    const recapture = await reviewEmail(503, 'confirmed')
+    await pool.query(
+      `UPDATE lead_capture_runs SET state=$2, ended_at=CASE WHEN $2='failed' THEN ended_at END, manifest='[]' WHERE id=$1`,
+      [recapture.id, state],
+    )
+    expect((await completeness())[0]).toMatchObject({
+      email_incomplete: 1,
+      contact_observed: 1,
+      rep_pricing_observed: 1,
+    })
+    expect(await report(await cutoff())).toMatchObject({
+      human_outbound_emails: 1,
+      rep_pricing_emails: 1,
+    })
+  },
+)
 
 test('retries completed entries in interrupted runs and restores evidence without duplicating versions', async () => {
   const { confirmed, scan, reads } = await emailSweep()
