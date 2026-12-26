@@ -119,14 +119,35 @@ afterAll(async () => {
     })
 })
 
+it
+  .skipIf(!enabled)
+  .each(['system:verified-lead-timeline', 'system:platform-lead-timeline'])(
+  'refuses manual capture as %s before starting a run',
+  async (reviewer) => {
+    const capture = await importer()
+    const fetcher = vi.fn(async () => Response.json(email()))
+    vi.stubGlobal('fetch', fetcher)
+    await expect(
+      capture.capture({
+        leadId: scope.leadId,
+        emails: [{ ...scope.emails[0], reviewer }],
+      }),
+    ).rejects.toThrow(/reserved/i)
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(
+      (await pool.query('SELECT id FROM lead_capture_runs')).rowCount,
+    ).toBe(0)
+  },
+)
+
 it.skipIf(!enabled)(
-  'rejects an allowed ID without a platform creation record before reading any evidence',
+  'rejects an allowed ID without Tracked Lead eligibility before reading any evidence',
   async () => {
     const capture = await importer([999])
     const fetcher = vi.fn(async () => Response.json(email()))
     vi.stubGlobal('fetch', fetcher)
     await expect(capture.capture({ ...scope, leadId: 999 })).rejects.toThrow(
-      'Lead was not created by this platform',
+      'Not a Tracked Lead',
     )
     expect(fetcher).not.toHaveBeenCalled()
   },

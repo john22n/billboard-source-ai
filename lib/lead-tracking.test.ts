@@ -257,6 +257,37 @@ it.skipIf(!enabled)(
   },
 )
 
+it.skipIf(!enabled).each([
+  [undefined, 'missing'],
+  [null, 'missing'],
+  [[], 'missing'],
+  ['not-an-array', 'invalid'],
+  [[null], 'invalid'],
+] as const)('reports CRM Assignee emails %j as %s', async (emails, issue) => {
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (42, now())',
+  )
+  vi.stubGlobal('fetch', async () =>
+    Response.json({
+      result: {
+        id: 42,
+        rev: 'one',
+        status: 10,
+        milestone: { id: 19, name: 'Complete' },
+        stageset: { id: 7, name: 'Sales' },
+        sources: [],
+        assignee: { id: 7, entityType: 'Users', emails },
+      },
+    }),
+  )
+  await refreshTrackedLead(42)
+  expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+    assigneeId: 'Users:7',
+    assigneeEmail: null,
+    assigneeEmailIssue: issue,
+  })
+})
+
 it.skipIf(!enabled)(
   'records outcomes by verified ID despite incomplete assignee data and rejects another lead',
   async () => {
