@@ -86,14 +86,20 @@ export const leadDocuments = pgTable(
   ],
 )
 
-export const leadDocumentAttachments = pgTable(
-  'lead_document_attachments',
-  {
+function captureEvidenceColumns() {
+  return {
     id: uuid('id').defaultRandom().primaryKey(),
     leadId: uuid('lead_id')
       .notNull()
       .references(() => leadRecords.id, { onDelete: 'cascade' }),
     captureRunId: uuid('capture_run_id').notNull(),
+  }
+}
+
+export const leadDocumentAttachments = pgTable(
+  'lead_document_attachments',
+  {
+    ...captureEvidenceColumns(),
     documentId: uuid('document_id'),
     emailId: text('email_id').notNull(),
     fileId: text('file_id').notNull(),
@@ -139,11 +145,7 @@ export const leadDocumentAttachments = pgTable(
 export const leadNoteVersions = pgTable(
   'lead_note_versions',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    leadId: uuid('lead_id')
-      .notNull()
-      .references(() => leadRecords.id, { onDelete: 'cascade' }),
-    captureRunId: uuid('capture_run_id').notNull(),
+    ...captureEvidenceColumns(),
     noteId: integer('note_id').notNull(),
     sourceRevision: text('source_revision'),
     versionHash: text('version_hash').notNull(),
@@ -184,11 +186,7 @@ export const leadNoteVersions = pgTable(
 export const leadEmailVersions = pgTable(
   'lead_email_versions',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    leadId: uuid('lead_id')
-      .notNull()
-      .references(() => leadRecords.id, { onDelete: 'cascade' }),
-    captureRunId: uuid('capture_run_id').notNull(),
+    ...captureEvidenceColumns(),
     emailId: text('email_id').notNull(),
     sourceRevision: text('source_revision'),
     contentHash: text('content_hash').notNull(),

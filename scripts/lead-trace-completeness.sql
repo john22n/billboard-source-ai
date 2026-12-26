@@ -19,21 +19,8 @@ WITH cohort AS (
   SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id, item, ended_at
   FROM email_manifest_observations JOIN cohort USING (lead_id)
   ORDER BY lead_id, email_id, started_at DESC, run_id DESC
-), observations_by_email AS (
-  SELECT account_id, lead_id, email_id, state, version_id, ended_at, run_id
-  FROM email_manifest_observations WHERE ended_at IS NOT NULL
-), claims AS (
-  SELECT DISTINCT ON (lead_id, email_id) account_id, email_id, state
-  FROM observations_by_email WHERE state IN ('association_conflict','rejected')
-  ORDER BY lead_id, email_id, ended_at DESC, run_id DESC
 ), association AS (
-  SELECT DISTINCT ON (lead_id, email_id) lead_id, email_id, version_id,
-         state IN ('uncertain','association_conflict','rejected') OR EXISTS (
-           SELECT FROM claims x WHERE x.account_id = a.account_id AND x.email_id = a.email_id AND x.state = 'association_conflict'
-         ) AS disputed
-  FROM observations_by_email a
-  WHERE state IN ('uncertain','association_conflict','rejected') OR version_id IS NOT NULL
-  ORDER BY lead_id, email_id, ended_at DESC, run_id DESC
+  SELECT lead_id, email_id, version_id, disputed FROM public.email_attribution_at('infinity')
 ), latest_email AS (
   SELECT c.lead_id, e.email_id, e.content_state,
          e.source_deleted_at IS NULL AND e.source_sent_at BETWEEN c.created_at AND now() AS in_window,

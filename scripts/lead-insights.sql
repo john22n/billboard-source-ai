@@ -8,24 +8,12 @@ WITH cohort AS (
   WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
     AND (t.channel = 'call' OR w.enrolled_at <= $3::timestamptz)
     AND t.created_at <= $3::timestamptz AND $4::integer > 0
-), observations_by_email AS (
-  SELECT account_id, lead_id, record_id, email_id, state, version_id, ended_at, run_id
-  FROM email_manifest_observations WHERE ended_at <= $3
-), claims AS (
-  SELECT DISTINCT ON (lead_id, email_id) account_id, email_id, state
-  FROM observations_by_email WHERE state IN ('association_conflict','rejected')
-  ORDER BY lead_id, email_id, ended_at DESC, run_id DESC
-), association AS (
-  SELECT DISTINCT ON (lead_id, email_id) account_id, lead_id, record_id, email_id, version_id
-  FROM observations_by_email
-  WHERE state IN ('uncertain','association_conflict','rejected') OR version_id IS NOT NULL
-  ORDER BY lead_id, email_id, ended_at DESC, run_id DESC
 ), email_evidence AS (
   SELECT c.lead_id, c.created_at,
          e.source_sent_at, e.customer_outreach, e.source_deleted_at, e.communication_kind, e.pricing_signals
-  FROM cohort c JOIN association a USING (lead_id)
+  FROM cohort c JOIN public.email_attribution_at($3) a USING (lead_id)
   JOIN lead_email_versions e ON e.lead_id = a.record_id AND e.email_id = a.email_id AND e.id::text = a.version_id
-  WHERE NOT EXISTS (SELECT FROM claims x WHERE x.account_id = a.account_id AND x.email_id = a.email_id AND x.state = 'association_conflict')
+  WHERE NOT a.disputed
 ), contact AS (
   SELECT lead_id, min(source_sent_at) FILTER (WHERE customer_outreach) AS first_email_contact_at,
          min(source_sent_at) FILTER (WHERE communication_kind = 'automated_outbound') AS first_automated_email_at,

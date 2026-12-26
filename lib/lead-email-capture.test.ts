@@ -512,15 +512,24 @@ async function reviewEmail(leadId: number, decision: 'confirmed' | 'rejected') {
 
 const cutoff = async () =>
   (await pool.query('SELECT clock_timestamp()::text AS cutoff')).rows[0].cutoff
-const report = async (at: string) =>
+
+const leadInsights = async (
+  start: string | Date,
+  end: string | Date,
+  at: string | Date,
+) =>
   (
     await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
-      '2025-01-01',
-      '2025-02-01',
+      start,
+      end,
       at,
       1,
     ])
-  ).rows[0]
+  ).rows
+
+const firstLeadInsight = async (at: string) =>
+  (await leadInsights('2025-01-01', '2025-02-01', at))[0]
+
 test.each(['none', 'legacy', 'interrupted'])(
   'automatic sweeps cannot override a reviewed rejection (later capture: %s)',
   async (later) => {
@@ -578,7 +587,7 @@ test.each(['running', 'failed'])(
     AND manifest @> '[{"emailId":"301-emails","state":"rejected"}]'`)
       ).rowCount,
     ).toBe(1)
-    expect(await report(await cutoff())).toMatchObject({
+    expect(await firstLeadInsight(await cutoff())).toMatchObject({
       human_outbound_emails: 0,
       rep_pricing_emails: 0,
     })
@@ -600,7 +609,7 @@ test.each(['running', 'failed'])(
       contact_observed: 1,
       rep_pricing_observed: 1,
     })
-    expect(await report(await cutoff())).toMatchObject({
+    expect(await firstLeadInsight(await cutoff())).toMatchObject({
       human_outbound_emails: 1,
       rep_pricing_emails: 1,
     })
@@ -611,7 +620,7 @@ test('retries completed entries in interrupted runs and restores evidence withou
   const { confirmed, scan, reads } = await emailSweep()
   await scan([confirmed])
   await pool.query(`UPDATE lead_capture_runs SET state='running',ended_at=NULL`)
-  expect(await report(await cutoff())).toMatchObject({
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
     human_outbound_emails: 0,
   })
   expect(await scan([confirmed])).toMatchObject({
@@ -623,7 +632,7 @@ test('retries completed entries in interrupted runs and restores evidence withou
   expect(
     (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
   ).toBe(1)
-  expect(await report(await cutoff())).toMatchObject({
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
     human_outbound_emails: 1,
     rep_pricing_emails: 1,
   })
@@ -637,7 +646,7 @@ test('uses finalization order for attribution and attempt order for in-flight ga
   await pool.query(
     `UPDATE lead_capture_runs SET started_at=started_at-interval '1 day' WHERE ended_at=(SELECT max(ended_at) FROM lead_capture_runs)`,
   )
-  expect(await report(await cutoff())).toMatchObject({
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
     human_outbound_emails: 1,
   })
   expect((await completeness())[0]).toMatchObject({
@@ -676,12 +685,14 @@ test('an out-of-cohort ownership conflict suspends attribution until the conflic
     contact_observed: 1,
     email_uncertain: 0,
   })
-  expect(await report(before)).toMatchObject({ human_outbound_emails: 1 })
-  expect(await report(during)).toMatchObject({
+  expect(await firstLeadInsight(before)).toMatchObject({
+    human_outbound_emails: 1,
+  })
+  expect(await firstLeadInsight(during)).toMatchObject({
     human_outbound_emails: 0,
     rep_pricing_emails: 0,
   })
-  expect(await report(await cutoff())).toMatchObject({
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
     human_outbound_emails: 1,
   })
 })
@@ -694,11 +705,11 @@ test('a stored version is not historical evidence until its run ends', async () 
       `SELECT first_observed_at::text AS stored, ended_at::text AS ended FROM lead_email_versions e JOIN lead_capture_runs r ON r.id=e.capture_run_id`,
     )
   ).rows[0]
-  expect(await report(stored)).toMatchObject({
+  expect(await firstLeadInsight(stored)).toMatchObject({
     human_outbound_emails: 0,
     rep_pricing_emails: 0,
   })
-  expect(await report(ended)).toMatchObject({
+  expect(await firstLeadInsight(ended)).toMatchObject({
     human_outbound_emails: 1,
     rep_pricing_emails: 1,
   })
@@ -714,8 +725,12 @@ test('reports follow the last observed version when content reverts', async () =
   await scan([disputed])
   message.emails[0].body = 'Rate $500'
   expect(await scan([confirmed])).toMatchObject({ rep_pricing_observed: 1 })
-  expect(await report(middle)).toMatchObject({ rep_pricing_emails: 0 })
-  expect(await report(await cutoff())).toMatchObject({ rep_pricing_emails: 1 })
+  expect(await firstLeadInsight(middle)).toMatchObject({
+    rep_pricing_emails: 0,
+  })
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    rep_pricing_emails: 1,
+  })
   expect(
     (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
   ).toBe(2)
@@ -739,17 +754,17 @@ test('disputes suspend attribution until reconfirmation without rewriting prior 
     rep_pricing_observed: 1,
     email_complete: 1,
   })
-  expect(await report(before)).toMatchObject({
+  expect(await firstLeadInsight(before)).toMatchObject({
     human_outbound_emails: 1,
     rep_pricing_emails: 1,
   })
-  expect(await report(during)).toMatchObject({
+  expect(await firstLeadInsight(during)).toMatchObject({
     first_email_contact_at: null,
     human_outbound_emails: 0,
     rep_pricing_emails: 0,
     email_amount_mentions: 0,
   })
-  expect(await report(await cutoff())).toMatchObject({
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
     human_outbound_emails: 1,
     rep_pricing_emails: 1,
   })
@@ -882,16 +897,11 @@ test('captures verified web exchanges and measures the first human email to a li
       ],
     }),
   ).rejects.toThrow('Platform-created Lead')
-  const report = async (cutoff: Date) =>
-    (
-      await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
-        new Date(created * 1000),
-        new Date((created + 3600) * 1000),
-        cutoff,
-        1,
-      ])
-    ).rows
-  expect(await report(new Date((created + 900) * 1000))).toMatchObject([
+  const start = new Date(created * 1000)
+  const end = new Date((created + 3600) * 1000)
+  expect(
+    await leadInsights(start, end, new Date((created + 900) * 1000)),
+  ).toMatchObject([
     {
       first_email_contact_at: null,
       first_customer_email_at: null,
@@ -899,7 +909,7 @@ test('captures verified web exchanges and measures the first human email to a li
       rep_pricing_emails: 0,
     },
   ])
-  const rows = await report(new Date(Date.now() + 1000))
+  const rows = await leadInsights(start, end, new Date(Date.now() + 1000))
   expect(rows).toMatchObject([
     {
       channel: 'web',
