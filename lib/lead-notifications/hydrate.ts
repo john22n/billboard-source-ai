@@ -6,6 +6,7 @@ export type HydrationExclusionReason = 'source_or_cutoff'
 export type HydrationPendingReason =
   | 'invalid_lead_id'
   | 'unsafe_lead_url'
+  | 'account_links_missing'
   | 'lead_join_missing'
   | 'company_join_missing'
   | 'display_name_missing'
@@ -36,15 +37,18 @@ const leadResponse = z.object({
   leads: z.array(
     z.object({
       id,
-      name: z.string().max(2000),
-      htmlUrl: z.string().url(),
+      name: z.string().max(2000).nullable().catch(null),
+      htmlUrl: z.string().url().nullable().catch(null),
       createdTime: z.object({ timestamp: seconds }),
-      links: z.object({ sources: z.array(id), accounts: z.array(id) }),
+      links: z.object({
+        sources: z.array(id),
+        accounts: z.array(id).nullable().catch(null),
+      }),
     }),
   ),
   accounts: z
-    .array(z.object({ id, name: z.string().max(2000).nullable() }))
-    .default([]),
+    .array(z.object({ id, name: z.string().max(2000).nullish() }))
+    .catch([]),
 })
 const historyResponse = z.object({
   meta: z.object({ previous: z.string().nullable().optional() }),
@@ -78,25 +82,31 @@ const historyResponse = z.object({
         .object({
           id,
           type: z.string(),
-          emails: z.array(z.string()).optional(),
+          emails: z.array(z.string()).optional().catch(undefined),
         })
         .passthrough(),
     )
     .default([]),
 })
 
-export type NotificationEligibleWebLead = {
-  status: 'eligible'
-  companyName: string
-  leadUrl: string
+type VerifiedWebLead = {
+  sourceIds: number[]
   leadCreatedAt: Date
   assigneeId: string
-  assigneeEmail: string
   assignmentEventId: string
 }
 export type HydrationResult =
-  | NotificationEligibleWebLead
-  | { status: 'pending'; reason: HydrationPendingReason }
+  | (VerifiedWebLead & {
+      status: 'eligible'
+      companyName: string
+      leadUrl: string
+      assigneeEmail: string
+    })
+  | {
+      status: 'pending'
+      reason: HydrationPendingReason
+      verifiedLead?: VerifiedWebLead
+    }
   | { status: 'excluded'; reason: HydrationExclusionReason }
 
 type HydrationOptions = {
@@ -141,48 +151,61 @@ function createRestReader(options: HydrationOptions): RestReader {
   }
 }
 
-function leadBrowserUrl(htmlUrl: string) {
+function leadBrowserUrl(htmlUrl: string | null, leadId: string) {
+  if (!htmlUrl) return null
   const url = new URL(htmlUrl)
   if (
     url.origin !== 'https://app.nutshell.com' ||
     url.username ||
     url.password ||
-    !/^\/leads?\/[1-9]\d*\/?$/.test(url.pathname) ||
+    url.pathname.match(/^\/leads?\/([1-9]\d*)\/?$/)?.[1] !==
+      leadId.split('-')[0] ||
     url.search ||
     url.hash
   )
-    throw new PendingEvidence('unsafe_lead_url')
+    return null
   return url.href
 }
 
 const eligibleWebSources = new Set(['35-sources', '115-sources'])
 
-function resolveLeadDisplay(raw: unknown, leadId: string, cutoff: Date) {
+function resolveWebLead(raw: unknown, leadId: string, cutoff: Date) {
   const data = leadResponse.parse(raw)
   const matches = data.leads.filter((lead) => lead.id === leadId)
   if (matches.length !== 1) throw new PendingEvidence('lead_join_missing')
   const lead = matches[0]
   const leadCreatedAt = new Date(lead.createdTime.timestamp * 1000)
-  if (
-    !lead.links.sources.some((source) => eligibleWebSources.has(source)) ||
-    leadCreatedAt < cutoff
-  )
+  const sourceIds = lead.links.sources
+    .filter((source) => eligibleWebSources.has(source))
+    .map(parseNumericPrefix)
+    .map(Number)
+  if (!sourceIds.length || leadCreatedAt < cutoff)
     return { status: 'excluded' as const, reason: 'source_or_cutoff' as const }
-  const leadUrl = leadBrowserUrl(lead.htmlUrl)
+  return {
+    status: 'candidate' as const,
+    lead,
+    accounts: data.accounts,
+    leadCreatedAt,
+    sourceIds,
+  }
+}
+
+function resolveCompanyName(
+  lead: z.infer<typeof leadResponse>['leads'][number],
+  linkedAccounts: z.infer<typeof leadResponse>['accounts'],
+) {
+  if (!lead.links.accounts)
+    return { status: 'pending', reason: 'account_links_missing' } as const
   const firstAccount = lead.links.accounts[0]
-  const accounts = data.accounts.filter(
+  const accounts = linkedAccounts.filter(
     (account) => account.id === firstAccount,
   )
   if (firstAccount && accounts.length !== 1)
-    throw new PendingEvidence('company_join_missing')
-  const companyName = accounts[0]?.name?.trim() || lead.name.trim()
-  if (!companyName) throw new PendingEvidence('display_name_missing')
-  return {
-    status: 'eligible' as const,
-    companyName,
-    leadUrl,
-    leadCreatedAt,
-  }
+    return { status: 'pending', reason: 'company_join_missing' } as const
+  const companyName = accounts[0]?.name?.trim() || lead.name?.trim()
+  if (!companyName)
+    return { status: 'pending', reason: 'display_name_missing' } as const
+  return { status: 'eligible', companyName } as const
 }
 
 const cursorParameters = z
@@ -256,7 +279,15 @@ function mergeHistoryPage(
   const previousCount = history.events.size
   mergeEntities(history.events, page.events)
   mergeEntities(history.payloads, page.payloads)
-  mergeEntities(history.users, page.assigneeEntity)
+  for (const user of page.assigneeEntity) {
+    const previous = history.users.get(user.id)
+    history.users.set(
+      user.id,
+      previous && !isDeepStrictEqual(previous, user)
+        ? { ...user, emails: undefined }
+        : user,
+    )
+  }
   if (!page.events.length || history.events.size === previousCount)
     throw new PendingEvidence('history_no_progress')
   const boundary = {
@@ -391,21 +422,22 @@ function resolveInitialAssignment(
   if (!/^[1-9]\d{0,19}-users$/.test(assigneeId))
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
+  return { assigneeId, assignmentEventId: root.event.id }
+}
+
+function resolveAssigneeEmail(history: History, assigneeId: string) {
   const users = [...history.users.values()].filter(
     (user) => user.id === assigneeId && user.type === 'users',
   )
   if (users.length !== 1 || users[0].emails?.length !== 1)
-    throw new PendingEvidence('assignee_email_ambiguous')
+    return { status: 'pending', reason: 'assignee_email_ambiguous' } as const
   const email = z
     .string()
     .email()
     .safeParse(users[0].emails[0].trim().toLowerCase())
-  if (!email.success) throw new PendingEvidence('assignee_email_missing')
-  return {
-    assigneeId,
-    assigneeEmail: email.data,
-    assignmentEventId: root.event.id,
-  }
+  if (!email.success)
+    return { status: 'pending', reason: 'assignee_email_missing' } as const
+  return { status: 'eligible', assigneeEmail: email.data } as const
 }
 
 export async function hydrateLead(
@@ -415,19 +447,37 @@ export async function hydrateLead(
   if (!isLeadId(leadId)) return { status: 'pending', reason: 'invalid_lead_id' }
   const read = createRestReader(options)
   try {
-    const display = resolveLeadDisplay(
+    const candidate = resolveWebLead(
       await read(`leads/${leadId}`),
       leadId,
       options.cutoff,
     )
-    if (display.status === 'excluded') return display
+    if (candidate.status === 'excluded') return candidate
+    const { sourceIds, leadCreatedAt } = candidate
     const history = await retrieveHistory(read, leadId)
     const assignment = resolveInitialAssignment(
       history,
       leadId,
-      display.leadCreatedAt.getTime() / 1000,
+      leadCreatedAt.getTime() / 1000,
     )
-    return { ...display, ...assignment }
+    const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
+    const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)
+    if (!leadUrl)
+      return { status: 'pending', reason: 'unsafe_lead_url', verifiedLead }
+    const display = resolveCompanyName(candidate.lead, candidate.accounts)
+    if (display.status === 'pending') return { ...display, verifiedLead }
+    const assigneeEmailResult = resolveAssigneeEmail(
+      history,
+      assignment.assigneeId,
+    )
+    if (assigneeEmailResult.status === 'pending')
+      return { ...assigneeEmailResult, verifiedLead }
+    return {
+      ...verifiedLead,
+      leadUrl,
+      companyName: display.companyName,
+      ...assigneeEmailResult,
+    }
   } catch (error) {
     return {
       status: 'pending',

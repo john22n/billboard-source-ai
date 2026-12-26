@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import {
   pgTable,
+  boolean,
   uuid,
   text,
   integer,
@@ -85,14 +86,20 @@ export const leadDocuments = pgTable(
   ],
 )
 
-export const leadDocumentAttachments = pgTable(
-  'lead_document_attachments',
-  {
+function captureEvidenceColumns() {
+  return {
     id: uuid('id').defaultRandom().primaryKey(),
     leadId: uuid('lead_id')
       .notNull()
       .references(() => leadRecords.id, { onDelete: 'cascade' }),
     captureRunId: uuid('capture_run_id').notNull(),
+  }
+}
+
+export const leadDocumentAttachments = pgTable(
+  'lead_document_attachments',
+  {
+    ...captureEvidenceColumns(),
     documentId: uuid('document_id'),
     emailId: text('email_id').notNull(),
     fileId: text('file_id').notNull(),
@@ -138,11 +145,7 @@ export const leadDocumentAttachments = pgTable(
 export const leadNoteVersions = pgTable(
   'lead_note_versions',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    leadId: uuid('lead_id')
-      .notNull()
-      .references(() => leadRecords.id, { onDelete: 'cascade' }),
-    captureRunId: uuid('capture_run_id').notNull(),
+    ...captureEvidenceColumns(),
     noteId: integer('note_id').notNull(),
     sourceRevision: text('source_revision'),
     versionHash: text('version_hash').notNull(),
@@ -183,11 +186,7 @@ export const leadNoteVersions = pgTable(
 export const leadEmailVersions = pgTable(
   'lead_email_versions',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    leadId: uuid('lead_id')
-      .notNull()
-      .references(() => leadRecords.id, { onDelete: 'cascade' }),
-    captureRunId: uuid('capture_run_id').notNull(),
+    ...captureEvidenceColumns(),
     emailId: text('email_id').notNull(),
     sourceRevision: text('source_revision'),
     contentHash: text('content_hash').notNull(),
@@ -197,6 +196,23 @@ export const leadEmailVersions = pgTable(
     sourceCreatedAt: timestamp('source_created_at', { withTimezone: true }),
     sourceModifiedAt: timestamp('source_modified_at', { withTimezone: true }),
     sourceSentAt: timestamp('source_sent_at', { withTimezone: true }),
+    customerOutreach: boolean('customer_outreach'),
+    communicationKind: text('communication_kind', {
+      enum: [
+        'rep',
+        'customer',
+        'automated_outbound',
+        'automated_reply',
+        'automation',
+        'unmatched',
+        'excluded',
+      ],
+    }),
+    pricingSignals: jsonb('pricing_signals').$type<{
+      pricing: boolean
+      budget: boolean
+      amount: boolean
+    }>(),
     sourceDeletedAt: timestamp('source_deleted_at', { withTimezone: true }),
     firstObservedAt: timestamp('first_observed_at', { withTimezone: true })
       .notNull()
@@ -215,6 +231,10 @@ export const leadEmailVersions = pgTable(
     check(
       'lead_email_versions_state_check',
       sql`${t.contentState} in ('captured', 'missing')`,
+    ),
+    check(
+      'lead_email_versions_communication_check',
+      sql`${t.communicationKind} in ('rep', 'customer', 'automated_outbound', 'automated_reply', 'automation', 'unmatched', 'excluded')`,
     ),
     check(
       'lead_email_versions_hash_check',

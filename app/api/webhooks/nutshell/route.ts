@@ -6,8 +6,14 @@ import {
   leadTrackingInbox,
   nutshellWebhookInbox,
   nutshellLeads,
+  trackingCandidates,
+  webLeads,
 } from '@/db/schema'
-import { leadIdPattern, secretsMatch } from '@/lib/lead-notifications/store'
+import {
+  leadIdPattern,
+  parseNumericLeadId,
+  secretsMatch,
+} from '@/lib/lead-notifications/store'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -101,6 +107,7 @@ async function readEnvelope(request: Request) {
 }
 
 type LeadReference = { eventId: string; leadId: string; eventAt: Date | null }
+type TrackingReference = LeadReference & { numericId: number }
 
 function leadReferences(parsed: z.infer<typeof envelope>, createdOnly = true) {
   const rows: LeadReference[] = []
@@ -151,39 +158,31 @@ function scheduleNotifications(rows: LeadReference[]) {
 
 async function acceptReferences(
   rows: LeadReference[],
-  changes: LeadReference[],
-  emailCandidates: LeadReference[],
+  changes: TrackingReference[],
+  emailCandidates: TrackingReference[],
 ) {
   try {
     const { getDb } = await import('@/db')
     const db = await getDb()
     const candidateIds = [
-      ...new Set(
-        [...changes, ...emailCandidates].map((row) =>
-          Number(row.leadId.split('-')[0]),
-        ),
-      ),
+      ...new Set([...changes, ...emailCandidates].map((row) => row.numericId)),
     ]
-    const platformIds = candidateIds.length
+    const candidates = candidateIds.length
       ? await db
-          .select({ id: nutshellLeads.nutshellLeadId })
-          .from(nutshellLeads)
-          .where(
-            and(
-              inArray(nutshellLeads.nutshellLeadId, candidateIds),
-              isNotNull(nutshellLeads.platformCreatedAt),
-            ),
-          )
+          .select({
+            id: trackingCandidates.leadId,
+            channel: trackingCandidates.channel,
+          })
+          .from(trackingCandidates)
+          .where(inArray(trackingCandidates.leadId, candidateIds))
       : []
-    const eligible = new Set(platformIds.map((row) => row.id))
-    const platformChanges = changes.filter((row) =>
-      eligible.has(Number(row.leadId.split('-')[0])),
-    )
+    const channels = new Map(candidates.map((row) => [row.id, row.channel]))
+    const trackedChanges = changes.filter((row) => channels.has(row.numericId))
     const emailLeadIds = [
       ...new Set(
         emailCandidates
-          .map((row) => Number(row.leadId.split('-')[0]))
-          .filter((id) => eligible.has(id)),
+          .map((row) => row.numericId)
+          .filter((id) => channels.has(id)),
       ),
     ]
     const inserted = rows.length
@@ -193,13 +192,13 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    const tracked = platformChanges.length
+    const tracked = trackedChanges.length
       ? await db
           .insert(leadTrackingInbox)
           .values(
-            platformChanges.map((row) => ({
+            trackedChanges.map((row) => ({
               key: `${row.eventId}:${row.leadId}`,
-              leadId: Number(row.leadId.split('-')[0]),
+              leadId: row.numericId,
               eventId: row.eventId,
               eventAt: row.eventAt,
             })),
@@ -207,13 +206,20 @@ async function acceptReferences(
           .onConflictDoNothing()
           .returning()
       : []
-    if (emailLeadIds.length)
+    const callIds = emailLeadIds.filter((id) => channels.get(id) === 'call')
+    const webIds = emailLeadIds.filter((id) => channels.get(id) === 'web')
+    if (webIds.length)
+      await db
+        .update(webLeads)
+        .set({ emailCaptureRequestId: crypto.randomUUID() })
+        .where(inArray(webLeads.leadId, webIds))
+    if (callIds.length)
       await db
         .update(nutshellLeads)
         .set({ emailCaptureRequestId: crypto.randomUUID() })
         .where(
           and(
-            inArray(nutshellLeads.nutshellLeadId, emailLeadIds),
+            inArray(nutshellLeads.nutshellLeadId, callIds),
             isNotNull(nutshellLeads.platformCreatedAt),
           ),
         )
@@ -239,27 +245,23 @@ async function acceptReferences(
   }
 }
 
-function parseNumericLeadId(leadId: string) {
-  const numeric = BigInt(leadId.split('-')[0])
-  return numeric <= BigInt(2147483647) ? Number(numeric) : null
-}
-
 function trackingReferences(
   parsed: z.infer<typeof envelope>,
   hasNotificationRows: boolean,
 ) {
   const raw = leadReferences(parsed, false)
   if (raw instanceof Response) return hasNotificationRows ? [] : raw
-  const valid: LeadReference[] = []
+  const valid: TrackingReference[] = []
   for (const row of raw) {
-    if (parseNumericLeadId(row.leadId) === null) {
+    const numericId = parseNumericLeadId(row.leadId)
+    if (numericId === null) {
       if (!hasNotificationRows) {
         reportValidationFailure('unsupported_lead_id')
         return Response.json({ error: 'Unsupported lead ID' }, { status: 400 })
       }
       continue
     }
-    valid.push(row)
+    valid.push({ ...row, numericId })
   }
   return valid
 }

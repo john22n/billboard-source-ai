@@ -8,7 +8,7 @@ import {
   vi,
 } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import { drizzle } from 'drizzle-orm/node-postgres'
@@ -125,7 +125,9 @@ beforeEach(async () => {
   state.cronSecret = 'test-cron-secret'
   state.tasks.length = 0
   if (!enabled) return
-  await pool.query('DELETE FROM lead_records; DELETE FROM nutshell_leads')
+  await pool.query(
+    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads; DELETE FROM lead_tracking_state',
+  )
 })
 
 afterEach(() => {
@@ -259,6 +261,719 @@ test('skips non-platform leads, respects feature flag, and enforces cron auth', 
   expect(
     (await GET(new Request('http://localhost/api/cron/capture-emails'))).status,
   ).toBe(503)
+})
+
+async function completeness(start = '-infinity', end = 'infinity') {
+  return (
+    await pool.query(
+      readFileSync('scripts/lead-trace-completeness.sql', 'utf8'),
+      [start, end],
+    )
+  ).rows
+}
+
+test('distinguishes missing scans from empty timelines and counts each eligible lead once', async () => {
+  expect(await completeness()).toMatchObject([
+    { channel: 'all', leads: 0, email_complete_pct: null },
+  ])
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at)
+    VALUES (701, '2025-01-01Z'), (702, NULL), (703, '2025-02-01Z');
+    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+      VALUES (701,'2025-01-01Z','70-events','{35}','2-users','71-events'),
+             (702,'2025-01-02Z','72-events','{35}','2-users','73-events');
+    UPDATE web_leads SET email_capture = '{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z","lastSyncedAt":"2025-01-03T00:00:00Z","paginationComplete":true,"knownEmailCount":0}';
+    INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at)
+      VALUES (702,'1','{"rev":"1","description":null,"stageId":null,"stageName":null,
+        "pipelineId":null,"pipelineName":null,"status":"open","isComplete":false,
+        "completePipelineId":1,"completeStageId":2,"assigneeId":null,"assigneeEmail":null,
+        "value":null,"currency":null,"sourceIds":[35],"createdAt":null,"closedAt":null}',
+        now() - interval '25 hours')`)
+  expect(await completeness('2025-01-01Z', '2025-02-01Z')).toMatchObject([
+    {
+      channel: 'all',
+      leads: 2,
+      email_unscanned: 1,
+      email_empty: 1,
+      email_incomplete: 0,
+      email_complete_pct: 50,
+      outcome_missing: 1,
+      outcome_stale: 1,
+      contact_unknown: 1,
+      contact_not_observed: 1,
+      budget_missing: 2,
+    },
+    { channel: 'call', leads: 1, email_unscanned: 1, transcript_missing: 1 },
+    { channel: 'web', leads: 1, email_empty: 1, transcript_missing: 0 },
+  ])
+  await pool.query(`UPDATE web_leads SET email_capture_request_id = 'pending'`)
+  expect((await completeness())[0]).toMatchObject({
+    email_empty: 0,
+    email_incomplete: 1,
+  })
+})
+
+test('shares only channel-level outcomes even with addresses in CRM text', async () => {
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at,intake)
+    VALUES(777,'2025-01-01','{"version":1,"market":"private@example.test"}');
+    INSERT INTO lead_tracking_state (lead_id,version,snapshot,synced_at)
+      VALUES (777,'1','{"rev":"1","description":"Private","stageId":2,"stageName":null,
+        "pipelineId":1,"pipelineName":null,"status":"won","isComplete":true,
+        "completePipelineId":1,"completeStageId":2,"assigneeId":null,"assigneeEmail":null,
+        "campaign":{"market":"private@example.test"},"outcome":{"description":"Private"},
+        "value":null,"currency":null,"sourceIds":[],"createdAt":null,"closedAt":null}',now())`)
+  const shared = async () =>
+    (
+      await pool.query(
+        readFileSync('scripts/lead-outcomes-anonymized.sql', 'utf8'),
+        ['2025-01-01', '2025-02-01'],
+      )
+    ).rows
+  await pool.query(`INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at)
+    SELECT n,'2025-01-01' FROM generate_series(778,780) n;
+    INSERT INTO web_leads (lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+    VALUES (800,'2025-01-01','81-events','{35}','2-users','82-events')`)
+  expect(await shared()).toEqual([])
+  await pool.query(
+    `INSERT INTO nutshell_leads (nutshell_lead_id,platform_created_at) VALUES (781,'2025-01-01')`,
+  )
+  expect(await shared()).toEqual([
+    {
+      channel: 'call',
+      leads: 5,
+      won_complete: 1,
+      lost: 0,
+      cancelled: 0,
+      open: 0,
+      pending: 0,
+      won_incomplete: 0,
+      unobserved: 4,
+    },
+  ])
+  expect(JSON.stringify(await completeness())).not.toMatch(/@|Private|777/)
+})
+
+async function emailSweep(contactsComplete = true) {
+  const { processEmailCapture } = await import(workerEntry)
+  await pool.query(`INSERT INTO "User" (id,email) VALUES ('agent','agent@example.test') ON CONFLICT DO NOTHING;
+    INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (503,'2025-01-01')`)
+  const message = restEmail(301, {
+    subject: 'Offer',
+    body: 'Rate $500',
+    from: ['agent@example.test'],
+    to: ['buyer@example.test'],
+  })
+  Object.assign(message.emails[0], {
+    isEmailAutomation: false,
+    sentTime: 1735776000,
+  })
+  const confirmed = { entityType: 'Emails', id: 301, leads: [503] }
+  const disputed = { ...confirmed, leads: [503, 999] }
+  const reads = vi.fn(() => Response.json(message))
+  async function scan(rows: unknown[]) {
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/503-leads'))
+        return Response.json({
+          meta: message.meta,
+          leads: [{ id: '503-leads', links: { contacts: ['1-contacts'] } }],
+          contacts: contactsComplete
+            ? [{ id: '1-contacts', emails: [{ value: 'buyer@example.test' }] }]
+            : [],
+        })
+      if (url.endsWith('/json')) {
+        const { page, limit } = JSON.parse(String(init?.body)).params
+        return Response.json({
+          result: rows.slice((page - 1) * limit, page * limit),
+        })
+      }
+      if (url.endsWith('/301-emails')) return reads()
+      throw new Error('Unexpected email fetch')
+    })
+    await pool.query(
+      `UPDATE nutshell_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"')`,
+    )
+    await processEmailCapture(503)
+    return (await completeness())[0]
+  }
+  return { message, confirmed, disputed, scan, reads }
+}
+
+test.each([false, true])(
+  'keeps a new webhook queued across discovery slices (original webhook: %s)',
+  async (originalWebhook) => {
+    const { POST } = await import('../app/api/webhooks/nutshell/route')
+    const { confirmed, scan, reads } = await emailSweep()
+    const activities = Array.from({ length: 2000 }, () => ({
+      entityType: 'Activities',
+    }))
+    if (originalWebhook)
+      expect((await POST(emailWebhook([503], 1))).status).toBe(202)
+    expect(await scan(activities)).toMatchObject({ email_incomplete: 1 })
+    expect((await POST(emailWebhook([503], 2))).status).toBe(202)
+    expect(await scan([confirmed, ...activities])).toMatchObject({
+      email_queued: 1,
+    })
+    expect(reads).not.toHaveBeenCalled()
+    expect(await scan([confirmed])).toMatchObject({
+      email_queued: 0,
+      contact_observed: 1,
+    })
+    expect(reads).toHaveBeenCalledTimes(1)
+  },
+)
+
+test('restarts legacy partial scans without consuming the webhook until discovery finishes', async () => {
+  const { confirmed, disputed, scan, reads } = await emailSweep()
+  await pool.query(
+    `UPDATE nutshell_leads SET email_capture_request_id='queued', email_capture='{"state":"partial","attempts":0,"knownEmailCount":12,"nextAttemptAt":"2020-01-01T00:00:00Z","scan":{"nextPage":2,"pending":[],"paginationComplete":false,"hasGaps":false}}'`,
+  )
+  const rows = Array.from({ length: 2000 }, () => ({
+    entityType: 'Activities',
+  }))
+  const pages = [
+    disputed,
+    ...rows.slice(1, 100),
+    confirmed,
+    ...rows.slice(101),
+    { entityType: 'Activities' },
+  ]
+  expect(await scan(pages)).toMatchObject({ email_queued: 1 })
+  expect(await scan(pages)).toMatchObject({
+    email_queued: 0,
+    email_uncertain: 1,
+  })
+  expect(reads).not.toHaveBeenCalled()
+})
+
+test.each([
+  ['agent@example.test', [], true, true],
+  ['agent@example.test', ['other@example.test'], true, false],
+  ['outside@example.test', ['agent@example.test'], false, false],
+  ['buyer@example.test', [], false, true],
+  ['buyer@example.test', ['invalid'], false, true],
+] as const)(
+  'preserves unknown direction for %s to %j',
+  async (from, to, automated, complete) => {
+    const { message, confirmed, scan } = await emailSweep(complete)
+    Object.assign(message.emails[0], { isEmailAutomation: automated })
+    Object.assign(message.emails[0].links, { from: [from], to })
+    await scan([confirmed])
+    expect(
+      (
+        await pool.query(
+          'SELECT communication_kind,customer_outreach FROM lead_email_versions',
+        )
+      ).rows,
+    ).toEqual([{ communication_kind: null, customer_outreach: null }])
+  },
+)
+
+test.each([true, false])(
+  'refuses contradictory associations across resumed pages (disputed first: %s)',
+  async (first) => {
+    const { confirmed, disputed, reads, scan } = await emailSweep()
+    const pages = [
+      first ? disputed : confirmed,
+      ...Array.from({ length: 1999 }, () => ({ entityType: 'Activities' })),
+      first ? confirmed : disputed,
+    ]
+    await scan(pages)
+    expect(reads).not.toHaveBeenCalled()
+    expect(await scan(pages)).toMatchObject({
+      email_uncertain: 1,
+      contact_unknown: 1,
+      rep_pricing_observed: 0,
+    })
+    expect(reads).not.toHaveBeenCalled()
+  },
+)
+
+async function reviewEmail(leadId: number, decision: 'confirmed' | 'rejected') {
+  const capture = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    credentials: 'synthetic',
+    encryptionKey: Buffer.alloc(32, 9),
+    allowedLeadIds: [leadId],
+  })
+  return capture.capture({
+    leadId,
+    emails: [
+      {
+        emailId: '301-emails',
+        decision,
+        reviewer: 'reviewer',
+        reason: 'association review',
+        reviewedAt: new Date().toISOString(),
+      },
+    ],
+  })
+}
+
+const cutoff = async () =>
+  (await pool.query('SELECT clock_timestamp()::text AS cutoff')).rows[0].cutoff
+
+const leadInsights = async (
+  start: string | Date,
+  end: string | Date,
+  at: string | Date,
+) =>
+  (
+    await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+      start,
+      end,
+      at,
+      1,
+    ])
+  ).rows
+
+const firstLeadInsight = async (at: string) =>
+  (await leadInsights('2025-01-01', '2025-02-01', at))[0]
+
+test.each(['none', 'legacy', 'interrupted'])(
+  'automatic sweeps cannot override a reviewed rejection (later capture: %s)',
+  async (later) => {
+    const { confirmed, disputed, scan, reads } = await emailSweep()
+    await reviewEmail(503, 'rejected')
+    if (later !== 'none') {
+      await scan([])
+      const run = await reviewEmail(503, 'confirmed')
+      await pool.query(
+        later === 'legacy'
+          ? `UPDATE lead_capture_runs SET scope=jsonb_set(scope,'{0,reviewer}','"system:platform-lead-timeline"') WHERE id=$1`
+          : `UPDATE lead_capture_runs SET state='running',ended_at=NULL WHERE id=$1`,
+        [run.id],
+      )
+      reads.mockClear()
+    }
+    await scan([disputed])
+    expect(await scan([confirmed])).toMatchObject({
+      contact_unknown: 1,
+      contact_observed: 0,
+    })
+    expect(reads).not.toHaveBeenCalled()
+    expect(
+      (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+    ).toBe(later === 'none' ? 0 : 1)
+    await reviewEmail(503, 'confirmed')
+    expect(reads).toHaveBeenCalledTimes(1)
+    await scan([disputed])
+    await scan([confirmed])
+    expect(reads).toHaveBeenCalledTimes(2)
+  },
+)
+
+test.each(['running', 'failed'])(
+  'honors scope-only rejections from %s mixed imports',
+  async (state) => {
+    const { confirmed, scan, reads } = await emailSweep()
+    expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
+    reads.mockClear()
+    const rejection = await reviewEmail(503, 'rejected')
+    await pool.query(
+      `UPDATE lead_capture_runs SET state=$2,ended_at=CASE WHEN $2='failed' THEN ended_at END,
+    scope='[{"emailId":"302-emails","decision":"confirmed","reviewer":"human"}]'::jsonb || scope,
+    manifest='[{"emailId":"302-emails","state":"listing"}]' WHERE id=$1`,
+      [rejection.id, state],
+    )
+    expect(await scan([confirmed])).toMatchObject({
+      contact_observed: 0,
+      rep_pricing_observed: 0,
+    })
+    expect(reads).not.toHaveBeenCalled()
+    expect(
+      (
+        await pool.query(`SELECT id FROM lead_capture_runs WHERE ended_at IS NOT NULL
+    AND manifest @> '[{"emailId":"301-emails","state":"rejected"}]'`)
+      ).rowCount,
+    ).toBe(1)
+    expect(await firstLeadInsight(await cutoff())).toMatchObject({
+      human_outbound_emails: 0,
+      rep_pricing_emails: 0,
+    })
+  },
+)
+
+test.each(['running', 'failed'])(
+  'flags a %s manual recapture before its first entry without losing finalized attribution',
+  async (state) => {
+    const { confirmed, scan } = await emailSweep()
+    expect(await scan([confirmed])).toMatchObject({ email_complete: 1 })
+    const recapture = await reviewEmail(503, 'confirmed')
+    await pool.query(
+      `UPDATE lead_capture_runs SET state=$2, ended_at=CASE WHEN $2='failed' THEN ended_at END, manifest='[]' WHERE id=$1`,
+      [recapture.id, state],
+    )
+    expect((await completeness())[0]).toMatchObject({
+      email_incomplete: 1,
+      contact_observed: 1,
+      rep_pricing_observed: 1,
+    })
+    expect(await firstLeadInsight(await cutoff())).toMatchObject({
+      human_outbound_emails: 1,
+      rep_pricing_emails: 1,
+    })
+  },
+)
+
+test('retries completed entries in interrupted runs and restores evidence without duplicating versions', async () => {
+  const { confirmed, scan, reads } = await emailSweep()
+  await scan([confirmed])
+  await pool.query(`UPDATE lead_capture_runs SET state='running',ended_at=NULL`)
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    human_outbound_emails: 0,
+  })
+  expect(await scan([confirmed])).toMatchObject({
+    contact_observed: 1,
+    rep_pricing_observed: 1,
+    email_complete: 1,
+  })
+  expect(reads).toHaveBeenCalledTimes(2)
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(1)
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+})
+
+test('uses finalization order for attribution and attempt order for in-flight gaps', async () => {
+  const { confirmed, disputed, scan } = await emailSweep()
+  await scan([confirmed])
+  await scan([disputed])
+  await scan([confirmed])
+  await pool.query(
+    `UPDATE lead_capture_runs SET started_at=started_at-interval '1 day' WHERE ended_at=(SELECT max(ended_at) FROM lead_capture_runs)`,
+  )
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+  })
+  expect((await completeness())[0]).toMatchObject({
+    contact_observed: 1,
+    email_uncertain: 0,
+  })
+  await pool.query(
+    `INSERT INTO lead_capture_runs(lead_id,scope,manifest) SELECT lead_id,scope,manifest FROM lead_capture_runs ORDER BY ended_at DESC LIMIT 1`,
+  )
+  expect((await completeness())[0]).toMatchObject({
+    contact_observed: 1,
+    email_incomplete: 1,
+  })
+})
+
+test('an out-of-cohort ownership conflict suspends attribution until the conflicting claim is rejected', async () => {
+  const { confirmed, scan } = await emailSweep()
+  await scan([confirmed])
+  const before = await cutoff()
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES(504,'2025-03-01')`,
+  )
+  await reviewEmail(504, 'confirmed')
+  const during = await cutoff()
+  expect((await completeness('2025-01-01', '2025-02-01'))[0]).toMatchObject({
+    contact_unknown: 1,
+    email_uncertain: 1,
+    rep_pricing_observed: 0,
+  })
+  const rejection = await reviewEmail(504, 'rejected')
+  await pool.query(
+    `UPDATE lead_capture_runs SET started_at=started_at-interval '1 day' WHERE id=$1`,
+    [rejection.id],
+  )
+  expect((await completeness('2025-01-01', '2025-02-01'))[0]).toMatchObject({
+    contact_observed: 1,
+    email_uncertain: 0,
+  })
+  expect(await firstLeadInsight(before)).toMatchObject({
+    human_outbound_emails: 1,
+  })
+  expect(await firstLeadInsight(during)).toMatchObject({
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+  })
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+  })
+})
+
+test('a stored version is not historical evidence until its run ends', async () => {
+  const { confirmed, scan } = await emailSweep()
+  await scan([confirmed])
+  const { stored, ended } = (
+    await pool.query(
+      `SELECT first_observed_at::text AS stored, ended_at::text AS ended FROM lead_email_versions e JOIN lead_capture_runs r ON r.id=e.capture_run_id`,
+    )
+  ).rows[0]
+  expect(await firstLeadInsight(stored)).toMatchObject({
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+  })
+  expect(await firstLeadInsight(ended)).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+})
+
+test('reports follow the last observed version when content reverts', async () => {
+  const { confirmed, disputed, scan, message } = await emailSweep()
+  await scan([confirmed])
+  await scan([disputed])
+  message.emails[0].body = 'Thanks'
+  await scan([confirmed])
+  const middle = await cutoff()
+  await scan([disputed])
+  message.emails[0].body = 'Rate $500'
+  expect(await scan([confirmed])).toMatchObject({ rep_pricing_observed: 1 })
+  expect(await firstLeadInsight(middle)).toMatchObject({
+    rep_pricing_emails: 0,
+  })
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    rep_pricing_emails: 1,
+  })
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(2)
+})
+
+test('disputes suspend attribution until reconfirmation without rewriting prior reports', async () => {
+  const { confirmed, disputed, scan } = await emailSweep()
+  expect(await scan([confirmed])).toMatchObject({ contact_observed: 1 })
+  const before = await cutoff()
+  expect(await scan([disputed])).toMatchObject({
+    contact_observed: 0,
+    contact_unknown: 1,
+    email_uncertain: 1,
+    rep_pricing_observed: 0,
+    email_amount_observed: 0,
+  })
+  const during = await cutoff()
+  expect(await scan([confirmed])).toMatchObject({
+    contact_observed: 1,
+    email_uncertain: 0,
+    rep_pricing_observed: 1,
+    email_complete: 1,
+  })
+  expect(await firstLeadInsight(before)).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+  expect(await firstLeadInsight(during)).toMatchObject({
+    first_email_contact_at: null,
+    human_outbound_emails: 0,
+    rep_pricing_emails: 0,
+    email_amount_mentions: 0,
+  })
+  expect(await firstLeadInsight(await cutoff())).toMatchObject({
+    human_outbound_emails: 1,
+    rep_pricing_emails: 1,
+  })
+  expect(
+    (await pool.query('SELECT id FROM lead_email_versions')).rowCount,
+  ).toBe(1)
+})
+
+test.each([
+  [undefined, 'contact_unknown'],
+  [[], 'contact_unknown'],
+  [['invalid'], 'contact_unknown'],
+  [['agent@example.test'], 'contact_not_observed'],
+  [['invalid', 'buyer@example.test'], 'contact_observed'],
+] as const)('classifies recipients %j as %s', async (to, metric) => {
+  const { confirmed, message, scan } = await emailSweep()
+  Object.assign(message.emails[0].links, { to })
+  expect(await scan([confirmed])).toMatchObject({
+    email_complete: 1,
+    [metric]: 1,
+  })
+})
+
+test('captures verified web exchanges and measures the first human email to a linked customer', async () => {
+  const { processEmailCaptureBatch } = await import(workerEntry)
+  const { POST } = await import('../app/api/webhooks/nutshell/route')
+  const created = 1796320000
+  await pool.query(`INSERT INTO "User" (id,email) VALUES ('sales','rep@example.test');
+    INSERT INTO web_leads (lead_id,created_at,enrolled_at,event_id,source_ids,initial_assignee,assignment_event_id)
+      VALUES (502,to_timestamp(1796320000),to_timestamp(1796320060),'50-events','{35}','2-users','51-events')`)
+  const rep = 'Rep <REP@example.test>'
+  const buyer = 'buyer@client.test'
+  const messages = [
+    { sentTime: created - 1 },
+    { failedToSend: true },
+    { isEmailAutomation: true, body: 'Pricing $999' },
+    { isAutomatedReply: true },
+    { isEmailAutomation: null },
+    { deletedTime: created + 100 },
+    {
+      sentTime: created + 600,
+      body: 'Checking in\nOn Tuesday, Sales wrote:\nRate $2000',
+    },
+    { sentTime: created + 300, withPdf: true, body: 'Rate: $2,000 per month' },
+    { sentTime: null },
+    { from: buyer, to: rep, body: 'Our budget is $1500.' },
+    { to: 'other@client.test' },
+    { from: 'unknown@example.test' },
+    { to: rep },
+  ]
+  const contacts = [
+    { id: '3-contacts', emails: [{ value: null }, { value: buyer }] },
+    { id: '4-contacts', emails: [{ value: 'other@client.test' }] },
+  ]
+  const emails = messages.map(
+    ({ from = rep, to = buyer, withPdf, body, ...flags }, index) => {
+      const response = restEmail(101 + index, {
+        subject: 'Test',
+        body: body ?? 'Private email',
+        from: [from],
+        to: [to],
+        withPdf,
+      })
+      Object.assign(
+        response.emails[0],
+        { sentTime: created + 10, isEmailAutomation: false },
+        flags,
+      )
+      return response
+    },
+  )
+  vi.stubGlobal('fetch', async (input: string | URL) => {
+    const url = String(input)
+    if (url.endsWith('/leads/502-leads'))
+      return Response.json({
+        meta: { instanceId: 'synthetic-account' },
+        leads: [{ id: '502-leads', links: { contacts: ['3-contacts'] } }],
+        contacts,
+      })
+    if (url.endsWith('/api/v1/json'))
+      return Response.json({
+        result: emails.map((_, i) => ({
+          id: 101 + i,
+          entityType: 'Emails',
+          leads: [502],
+        })),
+      })
+    if (url.endsWith('/files/1080-files'))
+      return new Response(samplePdf, {
+        headers: { 'content-type': 'application/pdf' },
+      })
+    const match = url.match(/emails\/(\d+)-emails$/)
+    if (!match) throw new Error('Unexpected URL')
+    return Response.json(emails[Number(match[1]) - 101])
+  })
+  expect(await (await POST(emailWebhook([502, 999], 50))).json()).toMatchObject(
+    { emailCaptureScheduled: 1 },
+  )
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    state: 'completed',
+    processed: 1,
+    failed: 0,
+  })
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: 'synthetic-account',
+    credentials: 'unused',
+    encryptionKey: Buffer.from(encryptionKey, 'base64'),
+    allowedLeadIds: [502],
+  })
+  const trace = await reader.read(502)
+  expect(trace.emails).toHaveLength(emails.length)
+  expect(await reader.original(502, trace.attachments[0].documentId!)).toEqual(
+    samplePdf,
+  )
+  expect(await reader.emailOriginal(502, trace.emails[0].id)).toMatchObject({
+    body: 'Private email',
+  })
+  await expect(
+    reader.capture({
+      leadId: 502,
+      notes: [
+        {
+          noteId: 1,
+          decision: 'confirmed',
+          reviewer: 'test',
+          reviewedAt: new Date().toISOString(),
+          reason: 'test',
+        },
+      ],
+    }),
+  ).rejects.toThrow('Platform-created Lead')
+  const start = new Date(created * 1000)
+  const end = new Date((created + 3600) * 1000)
+  expect(
+    await leadInsights(start, end, new Date((created + 900) * 1000)),
+  ).toMatchObject([
+    {
+      first_email_contact_at: null,
+      first_customer_email_at: null,
+      first_automated_email_at: null,
+      rep_pricing_emails: 0,
+    },
+  ])
+  const rows = await leadInsights(start, end, new Date(Date.now() + 1000))
+  expect(rows).toMatchObject([
+    {
+      channel: 'web',
+      first_email_contact_at: new Date((created + 300) * 1000),
+      first_email_contact_seconds: 300,
+      first_automated_email_at: new Date((created + 10) * 1000),
+      first_customer_email_at: new Date((created + 10) * 1000),
+      human_outbound_emails: 2,
+      customer_emails: 1,
+      rep_pricing_emails: 1,
+      customer_budget_emails: 1,
+      email_amount_mentions: 2,
+    },
+  ])
+  expect(JSON.stringify(rows)).not.toMatch(/@|Private email|\$1500|\$2,000/)
+  const metrics = await completeness()
+  expect(metrics[0]).toMatchObject({
+    leads: 1,
+    contact_observed: 1,
+    customer_email_observed: 1,
+    automated_contact_observed: 1,
+    rep_pricing_observed: 1,
+    customer_budget_observed: 1,
+    first_contact_uncertain: 1,
+    email_complete_pct: 100,
+    attachment_gap: 0,
+    with_attachments: 1,
+  })
+  expect(JSON.stringify(metrics)).not.toMatch(
+    /@|Private email|proposal.pdf|502|108-emails/,
+  )
+  await pool.query(`INSERT INTO lead_capture_runs (lead_id,scope,manifest,started_at,state,ended_at)
+    SELECT id,'{}','[{"emailId":"108-emails","state":"attachment_listing_failed"}]',now()-interval '1 day','partial',now() - interval '1 day' FROM lead_records`)
+  expect((await completeness())[0]).toMatchObject({ attachment_gap: 0 })
+  await pool.query(
+    `UPDATE lead_capture_runs SET started_at=clock_timestamp(),ended_at=clock_timestamp() WHERE state='partial'`,
+  )
+  expect((await completeness())[0]).toMatchObject({
+    attachment_gap: 1,
+    email_incomplete: 1,
+  })
+  await pool.query(`UPDATE lead_email_versions SET content_state='missing' WHERE email_id='101-emails';
+    UPDATE lead_capture_runs SET manifest='[{"emailId":"108-emails","state":"completed","files":[{"state":"unavailable"}]}]' WHERE state='partial'`)
+  expect((await completeness())[0]).toMatchObject({
+    attachment_gap: 1,
+    email_content_missing: 1,
+    email_incomplete: 1,
+  })
+  expect(
+    (
+      await pool.query(
+        `SELECT email_id, customer_outreach FROM lead_email_versions WHERE email_id IN ('108-emails','110-emails','111-emails') ORDER BY email_id`,
+      )
+    ).rows,
+  ).toEqual([
+    { email_id: '108-emails', customer_outreach: true },
+    { email_id: '110-emails', customer_outreach: false },
+    { email_id: '111-emails', customer_outreach: null },
+  ])
+  expect(
+    (await pool.query('SELECT email_capture_request_id FROM web_leads')).rows[0]
+      .email_capture_request_id,
+  ).toBeNull()
+  expect((await pool.query('SELECT * FROM nutshell_leads')).rowCount).toBe(0)
 })
 
 test('defers webhook email exchanges until nightly capture, isolates uncertain emails, and deduplicates', async () => {
@@ -399,6 +1114,12 @@ test('defers webhook email exchanges until nightly capture, isolates uncertain e
   const second = await processEmailCapture(501)
   expect(second).toMatchObject({ state: 'partial', capturedEmails: 0 })
   expect(fetchedEmailUrls).toEqual([])
+  expect((await completeness())[0]).toMatchObject({
+    leads: 1,
+    email_incomplete: 1,
+    email_uncertain: 1,
+    contact_unknown: 1,
+  })
 })
 
 test('drains >20 uncaptured emails in bounded batches, handles concurrency, and schedules slow cadence after 30 days closed', async () => {

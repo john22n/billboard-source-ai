@@ -119,14 +119,35 @@ afterAll(async () => {
     })
 })
 
+it
+  .skipIf(!enabled)
+  .each(['system:verified-lead-timeline', 'system:platform-lead-timeline'])(
+  'refuses manual capture as %s before starting a run',
+  async (reviewer) => {
+    const capture = await importer()
+    const fetcher = vi.fn(async () => Response.json(email()))
+    vi.stubGlobal('fetch', fetcher)
+    await expect(
+      capture.capture({
+        leadId: scope.leadId,
+        emails: [{ ...scope.emails[0], reviewer }],
+      }),
+    ).rejects.toThrow(/reserved/i)
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(
+      (await pool.query('SELECT id FROM lead_capture_runs')).rowCount,
+    ).toBe(0)
+  },
+)
+
 it.skipIf(!enabled)(
-  'rejects an allowed ID without a platform creation record before reading any evidence',
+  'rejects an allowed ID without Tracked Lead eligibility before reading any evidence',
   async () => {
     const capture = await importer([999])
     const fetcher = vi.fn(async () => Response.json(email()))
     vi.stubGlobal('fetch', fetcher)
     await expect(capture.capture({ ...scope, leadId: 999 })).rejects.toThrow(
-      'Lead was not created by this platform',
+      'Not eligible for Tracked Lead capture',
     )
     expect(fetcher).not.toHaveBeenCalled()
   },
@@ -453,6 +474,41 @@ it.skipIf(!enabled)(
     expect(result.runs[2].manifest).toMatchObject([
       { state: 'association_conflict' },
     ])
+  },
+)
+
+it.skipIf(!enabled).each([
+  ['unrelated parent', '302-files', '202-emails', 'completed'],
+  ['duplicate match', '301-files', '201-emails', 'partial'],
+  ['conflicting parent', '301-files', '202-emails', 'partial'],
+  ['unlisted sibling', '302-files', '201-emails', 'partial'],
+] as const)(
+  'isolates attachment metadata with %s',
+  async (_, fileId, parent, state) => {
+    const detail = email()
+    detail.files.unshift({
+      ...email(fileId, parent).files[0],
+      filename: 'private-other.pdf',
+    })
+    const downloads: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!url.includes('/files/')) return Response.json(detail)
+      downloads.push(url)
+      return new Response(pdf, {
+        headers: { 'content-type': 'application/pdf' },
+      })
+    })
+    const capture = await importer()
+    expect((await capture.capture(scope)).state).toBe(state)
+    const result = await capture.read(101)
+    expect(JSON.stringify(result)).not.toContain('private-other.pdf')
+    expect(downloads).toEqual(
+      state === 'completed' ? [email().files[0].href] : [],
+    )
+    if (state === 'completed') {
+      expect(result.attachments).toHaveLength(1)
+      expect(result.runs[0].manifest).toMatchObject([{ ignoredFileCount: 1 }])
+    }
   },
 )
 

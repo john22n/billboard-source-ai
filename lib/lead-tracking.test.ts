@@ -71,7 +71,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   tasks.length = 0
   if (enabled)
-    await pool.query(`TRUNCATE nutshell_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state CASCADE;
+    await pool.query(`TRUNCATE nutshell_leads, web_leads, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox CASCADE;
     INSERT INTO nutshell_leads (nutshell_lead_id) VALUES (999)`)
 })
 
@@ -257,6 +257,96 @@ it.skipIf(!enabled)(
   },
 )
 
+it.skipIf(!enabled).each([
+  [undefined, 'missing'],
+  [null, 'missing'],
+  [[], 'missing'],
+  ['not-an-array', 'invalid'],
+  [[null], 'invalid'],
+] as const)('reports CRM Assignee emails %j as %s', async (emails, issue) => {
+  await pool.query(
+    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (42, now())',
+  )
+  vi.stubGlobal('fetch', async () =>
+    Response.json({
+      result: {
+        id: 42,
+        rev: 'one',
+        status: 10,
+        milestone: { id: 19, name: 'Complete' },
+        stageset: { id: 7, name: 'Sales' },
+        sources: [],
+        assignee: { id: 7, entityType: 'Users', emails },
+      },
+    }),
+  )
+  await refreshTrackedLead(42)
+  expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+    assigneeId: 'Users:7',
+    assigneeEmail: null,
+    assigneeEmailIssue: issue,
+  })
+})
+
+it.skipIf(!enabled)(
+  'records outcomes by verified ID despite incomplete assignee data and rejects another lead',
+  async () => {
+    await pool.query(
+      'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (42, now())',
+    )
+    const lead = {
+      id: 42,
+      rev: 'one',
+      status: 10,
+      milestone: { id: 19, name: 'Complete' },
+      stageset: { id: 7, name: 'Sales' },
+      sources: [],
+      value: { amount: 1200, currency: 'USD' },
+    }
+    const respond = (assignee?: unknown) =>
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ result: { ...lead, assignee } }),
+      )
+    respond({ id: 7, entityType: 'Users', emails: ['valid@example.test', ''] })
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'won',
+      isComplete: true,
+      value: '1200',
+      assigneeId: 'Users:7',
+      assigneeEmail: null,
+      assigneeEmailIssue: 'invalid',
+    })
+    lead.status = 12
+    respond({
+      id: 8,
+      entityType: 'Users',
+      emails: ['a@example.test', 'b@example.test'],
+    })
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'cancelled',
+      assigneeId: 'Users:8',
+      assigneeEmail: null,
+      assigneeEmailIssue: 'ambiguous',
+    })
+    lead.status = 11
+    respond()
+    await refreshTrackedLead(42)
+    expect((await readTrackedLead(42)).current?.snapshot).toMatchObject({
+      status: 'lost',
+      assigneeId: null,
+      assigneeEmail: null,
+    })
+    lead.id = 43
+    respond(null)
+    await expect(refreshTrackedLead(42)).rejects.toThrow('identity mismatch')
+    expect(
+      (await readTrackedLead(42)).history.map((row) => row.current.status),
+    ).toEqual(['won', 'cancelled', 'lost'])
+  },
+)
+
 it.skipIf(!enabled)(
   'records value-only corrections, including currency, missing and zero without duplicate changes',
   async () => {
@@ -318,6 +408,26 @@ async function report(cutoff: string, days = 1) {
     ])
   ).rows
 }
+
+it.skipIf(!enabled)(
+  'includes a late web lead only from its exact enrollment cutoff',
+  async () => {
+    await pool.query(
+      `INSERT INTO web_leads (lead_id, created_at, enrolled_at, event_id, source_ids, initial_assignee, assignment_event_id)
+    VALUES (710, $1, $2, '50-events', '{35}', '2-users', '51-events')`,
+      [created, deadline],
+    )
+    expect(await report('2026-01-01T23:59:59.999Z')).toEqual([])
+    expect(await report(deadline)).toMatchObject([
+      {
+        lead_id: 710,
+        created_at: new Date(created),
+        web_enrolled_at: new Date(deadline),
+        target: 'unavailable',
+      },
+    ])
+  },
+)
 
 async function observe(
   id: number,
@@ -540,6 +650,9 @@ it.skipIf(!enabled)(
     expect(rows).toMatchObject([
       {
         lead_id: 101,
+        channel: 'call',
+        original_budget: { low: '200' },
+        won_amount: '16200',
         market_count: 3,
         priced_count: 1,
         budget_fit: null,
@@ -797,6 +910,283 @@ it.skipIf(!enabled)(
     await webhook(event())
     await processCron(retry())
     expect((await (await history()).json()).history).toHaveLength(4)
+  },
+)
+
+it
+  .skipIf(!enabled)
+  .each([
+    'assignee_email_ambiguous',
+    'company_join_missing',
+    'display_name_missing',
+    'unsafe_lead_url',
+    'account_links_missing',
+  ])(
+  'enrolls a verified web lead once while notification is pending: %s',
+  async (reason) => {
+    const { processLeadNotifications } =
+      await import('./lead-notifications/processor')
+    vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
+    vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2025-01-01T00:00:00Z')
+    vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'first@example.test')
+    const id = '506-leads'
+    await pool.query(
+      `INSERT INTO nutshell_webhook_inbox (event_id,lead_id) VALUES ('510-events','506-leads')`,
+    )
+    const lead = {
+      leads: [
+        {
+          id,
+          name: reason === 'display_name_missing' ? ' ' : 'Example',
+          createdTime: { timestamp: 1800000000 },
+          htmlUrl:
+            reason === 'unsafe_lead_url'
+              ? undefined
+              : 'https://app.nutshell.com/lead/506',
+          links: {
+            sources: ['35-sources'],
+            accounts:
+              reason === 'account_links_missing'
+                ? undefined
+                : reason === 'company_join_missing'
+                  ? ['20-accounts']
+                  : [],
+          },
+        },
+      ],
+    }
+    const emails = ['first@example.test']
+    if (reason === 'assignee_email_ambiguous')
+      emails.push('second@example.test')
+    const history = {
+      meta: {},
+      events: [
+        {
+          id: '510-events',
+          createdTime: 1800000000,
+          payloadType: 'leads',
+          action: 'create',
+          links: { payloads: [id] },
+        },
+        {
+          id: '511-events',
+          createdTime: 1800000001,
+          payloadType: 'assignments',
+          action: 'create',
+          links: { payloads: ['202-assignments'] },
+        },
+      ],
+      payloads: [
+        {
+          id: '202-assignments',
+          type: 'assignments',
+          links: {
+            assigneeEntity: '302-users',
+            assignmentEntity: id,
+            replacedEntityAssignment: null,
+          },
+        },
+      ],
+      assigneeEntity: [{ id: '302-users', type: 'users', emails }],
+    }
+    const run = () =>
+      processLeadNotifications({
+        leadIds: [id],
+        fetcher: async (url) =>
+          Response.json(String(url).includes('/events?') ? history : lead),
+      })
+    await run()
+    expect(
+      (
+        await pool.query(
+          `SELECT status,last_reason FROM nutshell_webhook_inbox WHERE lead_id='506-leads'`,
+        )
+      ).rows,
+    ).toEqual([{ status: 'pending', last_reason: reason }])
+    expect(
+      (
+        await pool.query(
+          `SELECT id FROM lead_notifications WHERE id='506-leads'`,
+        )
+      ).rowCount,
+    ).toBe(0)
+    expect(
+      (
+        await pool.query(
+          `SELECT initial_assignee,assignment_event_id FROM web_leads WHERE lead_id=506`,
+        )
+      ).rows,
+    ).toEqual([
+      { initial_assignee: '302-users', assignment_event_id: '511-events' },
+    ])
+    emails.length = 1
+    lead.leads[0].name = 'Example'
+    lead.leads[0].htmlUrl = 'https://app.nutshell.com/lead/506'
+    lead.leads[0].links.accounts = []
+    await pool.query(
+      `UPDATE nutshell_webhook_inbox SET next_attempt_at=now() WHERE lead_id='506-leads'`,
+    )
+    await run()
+    expect(
+      (
+        await pool.query(
+          `SELECT id FROM lead_notifications WHERE id='506-leads'`,
+        )
+      ).rowCount,
+    ).toBe(1)
+    expect(
+      (
+        await pool.query(
+          'SELECT lead_id FROM lead_tracking_inbox WHERE lead_id=506',
+        )
+      ).rowCount,
+    ).toBe(1)
+  },
+)
+
+it.skipIf(!enabled)(
+  'tracks verified web notifications after cleanup without enrolling unrelated leads',
+  async () => {
+    const hydration = await import('./lead-notifications/hydrate')
+    const { POST: webhook } = await import('../app/api/webhooks/nutshell/route')
+    const { deleteExpiredNotifications } =
+      await import('./lead-notifications/store')
+    vi.stubEnv('NUTSHELL_WEBHOOK_SECRET', 's'.repeat(32))
+    vi.stubEnv('NUTSHELL_NOTIFICATIONS_ENABLED', 'true')
+    vi.stubEnv('LEAD_NOTIFICATIONS_LAUNCH_CUTOFF', '2025-01-01T00:00:00Z')
+    vi.stubEnv('LEAD_NOTIFICATIONS_RECIPIENT_ALLOWLIST', 'rep@example.test')
+    const hydrate = vi
+      .spyOn(hydration, 'hydrateLead')
+      .mockImplementation(async (id) =>
+        id === '505-leads'
+          ? {
+              status: 'eligible',
+              sourceIds: [115],
+              companyName: 'Company',
+              leadCreatedAt: new Date(created),
+              leadUrl: 'https://app.nutshell.com/lead/505',
+              assigneeEmail: 'rep@example.test',
+              assigneeId: '2-users',
+              assignmentEventId: '1-events',
+            }
+          : { status: 'excluded', reason: 'source_or_cutoff' },
+      )
+    const send = (action: string, event: number) =>
+      webhook(
+        new Request(
+          `http://localhost/api/webhooks/nutshell?token=${'s'.repeat(32)}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              events: [
+                {
+                  id: `${event}-events`,
+                  payloadType: 'leads',
+                  action,
+                  links: { payloads: ['505-leads', '999-leads'] },
+                },
+              ],
+            }),
+          },
+        ),
+      )
+    try {
+      await send('create', 5001)
+      await Promise.all(tasks.map((task) => task()))
+      await pool.query(
+        `UPDATE web_leads SET enrolled_at='2026-01-01T00:05:00Z' WHERE lead_id=505`,
+      )
+      await pool.query(
+        `UPDATE lead_notifications SET cleared_at=now()-interval '8 days'`,
+      )
+      expect(await deleteExpiredNotifications()).toBe(1)
+      const customFields = {
+        "ADV's Budget": '$700 per month',
+        Budget: '100',
+        'Rate Estimate': '$950',
+        'Target Market(s) - City/State/Area': 'Denver, CO',
+        'Notes:': 'private',
+      }
+      const outcome = { id: 7, description: 'Price above budget' }
+      vi.stubGlobal('fetch', async () =>
+        Response.json({
+          result: {
+            id: 505,
+            rev: 'a',
+            status: 12,
+            outcome,
+            milestone: null,
+            stageset: null,
+            assignee: null,
+            sources: [{ id: 35 }],
+            customFields,
+            value: { amount: 6000, currency: 'USD' },
+          },
+        }),
+      )
+      vi.setSystemTime(new Date('2026-01-01T01:00:00Z'))
+      expect(await processLeadTracking()).toMatchObject({
+        processed: 1,
+        failed: 0,
+      })
+      customFields['Rate Estimate'] = '$990'
+      expect(await (await send('update', 5002)).json()).toMatchObject({
+        trackingAccepted: 1,
+      })
+      expect(await (await send('update', 5002)).json()).toMatchObject({
+        trackingAccepted: 0,
+      })
+      await processLeadTracking()
+      outcome.id = 8
+      outcome.description = 'No response'
+      vi.setSystemTime(new Date('2026-01-01T02:00:00Z'))
+      await refreshTrackedLead(505)
+      await refreshTrackedLead(505)
+      const { history } = await readTrackedLead(505)
+      expect(history.map((row) => row.kind)).toEqual([
+        'baseline',
+        'value',
+        'details',
+      ])
+      expect(history[0].triggerEventId).toBe('5001-events')
+      expect(history[1].triggerEventId).toBe('5002-events')
+      expect(history[2].previous?.outcome).toEqual({
+        id: 7,
+        description: 'Price above budget',
+      })
+      expect(JSON.stringify(history)).not.toContain('private')
+      expect(history[0].current).toMatchObject({
+        budget: { low: '700' },
+        rateEstimate: { low: '950' },
+        value: '6000',
+      })
+      expect(await report(deadline)).toMatchObject([
+        {
+          lead_id: 505,
+          channel: 'web',
+          web_source_ids: [115],
+          source_ids: [35],
+          initial_assignee: '2-users',
+          outcome,
+          campaign: { market: 'Denver, CO' },
+          intake: null,
+          nutshell_budget: { low: '700' },
+          nutshell_rate_estimate: { low: '990' },
+          latest_amount: '6000',
+          won_amount: null,
+        },
+      ])
+      expect(
+        (
+          await pool.query(
+            'SELECT * FROM nutshell_leads WHERE nutshell_lead_id=505',
+          )
+        ).rowCount,
+      ).toBe(0)
+    } finally {
+      hydrate.mockRestore()
+      vi.useRealTimers()
+    }
   },
 )
 

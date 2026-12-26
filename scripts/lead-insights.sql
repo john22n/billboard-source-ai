@@ -1,11 +1,31 @@
 WITH cohort AS (
-  SELECT id, nutshell_lead_id AS lead_id, platform_created_at AS created_at,
-         created_by_user_id AS creator_id, intake,
-         platform_created_at + $4::integer * interval '24 hours' AS deadline
-  FROM nutshell_leads
-  WHERE platform_created_at IS NOT NULL
-    AND platform_created_at >= $1::timestamptz AND platform_created_at < $2::timestamptz
-    AND platform_created_at <= $3::timestamptz AND $4::integer > 0
+  SELECT l.id, t.lead_id, t.channel, t.created_at, l.created_by_user_id AS creator_id, l.intake,
+         w.source_ids AS web_source_ids, w.initial_assignee, w.enrolled_at AS web_enrolled_at,
+         t.created_at + $4::integer * interval '24 hours' AS deadline
+  FROM tracking_candidates t LEFT JOIN nutshell_leads l
+    ON t.channel = 'call' AND l.nutshell_lead_id = t.lead_id
+  LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
+  WHERE t.created_at >= $1::timestamptz AND t.created_at < $2::timestamptz
+    AND (t.channel = 'call' OR w.enrolled_at <= $3::timestamptz)
+    AND t.created_at <= $3::timestamptz AND $4::integer > 0
+), email_evidence AS (
+  SELECT c.lead_id, c.created_at,
+         e.source_sent_at, e.customer_outreach, e.source_deleted_at, e.communication_kind, e.pricing_signals
+  FROM cohort c JOIN public.email_attribution_at($3) a USING (lead_id)
+  JOIN lead_email_versions e ON e.lead_id = a.record_id AND e.email_id = a.email_id AND e.id::text = a.version_id
+  WHERE NOT a.disputed
+), contact AS (
+  SELECT lead_id, min(source_sent_at) FILTER (WHERE customer_outreach) AS first_email_contact_at,
+         min(source_sent_at) FILTER (WHERE communication_kind = 'automated_outbound') AS first_automated_email_at,
+         min(source_sent_at) FILTER (WHERE communication_kind = 'customer') AS first_customer_email_at,
+         count(*) FILTER (WHERE customer_outreach)::int AS human_outbound_emails,
+         count(*) FILTER (WHERE communication_kind = 'customer')::int AS customer_emails,
+         count(*) FILTER (WHERE communication_kind = 'rep' AND pricing_signals @> '{"pricing":true}')::int AS rep_pricing_emails,
+         count(*) FILTER (WHERE communication_kind = 'customer' AND pricing_signals @> '{"budget":true}')::int AS customer_budget_emails,
+         count(*) FILTER (WHERE pricing_signals @> '{"amount":true}')::int AS email_amount_mentions
+  FROM email_evidence
+  WHERE source_deleted_at IS NULL AND source_sent_at BETWEEN created_at AND $3
+  GROUP BY lead_id
 ), requests AS (
   SELECT c.lead_id, i.id, inquiry,
          ARRAY[lower(trim(inquiry->>'city')), lower(trim(inquiry->>'state')),
@@ -61,8 +81,11 @@ WITH cohort AS (
          snapshot->>'status' AS status, (snapshot->>'isComplete')::boolean AS complete,
          qualified, (snapshot->>'value')::numeric AS latest_amount,
          snapshot->'budget' AS nutshell_budget,
+         snapshot->'rateEstimate' AS nutshell_rate_estimate,
+         snapshot->'outcome' AS outcome, snapshot->'campaign' AS campaign,
+         snapshot->'sourceIds' AS source_ids,
          snapshot->>'currency' AS latest_currency, snapshot->>'closedAt' AS crm_closed_at,
-         snapshot->>'assigneeId' AS assignee_id
+         snapshot->>'assigneeId' AS assignee_id, snapshot->>'assigneeEmailIssue' AS assignee_email_issue
   FROM timeline ORDER BY lead_id, observed_at DESC, id DESC NULLS FIRST
 ), coverage AS (
   SELECT lead_id, min(observed_at) FILTER (WHERE kind = 'baseline') AS baseline_at,
@@ -70,8 +93,18 @@ WITH cohort AS (
          bool_or(qualified AND observed_at <= deadline) AS qualified_in_window
   FROM timeline GROUP BY lead_id
 ), results AS (
-  SELECT lead_id, c.created_at, c.creator_id, c.intake,
-         l.nutshell_budget,
+  SELECT lead_id, c.channel, c.created_at, c.creator_id, c.intake,
+         first_email_contact_at, first_automated_email_at, first_customer_email_at,
+         coalesce(human_outbound_emails, 0) AS human_outbound_emails,
+         coalesce(customer_emails, 0) AS customer_emails,
+         coalesce(rep_pricing_emails, 0) AS rep_pricing_emails,
+         coalesce(customer_budget_emails, 0) AS customer_budget_emails,
+         coalesce(email_amount_mentions, 0) AS email_amount_mentions,
+         extract(epoch FROM first_email_contact_at - c.created_at)::double precision AS first_email_contact_seconds,
+         c.web_source_ids, c.initial_assignee, c.web_enrolled_at, l.assignee_email_issue,
+         c.intake->'budget' AS original_budget, c.intake->'rateEstimate' AS original_estimate,
+         l.nutshell_budget, l.nutshell_rate_estimate, l.outcome, l.campaign, l.source_ids,
+         CASE WHEN l.qualified THEN l.latest_amount END AS won_amount,
          coalesce(l.nutshell_budget, budget, c.intake->'rateEstimate') AS budget_signal,
          CASE WHEN l.nutshell_budget IS NOT NULL THEN 'nutshell'
               WHEN budget IS NOT NULL THEN coalesce(c.intake->>'budgetSource', 'explicit')
@@ -105,6 +138,7 @@ WITH cohort AS (
                 THEN 'coverage_gap'
               ELSE 'negative' END AS target
   FROM cohort c LEFT JOIN markets m USING (lead_id)
+  LEFT JOIN contact USING (lead_id)
   LEFT JOIN conversions f USING (lead_id) LEFT JOIN latest l USING (lead_id)
   LEFT JOIN coverage b USING (lead_id)
   LEFT JOIN followup p USING (lead_id)
