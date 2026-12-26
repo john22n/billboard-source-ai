@@ -16,6 +16,8 @@ it.each([
   'Caller: My monthly budget is $2,500 for the year.',
   'Caller: My monthly budget is $2,500. No, my budget is $1,000.',
   'Caller: My monthly budget is $2,500. No, 1000 dollars.',
+  'Caller: My monthly budget is $2,500. No, 1000.',
+  'Caller: My monthly budget is $2,500. Change that to 1,000.50.',
   'Caller: My monthly budget is $2,500. Scratch that, $1,000.',
   'Caller: My monthly budget is $2,500. Change that to 1,000 USD.',
   'Caller: My budget is $2,500.\nClient: Sorry, make that $1,000.',
@@ -44,6 +46,8 @@ it.each([
   'My monthly budget is $2,500 for six months.',
   'My monthly budget is $2,500. My budget is $2500 per month.',
   'My monthly budget is $2,500. No, we need 2 boards.',
+  'My monthly budget is $2,500. No, 3 boards.',
+  'My monthly budget is $2,500. No, 6 months.',
   'My monthly budget is $2,500. Change that to 3 boards.',
   'My monthly budget is $2,500. Actually we need 3 boards for 6 months.',
 ])('retains an unambiguous monthly amount: %s', (text) => {
