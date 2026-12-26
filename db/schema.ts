@@ -169,6 +169,7 @@ export const nutshellLeads = pgTable(
       runId?: string
       lastError?: string
       scan?: {
+        version: number
         nextPage: number
         pending: {
           emailId: string
@@ -271,6 +272,26 @@ export const trackingCandidates = pgView('tracking_candidates', {
   UNION ALL
   SELECT w.lead_id, w.created_at, 'web' AS channel FROM web_leads w
   WHERE NOT EXISTS (SELECT FROM nutshell_leads l WHERE l.nutshell_lead_id = w.lead_id AND l.platform_created_at IS NOT NULL)
+`)
+
+export const emailManifestObservations = pgView('email_manifest_observations', {
+  accountId: text('account_id').notNull(),
+  leadId: integer('lead_id'),
+  recordId: uuid('record_id').notNull(),
+  runId: uuid('run_id').notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  emailId: text('email_id'),
+  state: text('state'),
+  versionId: text('version_id'),
+  item: jsonb('item').notNull(),
+}).as(sql`
+  SELECT l.account_id, l.nutshell_lead_id AS lead_id, l.id AS record_id,
+         r.id AS run_id, r.started_at, r.ended_at, item->>'emailId' AS email_id,
+         item->>'state' AS state, item->>'emailVersionId' AS version_id, item
+  FROM lead_records l JOIN lead_capture_runs r ON r.lead_id = l.id
+  CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
+  WHERE item ? 'emailId'
 `)
 
 export type SalesStatus = 'open' | 'pending' | 'won' | 'lost' | 'cancelled'

@@ -74,7 +74,7 @@ Supply a JSON file for one lead, at most 100 unique email IDs and at most 100 un
 
 Use `uncertain` or `rejected` for unconfirmed/unrelated associations. Those decisions remain in the capture log but their contents are not fetched or placed in the confirmed attachment history. A contact or subject match is insufficient confirmation. An email already captured for another lead produces `association_conflict`; the importer never silently moves/copies it. Correcting an existing confirmed association is a separate reviewed operation, not an automatic import behavior.
 
-An explicit `rejected` decision blocks automatic body and attachment reads for that lead and email, even if the timeline later shows an exclusive link. Only a reviewed `confirmed` capture that records a version can reverse it. The reviewer name `system:verified-lead-timeline` is reserved for automatic scans. An ownership conflict suspends the original lead's analytical credit until the competing claim is explicitly rejected. Rejecting that claim does not transfer any stored content.
+An explicit `rejected` decision blocks automatic body and attachment reads for that lead and email as soon as the reviewed scope is saved, even if the import stops before processing that entry. Only a later human `confirmed` decision in a finalized Capture Run that records a Source Version can reverse it. Both `system:verified-lead-timeline` and the legacy `system:platform-lead-timeline` are reserved for automatic scans and rejected on manual imports. An ownership conflict suspends the original lead's analytical credit until the competing claim is explicitly rejected. Rejecting that claim does not transfer any stored content.
 
 `contentKind` records the reviewer's classification: `contains_transcript`, `note`, `summary`, or the default `unknown`. The importer does not label an AI summary as spoken dialogue. All three original representations remain preserved regardless of classification.
 
@@ -102,7 +102,7 @@ Local tests use synthetic responses and disposable PostgreSQL. The existing stag
 
 ## Automatic call and web email exchange capture
 
-Apply migrations through `0031_email_trace_evidence.sql` before deployment. Web leads keep their own checkpoint and request token in `web_leads`. Calls use the corresponding fields in `nutshell_leads`. The nightly worker picks up newly enrolled leads even if a webhook arrived before verification. A lead in both channels uses its call checkpoint.
+Apply migrations through `0032_email_manifest_observations.sql` before deployment. Web leads keep their own checkpoint and request token in `web_leads`. Calls use the corresponding fields in `nutshell_leads`. The nightly worker picks up newly enrolled leads even if a webhook arrived before verification. A lead in both channels uses its call checkpoint.
 
 Supported direct-lead updates delivered to `/api/webhooks/nutshell` mark enrolled leads for capture when `NUTSHELL_EMAIL_CAPTURE_ENABLED=true`. A failed request write returns 503. Webhooks do not start email capture. Marked idle leads bypass the normal refresh cooldown, but running leases and partial-work/failure backoff remain protected. A newer request arriving during capture survives that worker's completion.
 
@@ -118,7 +118,9 @@ The worker verifies account/lead identity (`GET /rest/leads/{id}-leads`), reads 
 
 When more than 20 uncaptured emails exist within the scanned timeline, the lead stays `partial` and becomes eligible again after 60 seconds. Missing bodies, attachment failures, and uncertain associations also remain partial; stored bodies alone do not suppress retries of incomplete captures. Reported capture counts come from retained-content evidence, not attempted reads. Without a pending webhook request, caught-up active or recently closed leads become eligible after 15 minutes; leads closed more than 30 days ago after 24 hours. Failures back off exponentially from 1 to 60 minutes. These are eligibility delays, not refresh guarantees. Pending requests survive failures and incomplete paginated sweeps; a successful complete sweep consumes only the request token it claimed. Capture defaults to off.
 
-Scans checkpoint the next page and unique email references in `email_capture.scan` under the current lease. Discovery pauses after 20 pages or 10 seconds, allowing an in-flight request its 20-second timeout. The next slice resumes from that checkpoint. Malformed email IDs fail the page without advancing the cursor. The worker waits for the last page before fetching bodies. Any missing, malformed or conflicting association wins over a confirmed row for the same ID, even across slices.
+Scans checkpoint the version, next page and unique email references in `email_capture.scan` under the current lease. On the next due run, an unversioned or incompatible checkpoint restarts at page one without losing its pending request. No checkpoint migration is needed. Discovery pauses after 20 pages or 10 seconds, allowing an in-flight request its 20-second timeout. The next slice resumes from that checkpoint. Malformed email IDs fail the page without advancing the cursor. The worker waits for the last page before fetching bodies. Any missing, malformed or conflicting association wins over a confirmed row for the same ID, even across slices.
+
+A completed manifest entry suppresses another read only after its Capture Run ends. If the worker stops before finalization, the next sweep retries the email and links the existing encrypted Source Version when the version is unchanged. The finalized retry restores reporting visibility without rewriting the interrupted run.
 
 The worker processes disputes first, in batches of up to 20 references. A dispute suspends contact and pricing attribution without deleting or transferring encrypted evidence. A later exclusive association triggers a fresh read; identical content does not create another version. Failed reads leave the dispute unresolved. A finished sweep restarts at page 1 to catch backdated additions and pagination shifts. Counts describe unique IDs in that sweep, not a lifetime total. Offset pagination does not guarantee a point-in-time snapshot. Cursor fields require migration `0024` and webhook requests require `0025`.
 
@@ -126,7 +128,7 @@ Current rollout limitations: completed emails are not automatically refreshed fo
 
 ## Local execution
 
-The CLI deliberately ignores `DATABASE_URL`, uses a Unix-domain PostgreSQL socket, and always connects to database `billboard_capture_local`. Prepare that **disposable local** database using the full migration journal through `0031`; do not skip migrations or use `db:push`. Use synthetic enrollment records for tests or an explicitly authorized copy of genuine enrollment records for a real-data run. The importer does not manufacture provenance from the supplied scope.
+The CLI deliberately ignores `DATABASE_URL`, uses a Unix-domain PostgreSQL socket, and always connects to database `billboard_capture_local`. Prepare that **disposable local** database using the full migration journal through `0032`; do not skip migrations or use `db:push`. Use synthetic enrollment records for tests or an explicitly authorized copy of genuine enrollment records for a real-data run. The importer does not manufacture provenance from the supplied scope.
 
 Required environment:
 

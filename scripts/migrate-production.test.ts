@@ -82,7 +82,8 @@ beforeAll(async () => {
   for (const m of readMigrationFiles({ migrationsFolder: 'drizzle' })) {
     for (const sql of m.sql) await source.query(sql)
   }
-  await source.query(`DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
+  await source.query(`DROP VIEW email_manifest_observations;
+    DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
     DROP TABLE lead_tracking_history,lead_tracking_inbox,lead_tracking_state;
     DROP VIEW tracking_candidates;
     DROP TABLE web_leads,lead_market_inquiries;

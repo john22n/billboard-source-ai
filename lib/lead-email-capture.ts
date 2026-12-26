@@ -10,6 +10,7 @@ import {
 import { nutshellRequest } from './nutshell'
 
 const origin = 'https://app.nutshell.com'
+const SCAN_VERSION = 1
 const MAX_TIMELINE_PAGES = 20
 const PAGE_SIZE = 100
 const MAX_EMAILS_PER_RUN = 20
@@ -202,27 +203,23 @@ async function listTimelineEmails(
   }
 }
 
-async function nextEmailBatch(
+async function selectEmailBatch(
   crmLeadId: number,
   scan: NonNullable<EmailCaptureState['scan']>,
 ) {
-  if (!scan.paginationComplete) return []
+  if (!scan.paginationComplete) return { batch: [], remaining: scan.pending }
   const discovered = scan.pending
   const pool = await getPgPool()
   const existing = await pool.query<{ emailId: string }>(
     `WITH latest AS (
-     SELECT DISTINCT ON (entry->>'emailId') entry
-     FROM lead_capture_runs runs
-     JOIN lead_records leads ON leads.id = runs.lead_id,
-     LATERAL jsonb_array_elements(runs.manifest) entry
-     WHERE leads.nutshell_lead_id = $1
-       AND entry ? 'emailId'
-     ORDER BY entry->>'emailId', runs.started_at DESC, runs.id DESC
-     ) SELECT entry->>'emailId' AS "emailId" FROM latest
-     WHERE entry->>'state' = 'completed'
-       AND entry->>'contentState' = 'captured'
+     SELECT DISTINCT ON (email_id) email_id, item, state, ended_at
+     FROM email_manifest_observations WHERE lead_id = $1
+     ORDER BY email_id, started_at DESC, run_id DESC
+     ) SELECT email_id AS "emailId" FROM latest
+     WHERE ended_at IS NOT NULL AND state = 'completed'
+       AND item->>'contentState' = 'captured'
        AND NOT EXISTS (
-         SELECT 1 FROM jsonb_array_elements(entry->'files') file
+         SELECT 1 FROM jsonb_array_elements(item->'files') file
          WHERE file->>'state' <> 'captured'
        )`,
     [crmLeadId],
@@ -233,8 +230,11 @@ async function nextEmailBatch(
       entry.decision === 'confirmed' && !capturedIds.has(entry.emailId),
   )
   const uncertain = discovered.filter((entry) => entry.decision === 'uncertain')
-  scan.pending = [...uncertain, ...uncapturedConfirmed]
-  return scan.pending.slice(0, MAX_EMAILS_PER_RUN)
+  const pending = [...uncertain, ...uncapturedConfirmed]
+  return {
+    batch: pending.slice(0, MAX_EMAILS_PER_RUN),
+    remaining: pending.slice(MAX_EMAILS_PER_RUN),
+  }
 }
 
 function buildLeaseClaim(
@@ -476,6 +476,7 @@ async function executeEmailSync(options: {
     options.signal,
   )
   const scan = options.previousScan ?? {
+    version: SCAN_VERSION,
     nextPage: 1,
     pending: [],
     paginationComplete: false,
@@ -505,12 +506,12 @@ async function executeEmailSync(options: {
     scan.paginationComplete = timeline.paginationComplete
     scan.pending = timeline.emails
   }
-  const batch = await nextEmailBatch(options.crmLeadId, scan)
+  const { batch, remaining } = await selectEmailBatch(options.crmLeadId, scan)
   const captured = batch.length
     ? await captureEmailBatch(options, batch, customerEmails)
     : { capturedEmails: 0, runId: undefined, hasGaps: false }
   options.signal.throwIfAborted()
-  scan.pending = scan.pending.slice(batch.length)
+  scan.pending = remaining
   scan.hasGaps ||= captured.hasGaps
   const finished = scan.paginationComplete && scan.pending.length === 0
   return {
@@ -536,6 +537,7 @@ async function captureEmailBatch(
   const db = await getDb()
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
+    automaticTimeline: true,
     participants: {
       ...customerEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
@@ -587,9 +589,11 @@ function readCaptureConfig() {
 }
 
 function resumeEmailScan(previous: EmailCaptureState | null) {
+  if (previous?.scan?.version !== SCAN_VERSION)
+    return { previousCount: 0, previousScan: undefined }
   return {
-    previousCount: previous?.scan ? (previous.knownEmailCount ?? 0) : 0,
-    previousScan: structuredClone(previous?.scan),
+    previousCount: previous.knownEmailCount ?? 0,
+    previousScan: structuredClone(previous.scan),
   }
 }
 

@@ -8,6 +8,7 @@ import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
+import { communicationKind, type Participants } from './email-classification'
 import { emailPricingSignals } from './email-pricing-signals'
 import { trackingCandidates } from '@/db/schema'
 import {
@@ -326,68 +327,26 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
-type Participants = {
-  customerEmails: Set<string>
-  customerEmailsComplete: boolean
-  repEmails: Set<string>
-}
-
-function mailbox(value: string) {
-  const address = value.trim().match(/^(?:[^<>@]*<([^<>]+)>|([^<>]+))$/)
-  const normalized = (address?.[1] ?? address?.[2] ?? '').trim().toLowerCase()
-  return z.email().safeParse(normalized).success ? normalized : ''
-}
-
-function emailDirection(
-  { from, to }: z.infer<typeof emailSchema>['links'],
-  participants: Participants,
-) {
-  const sender = from?.length === 1 ? mailbox(from[0]) : ''
-  if (!sender) return null
-  if (participants.repEmails.has(sender))
-    return outboundDirection(to ?? [], participants)
-  if (
-    participants.customerEmails.has(sender) &&
-    to?.some((address) => participants.repEmails.has(mailbox(address)))
-  )
-    return 'customer'
-  return 'unmatched'
-}
-
-function communicationKind(
-  email: z.infer<typeof emailSchema>,
-  participants?: Participants,
-): typeof leadEmailVersions.$inferSelect.communicationKind {
-  if (!participants) return null
-  if (email.failedToSend || email.deletedTime != null) return 'excluded'
-  if (email.isAutomatedReply) return 'automated_reply'
-  if (
-    [
-      email.sentTime,
-      email.failedToSend,
-      email.isAutomatedReply,
-      email.isEmailAutomation,
-    ].some((value) => value == null)
-  )
-    return null
-  const direction = emailDirection(email.links, participants)
-  if (!email.isEmailAutomation) return direction
-  return direction === 'rep' ? 'automated_outbound' : 'automation'
-}
-
-function outboundDirection(to: string[], participants: Participants) {
-  const recipients = to.map(mailbox)
-  const external = recipients.filter(
-    (address) => address && !participants.repEmails.has(address),
-  )
-  if (external.some((address) => participants.customerEmails.has(address)))
-    return 'rep' as const
-  if (!recipients.length || recipients.includes('')) return null
-  if (external.length && !participants.customerEmailsComplete) return null
-  return 'unmatched' as const
-}
-
 export const timelineReviewer = 'system:verified-lead-timeline'
+const automaticReviewers = [timelineReviewer, 'system:platform-lead-timeline']
+
+function parseCaptureScope(input: unknown, automaticTimeline = false) {
+  const scope = scopeSchema.parse(input)
+  if (automaticTimeline) {
+    if (
+      scope.notes.length ||
+      scope.emails.some((source) => source.reviewer !== timelineReviewer)
+    )
+      throw new Error('Invalid automatic timeline scope')
+  } else if (
+    [...scope.emails, ...scope.notes].some((source) =>
+      automaticReviewers.includes(source.reviewer),
+    )
+  ) {
+    throw new Error('Reserved automatic timeline reviewer')
+  }
+  return scope
+}
 
 async function retainReviewedRejections(
   client: PoolClient,
@@ -400,14 +359,19 @@ async function retainReviewedRejections(
   if (!automatic.length) return
   const result = await client.query<{ email_id: string }>(
     `WITH reviews AS (
-       SELECT DISTINCT ON (item->>'emailId') item->>'emailId' AS email_id, item->>'state' AS state
-       FROM lead_capture_runs r CROSS JOIN LATERAL jsonb_array_elements(r.manifest) item
-       WHERE r.lead_id = $1 AND item ? 'emailId'
-         AND (item->>'state' = 'rejected' OR (item ? 'emailVersionId' AND r.ended_at IS NOT NULL))
-         AND NOT r.scope @> jsonb_build_array(jsonb_build_object('emailId',item->>'emailId','reviewer',$2::text))
-       ORDER BY item->>'emailId', r.started_at DESC, r.id DESC
-     ) SELECT email_id FROM reviews WHERE state = 'rejected'`,
-    [recordId, timelineReviewer],
+       SELECT DISTINCT ON (source->>'emailId') source->>'emailId' AS email_id,
+              source->>'decision' = 'rejected' OR item->>'state' = 'rejected' AS rejected
+       FROM lead_capture_runs r CROSS JOIN LATERAL jsonb_array_elements(r.scope) source
+       LEFT JOIN LATERAL jsonb_array_elements(r.manifest) item ON item->>'emailId' = source->>'emailId'
+       WHERE r.lead_id = $1 AND source ? 'emailId' AND source->>'reviewer' <> ALL($2::text[])
+         AND (source->>'decision' = 'rejected' OR item->>'state' = 'rejected'
+              OR (source->>'decision' = 'confirmed' AND r.ended_at IS NOT NULL AND EXISTS (
+                SELECT FROM lead_email_versions v WHERE v.lead_id = r.lead_id
+                  AND v.email_id = source->>'emailId' AND v.id::text = item->>'emailVersionId'
+              )))
+       ORDER BY source->>'emailId', r.started_at DESC, r.id DESC
+     ) SELECT email_id FROM reviews WHERE rejected`,
+    [recordId, automaticReviewers],
   )
   const rejected = new Set(result.rows.map((row) => row.email_id))
   for (const source of automatic) {
@@ -418,6 +382,7 @@ async function retainReviewedRejections(
 }
 
 export function createAttachmentCapture(options: {
+  automaticTimeline?: true
   participants?: Participants
   pool: Pool
   accountId: string
@@ -438,12 +403,13 @@ export function createAttachmentCapture(options: {
   async function authorize(id: number, callOnly = false) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
-    const [created] = await db
+    const [trackedLead] = await db
       .select({ channel: trackingCandidates.channel })
       .from(trackingCandidates)
       .where(eq(trackingCandidates.leadId, id))
-    if (!created || (callOnly && created.channel !== 'call'))
-      throw new Error('Lead was not created by this platform')
+    if (!trackedLead) throw new Error('Not a Tracked Lead')
+    if (callOnly && trackedLead.channel !== 'call')
+      throw new Error('Note capture requires a Platform-created Lead')
   }
   async function lead(id: number, callOnly = false) {
     await authorize(id, callOnly)
@@ -725,7 +691,7 @@ export function createAttachmentCapture(options: {
     }
   }
   async function capture(input: unknown) {
-    const scope = scopeSchema.parse(input)
+    const scope = parseCaptureScope(input, options.automaticTimeline)
     await authorize(scope.leadId, scope.notes.length > 0)
     const client = await pool.connect()
     const database = drizzle(client)

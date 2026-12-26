@@ -72,7 +72,11 @@ const rpcLead = z.object({
     .object({
       id,
       entityType: z.enum(['Users', 'Teams']),
-      emails: z.array(z.string().trim().email()).nullish().catch(null),
+      emails: z
+        .array(z.string().trim().email())
+        .nullish()
+        .transform((emails): string[] | null => emails ?? [])
+        .catch(null),
     })
     .nullish()
     .catch(null),
