@@ -147,7 +147,7 @@ it.skipIf(!enabled)(
     const fetcher = vi.fn(async () => Response.json(email()))
     vi.stubGlobal('fetch', fetcher)
     await expect(capture.capture({ ...scope, leadId: 999 })).rejects.toThrow(
-      'Not a Tracked Lead',
+      'Not eligible for Tracked Lead capture',
     )
     expect(fetcher).not.toHaveBeenCalled()
   },
