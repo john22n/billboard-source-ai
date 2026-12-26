@@ -296,7 +296,7 @@ export const emailManifestObservations = pgView('email_manifest_observations', {
     UNION ALL
     SELECT source->>'emailId', NULL::jsonb
     FROM jsonb_array_elements(r.scope) source
-    WHERE r.ended_at IS NULL AND source ? 'emailId'
+    WHERE (r.ended_at IS NULL OR r.state = 'failed') AND source ? 'emailId'
       AND NOT r.manifest @> jsonb_build_array(jsonb_build_object('emailId', source->>'emailId'))
   ) attempts
 `)
