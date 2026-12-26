@@ -398,6 +398,30 @@ async function emailSweep(contactsComplete = true) {
   return { message, confirmed, disputed, scan, reads }
 }
 
+test.each([false, true])(
+  'keeps a new webhook queued across discovery slices (original webhook: %s)',
+  async (originalWebhook) => {
+    const { POST } = await import('../app/api/webhooks/nutshell/route')
+    const { confirmed, scan, reads } = await emailSweep()
+    const activities = Array.from({ length: 2000 }, () => ({
+      entityType: 'Activities',
+    }))
+    if (originalWebhook)
+      expect((await POST(emailWebhook([503], 1))).status).toBe(202)
+    expect(await scan(activities)).toMatchObject({ email_incomplete: 1 })
+    expect((await POST(emailWebhook([503], 2))).status).toBe(202)
+    expect(await scan([confirmed, ...activities])).toMatchObject({
+      email_queued: 1,
+    })
+    expect(reads).not.toHaveBeenCalled()
+    expect(await scan([confirmed])).toMatchObject({
+      email_queued: 0,
+      contact_observed: 1,
+    })
+    expect(reads).toHaveBeenCalledTimes(1)
+  },
+)
+
 test('restarts legacy partial scans without consuming the webhook until discovery finishes', async () => {
   const { confirmed, disputed, scan, reads } = await emailSweep()
   await pool.query(
