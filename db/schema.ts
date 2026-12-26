@@ -170,6 +170,7 @@ export const nutshellLeads = pgTable(
       lastError?: string
       scan?: {
         version: number
+        requestId: string | null
         nextPage: number
         pending: {
           emailId: string

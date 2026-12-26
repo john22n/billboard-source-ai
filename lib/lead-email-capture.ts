@@ -10,7 +10,7 @@ import {
 import { nutshellRequest } from './nutshell'
 
 const origin = 'https://app.nutshell.com'
-const SCAN_VERSION = 1
+const SCAN_VERSION = 2
 const MAX_TIMELINE_PAGES = 20
 const PAGE_SIZE = 100
 const MAX_EMAILS_PER_RUN = 20
@@ -429,8 +429,7 @@ async function saveEmailCaptureOutcome(
       emailCaptureRequestId:
         options.failed || !options.paginationComplete
           ? table.emailCaptureRequestId
-          : sql`CASE WHEN ${table.emailCaptureRequestId} = ${options.lead.emailCaptureRequestId}
-          THEN NULL ELSE ${table.emailCaptureRequestId} END`,
+          : sql`nullif(${table.emailCaptureRequestId}, ${options.claim.scan?.requestId ?? null})`,
     })
     .where(and(match, eq(table.emailCapture, options.claim)))
 }
@@ -458,6 +457,7 @@ async function checkpointEmailScan(
 
 async function executeEmailSync(options: {
   crmLeadId: number
+  requestId: string | null
   previousCount: number
   previousScan: EmailCaptureState['scan']
   accountId: string
@@ -477,6 +477,7 @@ async function executeEmailSync(options: {
   )
   const scan = options.previousScan ?? {
     version: SCAN_VERSION,
+    requestId: options.requestId,
     nextPage: 1,
     pending: [],
     paginationComplete: false,
@@ -639,6 +640,7 @@ export async function processEmailCapture(
   try {
     result = await executeEmailSync({
       crmLeadId: lead.nutshellLeadId,
+      requestId: lead.emailCaptureRequestId,
       ...resumeEmailScan(previous),
       checkpoint: (scan, count) =>
         checkpointEmailScan(lead, claim, scan, count),
