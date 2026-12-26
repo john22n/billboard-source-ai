@@ -95,16 +95,22 @@ function suggestsCorrection(sentence: string, hasBudget: boolean) {
     /\b\d+\s*(?:billboards?|boards?|days?|weeks?|months?|years?)\b/gi,
     '',
   )
-  return (
+  if (
     /^(?:or|maybe|actually|instead|i meant|make that|correction)\b.*\d/i.test(
       withoutQuantities,
-    ) ||
-    (/^(?:no|sorry|rather|scratch that|change that|change it)\b/i.test(
-      sentence,
-    ) &&
-      /(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d|\d\s*(?:dollars?|usd)\b/i.test(
-        withoutQuantities,
-      ))
+    )
+  )
+    return true
+  const correction =
+    /^(?:no|sorry|rather|scratch that|change that|change it)\b[,:]?\s*(?:to\s+)?(.*)$/i.exec(
+      withoutQuantities,
+    )
+  if (!correction) return false
+  return (
+    money(correction[1].trim()) !== undefined ||
+    /(?:\$|\busd\b|\bbudget\b|\bspend\b|\bmake that\b).*\d|\d\s*(?:dollars?|usd)\b/i.test(
+      withoutQuantities,
+    )
   )
 }
 
