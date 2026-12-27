@@ -5,6 +5,7 @@ import {
   assignmentGaps,
   hydrateLead,
   isEligibleWebSource,
+  type HydrationPendingReason,
 } from '../lib/lead-notifications/hydrate'
 import {
   clearedEventId,
@@ -59,7 +60,16 @@ const pageSchema = z.object({
 type LeadEvidence = {
   leadId: number
   createdAt: string
-  reason: string
+  reason:
+    | HydrationPendingReason
+    | 'notice_conflict'
+    | 'initial_assignment'
+    | 'creation_conflict'
+    | 'creation_receipt'
+    | 'creation_unverified'
+    | 'existing_enrollment'
+    | 'inventory_only'
+    | 'unsupported_source'
   notice: 'active' | 'cleared' | 'expired' | 'none'
   sourceIds: number[]
 }
