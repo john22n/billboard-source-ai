@@ -180,6 +180,7 @@ beforeEach(async () => {
     'TRUNCATE web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
+  vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', directory)
   manifest = `${directory}/manifest`
   writeFileSync(`${directory}/scope`, JSON.stringify(scope))
   args = ['--scope', `${directory}/scope`, '--manifest', manifest]
@@ -210,21 +211,70 @@ test('refuses preview and apply when unrelated evidence belongs to another accou
   ).toBe(0)
 })
 
+async function withFailedQueueWrite(leadId: 1 | 2, run: () => Promise<void>) {
+  await pool.query(
+    `ALTER TABLE lead_tracking_inbox ADD CONSTRAINT disposable_failure CHECK (lead_id <> ${leadId})`,
+  )
+  try {
+    await run()
+  } finally {
+    await pool.query(
+      'ALTER TABLE lead_tracking_inbox DROP CONSTRAINT disposable_failure',
+    )
+  }
+}
+
+test('holds every missing ID before revalidating the first present lead', async () => {
+  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = approvedArgs(digest)
+  syntheticCrm([1])
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+    new URL(input).pathname === '/api/v1/json'
+      ? new Response(null, { status: 500 })
+      : provider(input, init),
+  )
+  await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
+  syntheticCrm([1, 2])
+  expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([1])
+})
+
+test.each([429, 503])(
+  'preview %i pauses other manifests until Retry-After',
+  async (status) => {
+    const { digest } = await backfillHistoricalLeads(args)
+    const other = [
+      ...args.slice(0, 3),
+      `${mkdtempSync(`${root}/other-`)}/manifest`,
+    ]
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(null, { status, headers: { 'Retry-After': '120' } }),
+    )
+    await expect(backfillHistoricalLeads(other)).rejects.toThrow()
+    syntheticCrm([1, 2])
+    await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
+      'api_cooldown',
+    )
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 121000)
+    try {
+      expect((await backfillHistoricalLeads(other)).report.selected).toBe(1)
+    } finally {
+      clock.mockRestore()
+    }
+  },
+)
+
 test('keeps preflight holds when an earlier enrollment fails and the missing lead returns before resume', async () => {
   writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   syntheticCrm([1, 3])
-  await pool.query(
-    'ALTER TABLE lead_tracking_inbox ADD CONSTRAINT interrupted CHECK (lead_id <> 1)',
-  )
-  try {
+  await withFailedQueueWrite(1, async () => {
     expect((await backfillHistoricalLeads(apply)).report.failed).toBe(1)
-  } finally {
-    await pool.query(
-      'ALTER TABLE lead_tracking_inbox DROP CONSTRAINT interrupted',
-    )
-  }
+  })
   syntheticCrm([1, 2])
   const resumed = await backfillHistoricalLeads(apply)
   expect(resumed.enrolledLeadIds).toEqual([1])
@@ -260,6 +310,9 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
     )
     syntheticCrm([1, 2])
     await expect(backfillHistoricalLeads(apply)).rejects.toThrow('api_cooldown')
+    await expect(
+      backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.other`]),
+    ).rejects.toThrow('api_cooldown')
     expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
       0,
     )
@@ -521,10 +574,7 @@ test('resumes after a failed queue write without undoing the committed lead or t
   )
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
-  await pool.query(
-    'ALTER TABLE lead_tracking_inbox ADD CONSTRAINT disposable_failure CHECK (lead_id <> 2)',
-  )
-  try {
+  await withFailedQueueWrite(2, async () => {
     expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
       newlyEnrolled: 1,
       failed: 1,
@@ -539,11 +589,7 @@ test('resumes after a failed queue write without undoing the committed lead or t
     expect((await pool.query('SELECT lead_id FROM web_leads')).rows).toEqual([
       { lead_id: 1 },
     ])
-  } finally {
-    await pool.query(
-      'ALTER TABLE lead_tracking_inbox DROP CONSTRAINT disposable_failure',
-    )
-  }
+  })
   expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
     newlyEnrolled: 2,
     failed: 0,
