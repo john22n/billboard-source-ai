@@ -190,3 +190,10 @@ next-env.d.ts
 
 # Ephemeral GitHub Actions WIF credentials
 gha-creds-*.json
+
+# Local credentials and environment overrides
+application_default_credentials.json
+service-account*.json
+*.p12
+*.pfx
+!.env.example
