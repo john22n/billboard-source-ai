@@ -279,7 +279,10 @@ const dueCaptureCandidates = `
       WHERE $1 IS NOT NULL OR checkpoint IS NULL
         OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
         OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
-      ORDER BY request_id IS NULL, checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
+      ORDER BY request_id IS NULL,
+        ($1 IS NULL AND request_id IS NULL AND checkpoint->>'lastSyncedAt' IS NULL
+          AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE key LIKE 'backfill:%')),
+        checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
     )`
 
 function captureTarget(lead: CaptureLead) {
