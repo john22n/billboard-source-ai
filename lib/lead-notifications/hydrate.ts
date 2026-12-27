@@ -6,6 +6,7 @@ import { isLeadId } from './store'
 export type HydrationExclusionReason = 'source_or_cutoff'
 export type HydrationPendingReason =
   | 'invalid_lead_id'
+  | 'evidence_changed'
   | 'unsafe_lead_url'
   | 'account_links_missing'
   | 'lead_join_missing'
@@ -120,6 +121,7 @@ export type HydrationResult =
 
 type HydrationOptions = {
   cutoff: Date
+  expectedSourceIds?: number[]
   email: string
   apiKey: string
   fetcher?: typeof fetch
@@ -182,11 +184,23 @@ export function isEligibleWebSource(sourceId: number) {
   return eligibleWebSources.has(`${sourceId}-sources`)
 }
 
-function resolveWebLead(raw: unknown, leadId: string, cutoff: Date) {
+function resolveWebLead(
+  raw: unknown,
+  leadId: string,
+  { cutoff, expectedSourceIds }: HydrationOptions,
+) {
   const data = leadResponse.parse(raw)
   const matches = data.leads.filter((lead) => lead.id === leadId)
   if (matches.length !== 1) throw new PendingEvidence('lead_join_missing')
   const lead = matches[0]
+  if (
+    expectedSourceIds &&
+    !isDeepStrictEqual(
+      [...lead.links.sources].sort(),
+      expectedSourceIds.map((sourceId) => `${sourceId}-sources`).sort(),
+    )
+  )
+    throw new PendingEvidence('evidence_changed')
   const leadCreatedAt = new Date(lead.createdTime.timestamp * 1000)
   const sourceIds = lead.links.sources
     .filter((source) => eligibleWebSources.has(source))
@@ -463,7 +477,7 @@ export async function hydrateLead(
     const candidate = resolveWebLead(
       await read(`leads/${leadId}`),
       leadId,
-      options.cutoff,
+      options,
     )
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate

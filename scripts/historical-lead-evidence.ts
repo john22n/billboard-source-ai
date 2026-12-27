@@ -19,6 +19,11 @@ export async function retainedEvidence(
   ), latest AS (
     SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item,ended_at FROM email_manifest_observations
     WHERE account_id=$1 AND lead_id=ANY($2::int[]) ORDER BY lead_id,email_id,started_at DESC,run_id DESC
+  ), discovered AS (
+    SELECT email_id FROM latest
+    UNION
+    SELECT pending->>'emailId' FROM cohort
+    CROSS JOIN LATERAL jsonb_array_elements(scan->'scan'->'pending') pending
   ), attribution AS (
     SELECT a.* FROM public.email_attribution_at('infinity') a JOIN cohort c USING(record_id)
   ), versions AS (
@@ -35,6 +40,7 @@ export async function retainedEvidence(
       (SELECT count(*)::int FROM lead_note_versions n JOIN cohort c ON c.record_id=n.lead_id) AS "noteVersions"
   ) SELECT count(*) FILTER(WHERE observed)::int AS observed,count(*) FILTER(WHERE scanned)::int AS scanned,
     count(*) FILTER(WHERE (observed AND scanned) IS NOT TRUE)::int AS pending,
+    (SELECT count(email_id)::int FROM discovered) AS "discoveredMessages",
     (SELECT count(DISTINCT email_id)::int FROM versions) AS messages,
     (SELECT "emailVersions" FROM retained) AS "emailVersions",
     (SELECT "attachmentVersions" FROM retained) AS "attachmentVersions",

@@ -34,7 +34,7 @@ Interrupt with Ctrl+C. Reuse the same files and approval to reconcile committed 
 
 Preview and apply reject a database containing evidence for another Nutshell account, even on unrelated leads. An empty evidence table cannot establish the database identity, so verify the connection independently. Apply repeats the account check inside each enrollment transaction.
 
-Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A change to any CRM source ID holds a web candidate, even if the qualifying sources stay the same. Adding, changing or removing a cached creation time holds a call candidate. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
+Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A change to any CRM source ID holds a web candidate, including a disagreement between the RPC and REST responses about a nonqualifying source. The enrollment transaction rechecks local notice evidence after the CRM requests finish. Adding, changing or removing a cached creation time holds a call candidate. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
 
 Inspect `results` for per-lead reasons and `failures` for failed attempts in the restricted `.audit` file. A failed candidate check records the lead ID and remains retryable. A failure before candidate selection belongs to the run. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
 
@@ -45,6 +45,8 @@ Both workers check this deadline and the discovery cooldown before claiming more
 ## Reconcile before expanding
 
 The command queues work. Allow the existing workers to process it on their normal schedule. Live outcome jobs and webhook email requests take priority. Do not run a global cron to accelerate a pilot. A pending job is not a tracked lead, and a completed scan does not imply that every attachment was captured.
+
+`discoveredMessages` counts distinct email IDs in capture manifests and pending scan checkpoints, including uncertain associations and failed listings. `messages` counts distinct emails with a retained version. A file linked to the wrong parent email pauses historical work and leaves the captured email body intact.
 
 `sourceVersions` sums `emailVersions`, captured `attachmentVersions` and `noteVersions` retained for the cohort, including disputed originals. `capturedBodies` counts retained body versions. `verifiedBodies` counts only the currently attributed version of each undisputed message. `attachments` counts distinct captured lead, email and file ID combinations on undisputed messages. Two revisions of one PDF count as one attachment and two attachment versions. `unsupportedFiles` counts distinct unsupported occurrences separately. Conflicting claims elsewhere in the account can increase `disputed` and reduce verified counts without removing retained originals. `captureGaps` counts affected lead-message pairs once plus scan errors. An unfinished run counts as a gap even if its email item says completed. Earlier finalized evidence remains visible.
 

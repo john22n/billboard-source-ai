@@ -35,7 +35,7 @@ export const scopeSchema = z
       Date.parse(s.end) <= Date.now(),
   )
 type Scope = z.infer<typeof scopeSchema>
-type RunContext = { db: PoolClient; scope: Scope; signal: AbortSignal }
+export type RunContext = { db: PoolClient; scope: Scope; signal: AbortSignal }
 
 export const receiptSchema = z.strictObject({
   event: z.literal('BillboardSourceAI.createLead.success'),
@@ -243,6 +243,25 @@ function noticeConflicts(
   )
 }
 
+export async function checkEnrollmentEvidence(
+  db: PoolClient,
+  candidate: VerifiedCandidate,
+) {
+  const local = await readLocal(db, candidate.leadId)
+  if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
+  if (
+    candidate.decision === 'verifiedWeb' &&
+    noticeConflicts(local, {
+      assigneeId: candidate.initialAssignee,
+      assignmentEventId: candidate.assignmentEventId,
+      leadCreatedAt: new Date(candidate.createdAt),
+    })
+  )
+    return 'notice_conflict' as const
+  if (local.notice !== candidate.notice) return 'evidence_changed' as const
+  return null
+}
+
 async function verifyWeb(
   { db, scope, signal }: RunContext,
   candidate: Unverified,
@@ -251,6 +270,7 @@ async function verifyWeb(
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
     cutoff: new Date(scope.start),
+    expectedSourceIds: candidate.sourceIds,
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -265,20 +285,20 @@ async function verifyWeb(
     throw new HistoricalLeadError('source_mismatch')
   const web = result.status === 'eligible' ? result : result.verifiedLead
   if (!web) {
-    if (result.status !== 'pending' || !assignmentGaps.has(result.reason))
+    if (
+      result.status !== 'pending' ||
+      (result.reason !== 'evidence_changed' &&
+        !assignmentGaps.has(result.reason))
+    )
       throw new HistoricalLeadError('verification_incomplete')
     return { ...candidate, reason: result.reason }
   }
-  if (
-    web.leadCreatedAt.toISOString() !== candidate.createdAt ||
-    web.sourceIds.sort().join() !==
-      candidate.sourceIds.filter(isEligibleWebSource).sort().join()
-  )
+  if (web.leadCreatedAt.toISOString() !== candidate.createdAt)
     throw new HistoricalLeadError('identity_mismatch')
   const verified = {
     ...candidate,
     allSourceIds: candidate.sourceIds,
-    sourceIds: web.sourceIds,
+    sourceIds: web.sourceIds.sort(),
     initialAssignee: web.assigneeId,
     assignmentEventId: web.assignmentEventId,
   }

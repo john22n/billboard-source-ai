@@ -563,10 +563,15 @@ export function createAttachmentCapture(options: {
     const requested = new Set(listed)
     const linked = files.filter((f) => requested.has(f.id))
     if (
+      files.some(
+        (file) => requested.has(file.id) !== (file.links.parent.id === emailId),
+      )
+    )
+      throw new NutshellIdentityError('Attachment parent mismatch')
+    if (
       requested.size !== listed.length ||
       linked.length !== requested.size ||
-      new Set(linked.map((f) => f.id)).size !== linked.length ||
-      files.some((f) => requested.has(f.id) !== (f.links.parent.id === emailId))
+      new Set(linked.map((f) => f.id)).size !== linked.length
     )
       throw new CaptureFailure('quarantined')
     return {
@@ -764,6 +769,13 @@ export function createAttachmentCapture(options: {
           .update(leadCaptureRuns)
           .set({ manifest: [...manifest], pagesRetrieved })
           .where(eq(leadCaptureRuns.id, run.id))
+      async function saveListingFailure(error: unknown) {
+        try {
+          await save()
+        } finally {
+          await handleWorkerPause(error, mode)
+        }
+      }
       async function captureEmail(source: (typeof scope.emails)[number]) {
         const entry: ManifestEntry = {
           emailId: source.emailId,
@@ -804,8 +816,7 @@ export function createAttachmentCapture(options: {
           entry.state = 'listing_failed'
           entry.failure =
             captureFailureCode(error) ?? 'invalid_or_unavailable_response'
-          await save()
-          await handleWorkerPause(error, mode)
+          await saveListingFailure(error)
           return
         }
         pagesRetrieved++
@@ -819,9 +830,9 @@ export function createAttachmentCapture(options: {
           const listing = filesForEmail(detail, source.emailId)
           files = listing.linked
           entry.ignoredFileCount = listing.ignoredFileCount
-        } catch {
+        } catch (error) {
           entry.state = 'attachment_listing_failed'
-          await save()
+          await saveListingFailure(error)
           return
         }
         const observedAt = new Date()

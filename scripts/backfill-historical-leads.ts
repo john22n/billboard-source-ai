@@ -14,6 +14,7 @@ import {
 import { NutshellHttpError } from '../lib/nutshell'
 import {
   checkCooldown,
+  checkEnrollmentEvidence,
   classifyHistoricalLead,
   enumerateHistoricalLeads,
   historicalCandidates,
@@ -22,6 +23,7 @@ import {
   scopeSchema,
   verifiedReceipts,
   type Candidate,
+  type RunContext,
   type VerifiedCandidate,
 } from './historical-lead-candidates'
 import { retainedEvidence } from './historical-lead-evidence'
@@ -44,7 +46,6 @@ type Result = {
     | ReturnType<typeof failureReason>
     | 'reconciled_commit'
     | 'outside_scope'
-    | 'evidence_changed'
   status: 'enrolled' | 'changed' | 'failed'
 }
 type Audit = {
@@ -151,6 +152,7 @@ async function options(args: string[]) {
 }
 
 type Options = Awaited<ReturnType<typeof options>>
+type CommandContext = RunContext & Options
 function selected(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
   return manifest.candidates
     .filter(
@@ -173,10 +175,10 @@ async function checkDatabaseAccount(db: PoolClient, accountId: string) {
   if (other.rowCount) throw new HistoricalLeadError('database_account_mismatch')
 }
 
-async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
-  const { scope, receipts, receiptsDigest, path } = opts
+async function preview(context: CommandContext) {
+  const { db, scope, receipts, receiptsDigest, path } = context
   await checkDatabaseAccount(db, scope.accountId)
-  const decisions = await historicalCandidates({ db, scope, signal }, receipts)
+  const decisions = await historicalCandidates(context, receipts)
   const manifest: Manifest = {
     scope,
     runId: randomUUID(),
@@ -250,10 +252,9 @@ function trackingJob(candidate: VerifiedCandidate, runId: string) {
 }
 
 async function enroll(
-  db: PoolClient,
+  { db, signal }: RunContext,
   candidate: VerifiedCandidate,
   manifest: Manifest,
-  signal: AbortSignal,
 ) {
   const { key, eventId } = trackingJob(candidate, manifest.runId)
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
@@ -261,12 +262,11 @@ async function enroll(
     await db.query(`SET LOCAL lock_timeout='1s'`)
     await checkDatabaseAccount(db, manifest.scope.accountId)
     await checkCooldown(db)
-    const previous = await db.query(
-      'SELECT FROM tracking_candidates WHERE lead_id=$1',
-      [candidate.leadId],
-    )
-    if (previous.rowCount)
-      throw new HistoricalLeadError('concurrent_enrollment')
+    const changed = await checkEnrollmentEvidence(db, candidate)
+    if (changed) {
+      await db.query('ROLLBACK')
+      return changed
+    }
     signal.throwIfAborted()
     const saved =
       candidate.decision === 'verifiedCall'
@@ -298,6 +298,7 @@ async function enroll(
       throw new HistoricalLeadError('unexpected_queue_write')
     signal.throwIfAborted()
     await db.query('COMMIT')
+    return null
   } catch (error) {
     await db.query('ROLLBACK')
     throw error
@@ -432,15 +433,13 @@ function changeReason(
 }
 
 async function revalidate(
-  db: PoolClient,
-  opts: Options,
+  context: CommandContext,
   candidate: VerifiedCandidate,
-  signal: AbortSignal,
 ) {
   const fresh = await classifyHistoricalLead(
-    { db, scope: opts.scope, signal },
+    context,
     candidate.leadId,
-    opts.receipts.get(candidate.leadId),
+    context.receipts.get(candidate.leadId),
   )
   return changeReason(candidate, fresh)
 }
@@ -458,11 +457,10 @@ function recordFailure(audit: Audit, error: unknown, leadId?: number) {
 }
 
 async function preflight(
-  db: PoolClient,
-  opts: Options,
+  context: CommandContext,
   run: Awaited<ReturnType<typeof approvedRun>>,
-  signal: AbortSignal,
 ) {
+  const { db, signal, scope } = context
   const { manifest, audit, digest, path } = run
   let checkingLeadId: number | undefined
   try {
@@ -472,15 +470,11 @@ async function preflight(
       audit.approvedAt = new Date().toISOString()
       await replacePrivateFile(path, audit)
     }
-    await checkDatabaseAccount(db, opts.scope.accountId)
+    await checkDatabaseAccount(db, scope.accountId)
     const unfinished = await reconcile(db, manifest, audit, path)
     if (!unfinished.length) return []
     requireFreshPreview(manifest)
-    const ids = await enumerateHistoricalLeads({
-      db,
-      scope: opts.scope,
-      signal,
-    })
+    const ids = await enumerateHistoricalLeads(context)
     const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
     if (missing.length) {
       for (const { leadId } of missing)
@@ -492,7 +486,7 @@ async function preflight(
       if (!ids.has(candidate.leadId)) continue
       signal.throwIfAborted()
       checkingLeadId = candidate.leadId
-      const reason = await revalidate(db, opts, candidate, signal)
+      const reason = await revalidate(context, candidate)
       checkingLeadId = undefined
       if (reason) {
         recordResult(audit, candidate.leadId, 'changed', reason)
@@ -503,7 +497,7 @@ async function preflight(
   } catch (error) {
     recordFailure(audit, error, checkingLeadId)
     try {
-      await saveCooldown(db, opts, error)
+      await saveCooldown(db, context, error)
     } finally {
       await replacePrivateFile(path, audit)
     }
@@ -511,16 +505,17 @@ async function preflight(
   }
 }
 
-async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
-  const run = await approvedRun(opts)
+async function apply(context: CommandContext) {
+  const { db, signal } = context
+  const run = await approvedRun(context)
   const { audit, manifest, path, digest } = run
-  const ready = await preflight(db, opts, run, signal)
+  const ready = await preflight(context, run)
   for (const candidate of ready) {
     if (signal.aborted) break
     try {
-      const reason = await revalidate(db, opts, candidate, signal)
+      const changed = await revalidate(context, candidate)
       requireFreshPreview(manifest)
-      if (!reason) await enroll(db, candidate, manifest, signal)
+      const reason = changed ?? (await enroll(context, candidate, manifest))
       recordResult(
         audit,
         candidate.leadId,
@@ -529,7 +524,7 @@ async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
       )
     } catch (error) {
       recordFailure(audit, error, candidate.leadId)
-      await saveCooldown(db, opts, error)
+      await saveCooldown(db, context, error)
       break
     } finally {
       await replacePrivateFile(path, audit)
@@ -572,7 +567,7 @@ export async function backfillHistoricalLeads(
     await reserveAccount(db, opts)
     const { manifest, digest, results } = await (
       opts.approval !== undefined ? apply : preview
-    )(db, opts, signal)
+    )({ ...opts, db, signal })
     const { runId, candidates, sourceCount } = manifest
     const latest = new Map(results.map((result) => [result.leadId, result]))
     const batch = selected(manifest)
