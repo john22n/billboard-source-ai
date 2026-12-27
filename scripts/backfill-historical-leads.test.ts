@@ -597,7 +597,7 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   ).toEqual([{ kind: 'baseline' }])
 })
 
-test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
+async function previewVerifiedCall() {
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at,platform_created_at) VALUES
     (1,'2026-01-01',null),(2,'2026-01-01',null),(5,'2026-01-01','2026-01-01')`)
   syntheticCrm([1, 2, 5])
@@ -623,7 +623,23 @@ test('only independently evidenced platform creation can promote a cached call, 
     alreadyEnrolled: 1,
     verifiedWeb: 1,
   })
-  const result = await backfillHistoricalLeads(approvedArgs(digest, options))
+  return approvedArgs(digest, options)
+}
+
+test('holds a call if the reviewed cached creation time disappears', async () => {
+  const apply = await previewVerifiedCall()
+  await pool.query(
+    'UPDATE nutshell_leads SET nutshell_created_at=NULL WHERE nutshell_lead_id=1',
+  )
+  expect(await backfillHistoricalLeads(apply)).toMatchObject({
+    enrolledLeadIds: [],
+    report: { held: 1, reasons: { evidence_changed: 1 } },
+  })
+  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
+})
+
+test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
+  const result = await backfillHistoricalLeads(await previewVerifiedCall())
   expect(result.enrolledLeadIds).toEqual([1])
   expect(
     (
@@ -985,17 +1001,126 @@ test.each(['outcome', 'email'])(
   },
 )
 
+async function enrollWorkerPair() {
+  writeScope({ limit: 2 })
+  const { digest } = await backfillHistoricalLeads(args)
+  await backfillHistoricalLeads(approvedArgs(digest))
+  emailProvider(false)
+  return fetch
+}
+
+async function expectHistoricalPause(stage: string) {
+  const { processLeadTracking } = await import('../lib/lead-tracking')
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  const worker =
+    stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
+  expect(await worker()).toMatchObject({ failed: 1 })
+  syntheticCrm([1, 2])
+  expect(await processLeadTracking()).toMatchObject({
+    processed: 0,
+    pending: 2,
+  })
+  expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+  return { processLeadTracking, processEmailCaptureBatch }
+}
+
+test('stops the historical batch when the throttle deadline cannot be stored', async () => {
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  await enrollWorkerPair()
+  await pool.query(
+    'ALTER TABLE rate_limit_buckets ADD CONSTRAINT disposable_failure CHECK (false)',
+  )
+  try {
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
+    expect(await processEmailCaptureBatch()).toMatchObject({
+      processed: 1,
+      failed: 1,
+    })
+    expect(
+      (
+        await pool.query(
+          'SELECT FROM web_leads WHERE lead_id=2 AND email_capture IS NULL',
+        )
+      ).rowCount,
+    ).toBe(1)
+  } finally {
+    await pool.query(
+      'ALTER TABLE rate_limit_buckets DROP CONSTRAINT disposable_failure',
+    )
+  }
+})
+
+test('a throttled live PDF preserves later messages and pauses historical scans', async () => {
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  const provider = await enrollWorkerPair()
+  await pool.query(
+    `UPDATE web_leads SET email_capture_request_id='live' WHERE lead_id=1`,
+  )
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    if (input.endsWith('/files/10-files'))
+      return new Response(null, { status: 429 })
+    if (input.endsWith('/json'))
+      return Response.json({
+        result: [301, 303].map((id) => ({
+          id,
+          entityType: 'Emails',
+          leads: [1],
+        })),
+      })
+    return provider(input, init)
+  })
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    failed: 0,
+    partial: 1,
+    processed: 1,
+  })
+  expect(
+    (
+      await pool.query(
+        'SELECT email_id FROM lead_email_versions ORDER BY email_id',
+      )
+    ).rows,
+  ).toEqual([{ email_id: '301-emails' }, { email_id: '303-emails' }])
+  expect(
+    (
+      await pool.query(
+        `SELECT state FROM lead_document_attachments WHERE file_id='10-files'`,
+      )
+    ).rows,
+  ).toEqual([{ state: 'inaccessible' }])
+  expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+})
+
+test('retains two PDF versions for one attachment occurrence', async () => {
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = approvedArgs(digest)
+  await backfillHistoricalLeads(apply)
+  emailProvider(false)
+  await processEmailCapture(1)
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+    input.endsWith('/files/10-files')
+      ? new Response('%PDF-1.4\nrevised\n%%EOF', {
+          headers: { 'content-type': 'application/pdf' },
+        })
+      : provider(input, init),
+  )
+  await pool.query(
+    `UPDATE web_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"')`,
+  )
+  await processEmailCapture(1)
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    attachmentVersions: 2,
+    attachments: 1,
+    sourceVersions: 3,
+  })
+})
+
 test.each(['outcome', 'contact', 'email'])(
   'a mismatched historical %s identity pauses both workers before the next lead',
   async (stage) => {
-    const { processLeadTracking } = await import('../lib/lead-tracking')
-    const { processEmailCaptureBatch } =
-      await import('../lib/lead-email-capture')
-    writeScope({ limit: 2 })
-    const { digest } = await backfillHistoricalLeads(args)
-    await backfillHistoricalLeads(approvedArgs(digest))
-    emailProvider(false)
-    const provider = fetch
+    const provider = await enrollWorkerPair()
     vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
       const response = await provider(input, init)
       if (stage === 'outcome' && input.endsWith('/json')) {
@@ -1009,29 +1134,14 @@ test.each(['outcome', 'contact', 'email'])(
         })
       return response
     })
-    const worker =
-      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
-    expect(await worker()).toMatchObject({ failed: 1 })
-    syntheticCrm([1, 2])
-    expect(await processLeadTracking()).toMatchObject({
-      processed: 0,
-      pending: 2,
-    })
-    expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+    await expectHistoricalPause(stage)
   },
 )
 
 test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
   'a throttled %s request pauses both historical workers across batches',
   async (stage) => {
-    const { processLeadTracking } = await import('../lib/lead-tracking')
-    const { processEmailCaptureBatch } =
-      await import('../lib/lead-email-capture')
-    writeScope({ limit: 2 })
-    const { digest } = await backfillHistoricalLeads(args)
-    await backfillHistoricalLeads(approvedArgs(digest))
-    emailProvider(false)
-    const provider = fetch
+    const provider = await enrollWorkerPair()
     const before = Date.now()
     vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
       const request = input.endsWith('/json')
@@ -1050,15 +1160,8 @@ test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
         })
       return provider(input, init)
     })
-    const worker =
-      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
-    expect(await worker()).toMatchObject({ failed: 1 })
-    syntheticCrm([1, 2])
-    expect(await processLeadTracking()).toMatchObject({
-      processed: 0,
-      pending: 2,
-    })
-    expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+    const { processLeadTracking, processEmailCaptureBatch } =
+      await expectHistoricalPause(stage)
     await expect(
       backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.new`]),
     ).rejects.toThrow('api_cooldown')
