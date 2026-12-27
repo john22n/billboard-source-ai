@@ -496,7 +496,7 @@ it('caps older traversal at five pages even when every page makes progress', asy
       apiKey: 'key',
       fetcher,
     }),
-  ).toMatchObject({ status: 'pending', reason: 'creation_anchor_missing' })
+  ).toMatchObject({ status: 'pending', reason: 'history_incomplete' })
   expect(fetcher).toHaveBeenCalledTimes(6)
 })
 

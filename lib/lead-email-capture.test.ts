@@ -1413,6 +1413,14 @@ test('cron prioritizes live scans over historical enrollment and continues past 
   expect(seen.at(-1)).toBe('901')
   expect(seen.sort()).toEqual(['901', '902', '903'])
   expect(await response.json()).toMatchObject({ processed: 3, failed: 1 })
+  seen.length = 0
+  await pool.query(`UPDATE nutshell_leads SET email_capture = email_capture ||
+      '{"state":"partial","paginationComplete":false,"nextAttemptAt":"2020-01-01T00:00:00Z","scan":{"version":2,"nextPage":2,"pending":[],"paginationComplete":false,"hasGaps":false}}'
+      WHERE nutshell_lead_id = 901;
+    UPDATE nutshell_leads SET email_capture = email_capture || '{"nextAttemptAt":"2020-01-02T00:00:00Z"}' WHERE nutshell_lead_id = 903`)
+  const { processEmailCaptureBatch } = await import(workerEntry)
+  await processEmailCaptureBatch()
+  expect(seen).toEqual(['903', '901'])
 })
 
 test('backs off on upstream failure and refuses mismatched Nutshell account', async () => {
