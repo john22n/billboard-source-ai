@@ -505,10 +505,11 @@ function counts(candidates: Candidate[], latest: Map<number, Result>) {
     newlyEnrolled: 0,
     failed: 0,
   }
-  const reasons: Record<string, number> = {}
+  const reasons: Partial<Record<Result['reason'], number>> = {}
   for (const c of candidates) {
-    const status = latest.get(c.leadId)?.status
-    const reason = status ?? c.reason
+    const result = latest.get(c.leadId)
+    const status = result?.status
+    const reason = result?.reason ?? c.reason
     reasons[reason] = (reasons[reason] ?? 0) + 1
     if (status === 'enrolled') totals.newlyEnrolled++
     else if (status === 'changed') totals.held++

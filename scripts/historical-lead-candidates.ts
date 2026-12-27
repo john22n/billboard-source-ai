@@ -94,6 +94,8 @@ export class HistoricalLeadError extends Error {
   constructor(
     readonly reason:
       | 'api_cooldown'
+      | 'inventory_count_mismatch'
+      | 'receipt_conflict'
       | 'database_account_mismatch'
       | 'incomplete_enumeration'
       | 'page_mismatch'
@@ -148,7 +150,7 @@ async function cachedInventory(db: PoolClient, scope: Scope) {
     scope.expectedSourceCount !== undefined &&
     ids.size !== scope.expectedSourceCount
   )
-    throw new Error('inventory_count_mismatch')
+    throw new HistoricalLeadError('inventory_count_mismatch')
   return ids
 }
 
@@ -393,7 +395,7 @@ export function verifiedReceipts(scope: Scope, receipts: Receipt[]) {
     new Set(receipts.map((r) => r.eventId)).size !== receipts.length ||
     receipts.some((r) => r.accountId !== scope.accountId)
   )
-    throw new Error('receipt_conflict')
+    throw new HistoricalLeadError('receipt_conflict')
   return proof
 }
 
