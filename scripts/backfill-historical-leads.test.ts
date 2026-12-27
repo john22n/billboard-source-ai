@@ -435,7 +435,11 @@ test('holds a lead reassigned while preflighting another candidate without promo
     JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results[0],
   ).toMatchObject({ leadId: 1, status: 'changed', reason: 'outside_scope' })
   syntheticCrm([1, 2, 5])
-  expect((await backfillHistoricalLeads(apply)).report.held).toBe(1)
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    held: 1,
+    reasons: { outside_scope: 1, initial_assignment: 2 },
+    channels: { web: { reasons: { outside_scope: 1, initial_assignment: 2 } } },
+  })
   expect(
     (await pool.query('SELECT lead_id FROM tracking_candidates')).rows,
   ).toEqual([{ lead_id: 2 }])
@@ -582,6 +586,7 @@ test('resumes after a failed queue write without undoing the committed lead or t
     expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
       newlyEnrolled: 1,
       failed: 1,
+      reasons: { constraint_violation: 1 },
     })
     const audit = readFileSync(`${manifest}.audit`, 'utf8')
     expect(JSON.parse(audit).results[1]).toMatchObject({
@@ -675,6 +680,8 @@ function emailProvider(throttled = true) {
       url.endsWith('/json') &&
       JSON.parse(String(init.body)).method === 'findTimeline'
     ) {
+      if (Number(JSON.parse(String(init.body)).params.query.id) !== 1)
+        return provider(input, init)
       if (throttled) {
         throttled = false
         return new Response(null, { status: 429 })
@@ -734,7 +741,15 @@ function emailProvider(throttled = true) {
 
 test('reconciles a cancellation between commit and audit while live work competes', async () => {
   const { processLeadTracking } = await import('../lib/lead-tracking')
-  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at) VALUES (99,'2025-01-01');
+    INSERT INTO lead_records(nutshell_lead_id,account_id) VALUES (99,'synthetic')`)
+  const control = async () =>
+    (
+      await pool.query(`SELECT row_to_json(l) AS cached, row_to_json(r) AS evidence
+    FROM nutshell_leads l JOIN lead_records r USING(nutshell_lead_id) WHERE nutshell_lead_id=99`)
+    ).rows
+  const before = await control()
   writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
@@ -758,6 +773,7 @@ test('reconciles a cancellation between commit and audit while live work compete
     interrupted.mockRestore()
   }
   expect(controller.signal.aborted).toBe(true)
+  expect(await control()).toEqual(before)
   expect(JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results).toEqual(
     [],
   )
@@ -768,9 +784,21 @@ test('reconciles a cancellation between commit and audit while live work compete
     INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
   expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
   emailProvider(false)
-  await processEmailCapture(1)
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    processed: 2,
+    failed: 0,
+  })
+  const live = async () =>
+    (await pool.query('SELECT * FROM nutshell_leads WHERE nutshell_lead_id=5'))
+      .rows
+  const processedLive = await live()
+  expect(processedLive).toMatchObject([
+    { email_capture: { paginationComplete: true } },
+  ])
   for (let pass = 0; pass < 2; pass++) {
     const result = await backfillHistoricalLeads(apply)
+    expect(await control()).toEqual(before)
+    expect(await live()).toEqual(processedLive)
     expect(result.enrolledLeadIds).toEqual([1, 2])
     expect(result.report).toMatchObject({
       sourceVersions: 1,
