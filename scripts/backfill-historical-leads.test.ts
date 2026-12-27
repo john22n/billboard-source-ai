@@ -141,28 +141,29 @@ function syntheticCrm(
     }
     const lead =
       url.searchParams.get('entity_id') ?? url.pathname.split('/').at(-1)
+    const eventBase = Number.parseInt(String(lead), 10) * 10
     if (url.pathname === '/rest/events')
       return Response.json({
         meta,
         events: [
           {
-            id: '10-events',
+            id: `${eventBase}-events`,
             createdTime: created,
             payloadType: 'leads',
             action: 'create',
             links: { payloads: [lead] },
           },
           {
-            id: '11-events',
+            id: `${eventBase + 1}-events`,
             createdTime: created,
             payloadType: 'assignments',
             action: 'create',
-            links: { payloads: ['12-assignments'] },
+            links: { payloads: [`${eventBase + 2}-assignments`] },
           },
         ],
         payloads: [
           {
-            id: '12-assignments',
+            id: `${eventBase + 2}-assignments`,
             type: 'assignments',
             links: {
               assignmentEntity: lead,
@@ -521,12 +522,58 @@ test('holds a lead reassigned while preflighting another candidate without promo
   ).toEqual([{ lead_id: 2 }])
 })
 
+test.each(['preview', 'apply'])(
+  'rejects a shared assignment event during %s before enrollment',
+  async (phase) => {
+    writeScope({ limit: 2 })
+    const command =
+      phase === 'apply'
+        ? approvedArgs((await backfillHistoricalLeads(args)).digest)
+        : args
+    const provider = fetch
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const response = await provider(input, init)
+      if (new URL(input).searchParams.get('entity_id') !== '2-leads')
+        return response
+      const history = await response.json()
+      history.events[1].id = '11-events'
+      return Response.json(history)
+    })
+    await expect(backfillHistoricalLeads(command)).rejects.toThrow(
+      'identity_mismatch',
+    )
+    expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
+      0,
+    )
+  },
+)
+
+test('repeated reconciliation failures name the affected lead without replacing its committed result', async () => {
+  const apply = approvedArgs((await backfillHistoricalLeads(args)).digest)
+  await backfillHistoricalLeads(apply)
+  await pool.query('DELETE FROM lead_tracking_inbox WHERE lead_id=1')
+  for (let pass = 0; pass < 2; pass++) {
+    await expect(backfillHistoricalLeads(apply)).rejects.toThrow(
+      'committed_job_missing',
+    )
+    const audit = JSON.parse(readFileSync(`${manifest}.audit`, 'utf8'))
+    expect(audit.failures.at(-1)).toMatchObject({
+      leadId: 1,
+      reason: 'committed_job_missing',
+    })
+    expect(audit.results.at(-1)).toMatchObject({
+      leadId: 1,
+      status: 'enrolled',
+    })
+  }
+})
+
 test('apply and replay preserve matching active and cleared notices and an enrolled control', async () => {
   syntheticCrm([1, 2, 5])
   writeScope({ limit: 2 })
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at,cleared_at)
     VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01',null),
-           ('2-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01',now());
+           ('2-leads','13-users','rep@example.test','21-events','Private','https://example.test','2026-01-01',now());
     INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,email_capture) VALUES (5,'2026-01-01','{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z"}');
     INSERT INTO lead_records(nutshell_lead_id,account_id) VALUES (5,'synthetic')`)
   const controls = async () =>
@@ -598,6 +645,16 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   expect(
     (await pool.query('SELECT kind FROM lead_tracking_history')).rows,
   ).toEqual([{ kind: 'baseline' }])
+  await pool.query(
+    `UPDATE web_leads SET email_capture_request_id='refresh' WHERE lead_id=1`,
+  )
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 500 }))
+  await expect(processEmailCapture(1)).rejects.toThrow()
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    scanned: 1,
+    pending: 0,
+    captureGaps: 1,
+  })
 })
 
 async function previewVerifiedCall() {
@@ -641,40 +698,46 @@ test('holds a call if the reviewed cached creation time disappears', async () =>
   expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
 })
 
-test('a cached timestamp lost at transaction entry stays held after restoration', async () => {
-  const apply = await previewVerifiedCall()
-  pool.once('acquire', (client) => {
-    const query = client.query
-    client.query = new Proxy(query, {
-      apply(target, receiver, params) {
-        if (params[0] === 'BEGIN ISOLATION LEVEL SERIALIZABLE') {
-          client.query = query
-          return client
-            .query(
-              'UPDATE nutshell_leads SET nutshell_created_at=NULL WHERE nutshell_lead_id=1',
-            )
-            .then(() => Reflect.apply(target, receiver, params))
-        }
-        return Reflect.apply(target, receiver, params)
-      },
+test.each([null, '2026-01-01 00:00:00.000001'])(
+  'a cached timestamp changed to %s at transaction entry stays held after restoration',
+  async (timestamp) => {
+    const apply = await previewVerifiedCall()
+    pool.once('acquire', (client) => {
+      const query = client.query
+      client.query = new Proxy(query, {
+        apply(target, receiver, params) {
+          if (params[0] === 'BEGIN ISOLATION LEVEL SERIALIZABLE') {
+            client.query = query
+            return client
+              .query(
+                'UPDATE nutshell_leads SET nutshell_created_at=$1 WHERE nutshell_lead_id=1',
+                [timestamp],
+              )
+              .then(() => Reflect.apply(target, receiver, params))
+          }
+          return Reflect.apply(target, receiver, params)
+        },
+      })
     })
-  })
-  const held = {
-    enrolledLeadIds: [],
-    report: {
-      held: 1,
-      failed: 0,
-      unfinished: 0,
-      reasons: { evidence_changed: 1 },
-    },
-  }
-  expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
-  await pool.query(
-    "UPDATE nutshell_leads SET nutshell_created_at='2026-01-01' WHERE nutshell_lead_id=1",
-  )
-  expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
-  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
-})
+    const held = {
+      enrolledLeadIds: [],
+      report: {
+        held: 1,
+        failed: 0,
+        unfinished: 0,
+        reasons: { evidence_changed: 1 },
+      },
+    }
+    expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+    await pool.query(
+      "UPDATE nutshell_leads SET nutshell_created_at='2026-01-01' WHERE nutshell_lead_id=1",
+    )
+    expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+    expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(
+      0,
+    )
+  },
+)
 
 test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
   const result = await backfillHistoricalLeads(await previewVerifiedCall())
@@ -895,9 +958,9 @@ test('reconciles a cancellation between commit and audit while live work compete
   const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (99,'2026-01-01');
     INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
-    VALUES (98,'2026-01-01','control','{35}','13-users','11-events');
+    VALUES (98,'2026-01-01','control','{35}','13-users','981-events');
     INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
-    VALUES ('98-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01')`)
+    VALUES ('98-leads','13-users','rep@example.test','981-events','Private','https://example.test','2026-01-01')`)
   syntheticCrm([1, 2, 98, 99])
   emailProvider(false)
   expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
@@ -1119,6 +1182,43 @@ test('stops the historical batch when the throttle deadline cannot be stored', a
       'ALTER TABLE rate_limit_buckets DROP CONSTRAINT disposable_failure',
     )
   }
+})
+
+test('a fresh webhook takes priority even when its batch pauses after selection', async () => {
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  const provider = await enrollWorkerPair()
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    if (input.endsWith('/1-leads')) {
+      await pool.query(
+        `UPDATE web_leads SET email_capture_request_id='fresh' WHERE lead_id=2`,
+      )
+      return new Response(null, { status: 429 })
+    }
+    return provider(input, init)
+  })
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    processed: 2,
+    failed: 1,
+  })
+  expect(
+    (await pool.query('SELECT email_id FROM lead_email_versions')).rows,
+  ).toEqual([{ email_id: '302-emails' }])
+})
+
+test('live timeline scans skip untyped rows and retain the next valid email', async () => {
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  const provider = await enrollWorkerPair()
+  await pool.query(
+    `UPDATE web_leads SET email_capture_request_id='live' WHERE lead_id=2`,
+  )
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    if (input.endsWith('/json'))
+      return Response.json({
+        result: [{}, { id: 302, entityType: 'Emails', leads: [2] }],
+      })
+    return provider(input, init)
+  })
+  expect(await processEmailCapture(2)).toMatchObject({ capturedEmails: 1 })
 })
 
 test('a throttled live PDF preserves later messages and pauses historical scans', async () => {
