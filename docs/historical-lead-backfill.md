@@ -1,0 +1,41 @@
+# Historical lead backfill
+
+Start with one privately designated Sales Rep. Shipping the command does not authorize a production run. Keep scope files, receipts, manifests, approvals and audit records in a restricted location outside the checkout. Do not put identities, dates, counts or customer data in a public issue or pull request.
+
+## Before preview
+
+1. Verify the target database and environment independently. Confirm the configured Nutshell instance, integration account access to the entire window, and the pilot's current CRM **user ID** in Nutshell. The integration login, local notification recipient, creator and initial assignee are not substitutes for current ownership.
+2. Select already tracked controls in both channels. Record their evidence versions, baseline, checkpoint and notice state privately. Record outstanding live jobs and provider cooldowns. Check the [tracking and capture prerequisites](lead-outcome-tracking.md) before authorizing any writes.
+3. Use a single UTC creation window with an inclusive start and exclusive end. Limit each approval to at most 25 leads. Inventory older cached records separately by date and presence of a creator. Neither group qualifies for call enrollment without independent proof of a successful platform creation for the same account, lead and time.
+
+## Preview and approve one batch
+
+Use the application's PostgreSQL or Cloud SQL connection, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_API_KEY` and `NUTSHELL_CAPTURE_ACCOUNT_ID`. Set `HISTORICAL_LEADS_ENVIRONMENT` independently of the scope. Use a private directory (mode 0700) on durable storage and files readable only by the operator (0600). Retain the manifest and its `.audit` file together across restarts.
+
+Prepare `$SCOPE` as a JSON object with `environment`, `accountId`, `operator`, `assigneeId` (`Users:` followed by the numeric CRM user ID), `start` and `end` (UTC timestamps ending in Z), and `limit` (1–25). Set `expectedSourceCount` to the independently verified distinct lead count for the same Nutshell creation filter **before** rep selection, including any end-boundary rows the source returns. This is required if Nutshell omits the total. Narrow windows above 10,000 records. For inventory only, set `inventory` to `withCreator` or `withoutCreator` and use the corresponding local inventory count instead.
+
+For cached calls, add `--receipts "$RECEIPTS"` to both commands. Supply a JSON array of independently verified creation receipts with `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Pin the reviewed file's SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. The digest identifies the file, it does not prove the source. Never manufacture a receipt from cache fields or a CRM label.
+
+Choose a new `$MANIFEST` path for every preview. Review counts, reasons, controls and the first `limit` verified candidates in manifest order. The command does not replace candidates that change after preview.
+
+```sh
+pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST"
+```
+
+Only after explicit approval of that exact digest and target, set `$APPROVED_DIGEST` from the approval record. Never pipe preview output into apply. Inventory cannot be applied.
+
+```sh
+pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST" --apply --approve "$APPROVED_DIGEST"
+```
+
+Interrupt with Ctrl+C. Reuse the same files and approval to reconcile committed jobs and resume unfinished items within 24 hours of preview. After expiry, preview unfinished work again and obtain fresh approval. After completion the same invocation reports retained results without enrolling more leads.
+
+## Reconcile before expanding
+
+The command queues work. Allow the existing workers to process it on their normal schedule. Live outcome jobs and webhook email requests take priority. Do not run a global cron to accelerate a pilot. A pending job is not a tracked lead, and a completed scan does not imply that every attachment was captured.
+
+Compare the restricted results to the approved manifest and the controls. Check `scripts/lead-trace-completeness.sql` for incomplete scans and gaps, and `scripts/lead-insights.sql` for original creation times, baseline dates and conversions. These reports cover the whole window, so isolate the approved IDs privately before attributing changes to a run. A first observation already showing Won and Complete is a baseline. A late observation cannot establish an earlier transition. Missing evidence does not establish no contact or a loss.
+
+Stop on an unexpected write, identity conflict, incomplete enumeration or throttling. Preserve committed work and valid evidence. Investigate any change to notifications, controls or unrelated leads against concurrent live activity. Correct mistaken enrollment only through a separate reviewed operation. Never delete history to undo a batch.
+
+Before expanding, reconcile every approved lead to one result. Require a retained baseline and a completed scan for each new enrollment or document the specific exception. Review disputed associations, unsupported files and missing bodies separately. Require no unexplained failures, duplicates, notice changes or out-of-scope writes, and verify unchanged replay adds nothing. Obtain separate approval to expand, then a fresh preview and approval per rep and batch. Revisit held web leads only with verifiable first-assignment evidence and a newly approved scope.
