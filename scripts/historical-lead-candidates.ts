@@ -80,6 +80,29 @@ export type VerifiedCandidate = LeadEvidence &
   )
 export type Candidate = Unverified | VerifiedCandidate
 
+export class HistoricalLeadError extends Error {
+  constructor(
+    readonly reason:
+      | 'api_cooldown'
+      | 'database_account_mismatch'
+      | 'incomplete_enumeration'
+      | 'page_mismatch'
+      | 'page_limit'
+      | 'committed_identity_mismatch'
+      | 'committed_job_missing'
+      | 'unexpected_commit'
+      | 'approval_expired'
+      | 'identity_mismatch'
+      | 'source_mismatch'
+      | 'verification_incomplete'
+      | 'concurrent_enrollment'
+      | 'unexpected_enrollment'
+      | 'unexpected_queue_write',
+  ) {
+    super(reason)
+  }
+}
+
 export async function checkCooldown(db: PoolClient) {
   if (
     (
@@ -88,7 +111,7 @@ export async function checkCooldown(db: PoolClient) {
       )
     ).rowCount
   )
-    throw new Error('api_cooldown')
+    throw new HistoricalLeadError('api_cooldown')
 }
 
 function credentials() {
@@ -140,7 +163,8 @@ async function sourcePage(
   })
   if (!response.ok) throw new NutshellHttpError(response)
   const { meta, leads } = pageSchema.parse(await response.json())
-  if (meta.instanceId !== scope.accountId) throw new Error('source_mismatch')
+  if (meta.instanceId !== scope.accountId)
+    throw new HistoricalLeadError('source_mismatch')
   return { meta, leads }
 }
 
@@ -149,7 +173,7 @@ function reconcileTotal(
   reported: number | undefined,
 ) {
   if (expected !== undefined && reported !== undefined && expected !== reported)
-    throw new Error('source_mismatch')
+    throw new HistoricalLeadError('source_mismatch')
   return total.parse(expected ?? reported)
 }
 
@@ -166,13 +190,14 @@ export async function enumerateHistoricalLeads(
     const before = ids.size
     for (const lead of leads) ids.add(id.parse(parseNumericLeadId(lead.id)))
     if (leads.length < 100) {
-      if (ids.size !== expected) throw new Error('incomplete_enumeration')
+      if (ids.size !== expected)
+        throw new HistoricalLeadError('incomplete_enumeration')
       return ids
     }
     if (ids.size === before || ids.size > expected)
-      throw new Error('page_mismatch')
+      throw new HistoricalLeadError('page_mismatch')
   }
-  throw new Error('page_limit')
+  throw new HistoricalLeadError('page_limit')
 }
 
 type LocalEvidence = {
@@ -229,15 +254,16 @@ async function verifyWeb(
       const response = await fetch(input, init)
       if (!response.ok) throw new NutshellHttpError(response)
       if ((await response.clone().json()).meta?.instanceId !== scope.accountId)
-        throw new Error('source_mismatch')
+        throw new HistoricalLeadError('source_mismatch')
       return response
     },
   })
-  if (result.status === 'excluded') throw new Error('source_mismatch')
+  if (result.status === 'excluded')
+    throw new HistoricalLeadError('source_mismatch')
   const web = result.status === 'eligible' ? result : result.verifiedLead
   if (!web) {
     if (result.status !== 'pending' || !assignmentGaps.has(result.reason))
-      throw new Error('verification_incomplete')
+      throw new HistoricalLeadError('verification_incomplete')
     return { ...candidate, reason: result.reason }
   }
   if (
@@ -245,7 +271,7 @@ async function verifyWeb(
     web.sourceIds.sort().join() !==
       candidate.sourceIds.filter(isEligibleWebSource).sort().join()
   )
-    throw new Error('identity_mismatch')
+    throw new HistoricalLeadError('identity_mismatch')
   const verified = {
     ...candidate,
     sourceIds: web.sourceIds,
@@ -276,7 +302,8 @@ async function scopedLead(
     signal,
   )
   const lead = rpcLead.parse(response.result)
-  if (response.error || lead.id !== leadId) throw new Error('identity_mismatch')
+  if (response.error || lead.id !== leadId)
+    throw new HistoricalLeadError('identity_mismatch')
   const created = new Date(lead.createdTime)
   if (
     `${lead.assignee?.entityType}:${lead.assignee?.id}` !== scope.assigneeId ||

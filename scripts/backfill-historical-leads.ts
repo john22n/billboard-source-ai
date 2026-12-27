@@ -14,6 +14,7 @@ import {
   classifyHistoricalLead,
   enumerateHistoricalLeads,
   historicalCandidates,
+  HistoricalLeadError,
   receiptSchema,
   scopeSchema,
   verifiedReceipts,
@@ -99,12 +100,16 @@ async function options(args: string[]) {
     throw new Error('invalid_options')
   const scope = await readScope(values.scope, Boolean(values.apply))
   const path = resolve(values.manifest)
-  const dir = await lstat(dirname(path))
-  if (!dir.isDirectory() || dir.mode & 0o077)
-    throw new Error('restricted_directory_required')
+  const state = z.string().min(1).parse(process.env.HISTORICAL_LEADS_STATE_DIR)
+  for (const directory of [dirname(path), state]) {
+    const dir = await lstat(directory)
+    if (!dir.isDirectory() || dir.mode & 0o077)
+      throw new Error('restricted_directory_required')
+  }
   const { receipts, receiptsDigest } = await readReceipts(values.receipts)
   return {
     path,
+    cooldownPath: resolve(state, `${digestOf(scope.accountId)}.cooldown`),
     scope,
     receipts: verifiedReceipts(scope, receipts),
     receiptsDigest,
@@ -126,7 +131,7 @@ async function checkDatabaseAccount(db: PoolClient, accountId: string) {
     'SELECT FROM lead_records WHERE account_id <> $1 LIMIT 1',
     [accountId],
   )
-  if (other.rowCount) throw new Error('database_account_mismatch')
+  if (other.rowCount) throw new HistoricalLeadError('database_account_mismatch')
 }
 
 async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
@@ -161,10 +166,32 @@ async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
   return { manifest, digest, results: [] as Result[] }
 }
 
-async function saveAudit(path: string, audit: Audit) {
+async function replacePrivateFile(path: string, value: Audit | string) {
   const temp = `${path}.${randomUUID()}`
-  await writeFile(temp, JSON.stringify(audit), privateWrite)
+  await writeFile(temp, JSON.stringify(value), privateWrite)
   await rename(temp, path)
+}
+
+async function reserveAccount(db: PoolClient, opts: Options) {
+  const locked = await db.query(
+    `SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS locked`,
+    [`historical-leads:${opts.scope.accountId}`],
+  )
+  if (!locked.rows[0].locked) throw new Error('run_busy')
+  try {
+    const retryAt = JSON.parse(await restrictedFile(opts.cooldownPath))
+    const deadline = Date.parse(retryAt)
+    if (!Number.isFinite(deadline) || deadline > Date.now())
+      throw new HistoricalLeadError('api_cooldown')
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT'))
+      throw error
+  }
+}
+
+async function saveCooldown(opts: Options, error: unknown) {
+  if (error instanceof NutshellHttpError && error.retryAt)
+    await replacePrivateFile(opts.cooldownPath, error.retryAt)
 }
 
 function trackingJob(c: VerifiedCandidate, runId: string) {
@@ -190,7 +217,8 @@ async function enroll(
       'SELECT FROM tracking_candidates WHERE lead_id=$1',
       [c.leadId],
     )
-    if (previous.rowCount) throw new Error('concurrent_enrollment')
+    if (previous.rowCount)
+      throw new HistoricalLeadError('concurrent_enrollment')
     signal.throwIfAborted()
     const saved =
       c.decision === 'verifiedCall'
@@ -211,12 +239,14 @@ async function enroll(
               c.assignmentEventId,
             ],
           )
-    if (saved.rowCount !== 1) throw new Error('unexpected_enrollment')
+    if (saved.rowCount !== 1)
+      throw new HistoricalLeadError('unexpected_enrollment')
     const job = await db.query(
       `INSERT INTO lead_tracking_inbox(key,lead_id,event_id) VALUES($1,$2,$3)`,
       [key, c.leadId, eventId],
     )
-    if (job.rowCount !== 1) throw new Error('unexpected_queue_write')
+    if (job.rowCount !== 1)
+      throw new HistoricalLeadError('unexpected_queue_write')
     signal.throwIfAborted()
     await db.query('COMMIT')
   } catch (error) {
@@ -241,7 +271,7 @@ async function committed(db: PoolClient, c: VerifiedCandidate, runId: string) {
     job.created_at.toISOString() !== c.createdAt ||
     job.event_id !== eventId
   )
-    throw new Error('committed_identity_mismatch')
+    throw new HistoricalLeadError('committed_identity_mismatch')
   return true
 }
 
@@ -256,7 +286,8 @@ async function reconcile(
   for (const c of selected(m)) {
     const status = audit.results.findLast((r) => r.leadId === c.leadId)?.status
     if (await committed(db, c, m.runId)) {
-      if (status === 'changed') throw new Error('unexpected_commit')
+      if (status === 'changed')
+        throw new HistoricalLeadError('unexpected_commit')
       if (status !== 'enrolled')
         audit.results.push({
           leadId: c.leadId,
@@ -264,10 +295,11 @@ async function reconcile(
           reason: 'reconciled_commit',
           at: new Date().toISOString(),
         })
-    } else if (status === 'enrolled') throw new Error('committed_job_missing')
+    } else if (status === 'enrolled')
+      throw new HistoricalLeadError('committed_job_missing')
     else if (status !== 'changed') unfinished.push(c)
   }
-  if (prior !== audit.results.length) await saveAudit(path, audit)
+  if (prior !== audit.results.length) await replacePrivateFile(path, audit)
   return unfinished
 }
 
@@ -289,14 +321,9 @@ async function approvedManifest(opts: Options) {
   return { manifest, digest }
 }
 
-async function approvedRun(db: PoolClient, opts: Options) {
+async function approvedRun(opts: Options) {
   const { manifest, digest } = await approvedManifest(opts)
   const { runId, scope } = manifest
-  const locked = await db.query(
-    `SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS locked`,
-    [runId],
-  )
-  if (!locked.rows[0].locked) throw new Error('run_busy')
   const path = `${opts.path}.audit`
   const audit: Audit = JSON.parse(await restrictedFile(path))
   if (
@@ -308,14 +335,14 @@ async function approvedRun(db: PoolClient, opts: Options) {
   audit.failures ??= []
   const retryAt = audit.failures.at(-1)?.retryAt
   if (retryAt && Date.parse(retryAt) > Date.now())
-    throw new Error('api_cooldown')
+    throw new HistoricalLeadError('api_cooldown')
   return { audit, manifest, path, digest }
 }
 
 function requireFreshPreview(manifest: Manifest) {
   const age = Date.now() - Date.parse(manifest.previewedAt)
   if (!Number.isFinite(age) || age < 0 || age > 86400000)
-    throw new Error('approval_expired')
+    throw new HistoricalLeadError('approval_expired')
 }
 
 function databaseFailure(code = '') {
@@ -333,24 +360,8 @@ function failureReason(error: unknown) {
   if (error instanceof NutshellHttpError)
     return error.status === 429 ? 'provider_throttled' : 'provider_unavailable'
   if (error instanceof z.ZodError) return 'invalid_source_data'
-  return [
-    'api_cooldown',
-    'database_account_mismatch',
-    'incomplete_enumeration',
-    'page_mismatch',
-    'page_limit',
-    'committed_identity_mismatch',
-    'committed_job_missing',
-    'unexpected_commit',
-    'approval_expired',
-    'identity_mismatch',
-    'source_mismatch',
-    'verification_incomplete',
-    'concurrent_enrollment',
-    'unexpected_enrollment',
-    'unexpected_queue_write',
-  ].includes(error.message)
-    ? error.message
+  return error instanceof HistoricalLeadError
+    ? error.reason
     : 'operation_failed'
 }
 
@@ -402,19 +413,29 @@ async function preflight(
       requireFreshPreview(manifest)
       audit.approval = digest
       audit.approvedAt = new Date().toISOString()
-      await saveAudit(path, audit)
+      await replacePrivateFile(path, audit)
     }
     await checkDatabaseAccount(db, opts.scope.accountId)
     const unfinished = await reconcile(db, manifest, audit, path)
     if (!unfinished.length) return []
     requireFreshPreview(manifest)
     const ids = await enumerateHistoricalLeads(db, opts.scope, signal)
+    const missing = unfinished.filter((c) => !ids.has(c.leadId))
+    if (missing.length) {
+      for (const { leadId } of missing)
+        audit.results.push({
+          leadId,
+          status: 'changed',
+          reason: 'outside_scope',
+          at: new Date().toISOString(),
+        })
+      await replacePrivateFile(path, audit)
+    }
     const ready: VerifiedCandidate[] = []
     for (const c of unfinished) {
+      if (!ids.has(c.leadId)) continue
       signal.throwIfAborted()
-      const reason = ids.has(c.leadId)
-        ? await revalidate(db, opts, c, signal)
-        : 'outside_scope'
+      const reason = await revalidate(db, opts, c, signal)
       if (reason) {
         audit.results.push({
           leadId: c.leadId,
@@ -422,19 +443,19 @@ async function preflight(
           reason,
           at: new Date().toISOString(),
         })
-        await saveAudit(path, audit)
+        await replacePrivateFile(path, audit)
       } else ready.push(c)
     }
     return ready
   } catch (error) {
     recordFailure(audit, error)
-    await saveAudit(path, audit)
+    await replacePrivateFile(path, audit)
     throw error
   }
 }
 
 async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
-  const run = await approvedRun(db, opts)
+  const run = await approvedRun(opts)
   const { audit, manifest, path, digest } = run
   const ready = await preflight(db, opts, run, signal)
   for (const c of ready) {
@@ -455,9 +476,10 @@ async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
         status: 'failed',
         ...recordFailure(audit, error),
       })
+      await saveCooldown(opts, error)
       break
     } finally {
-      await saveAudit(path, audit)
+      await replacePrivateFile(path, audit)
     }
   }
   return { manifest, digest, results: audit.results }
@@ -537,6 +559,7 @@ export async function backfillHistoricalLeads(
   const opts = await options(args)
   const db = await (await getPgPool()).connect()
   try {
+    await reserveAccount(db, opts)
     const { manifest, digest, results } = await (
       opts.approval !== undefined ? apply : preview
     )(db, opts, signal)
@@ -569,6 +592,9 @@ export async function backfillHistoricalLeads(
       unfinished: batch.filter((c) => !latest.has(c.leadId)).length,
     }
     return { runId, digest, enrolledLeadIds, report }
+  } catch (error) {
+    await saveCooldown(opts, error)
+    throw error
   } finally {
     db.release(true)
   }

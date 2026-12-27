@@ -12,6 +12,8 @@ Start with one privately designated Sales Rep. Shipping the command does not aut
 
 Use the application's PostgreSQL or Cloud SQL connection, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_API_KEY` and `NUTSHELL_CAPTURE_ACCOUNT_ID`. Set `HISTORICAL_LEADS_ENVIRONMENT` independently of the scope. Use a private directory (mode 0700) on durable storage and files readable only by the operator (0600). Retain the manifest and its `.audit` file together across restarts.
 
+Set `HISTORICAL_LEADS_STATE_DIR` to the same writable, durable private directory (0700) for every preview and apply against the account, even when manifests live elsewhere. Keep its `.cooldown` files across restarts. Each contains only a retry deadline. Run one command per account at a time.
+
 Prepare `$SCOPE` as a JSON object with `environment`, `accountId`, `operator`, `assigneeId` (`Users:` followed by the numeric CRM user ID), `start` and `end` (UTC timestamps ending in Z), and `limit` (1–25). Set `expectedSourceCount` to the independently verified distinct lead count for the same Nutshell creation filter **before** rep selection, including any end-boundary rows the source returns. This is required if Nutshell omits the total. Narrow windows above 10,000 records. For inventory only, set `inventory` to `withCreator` or `withoutCreator` and use the corresponding local inventory count instead.
 
 For cached calls, add `--receipts "$RECEIPTS"` to both commands. Supply a JSON array of independently verified creation receipts with `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Pin the reviewed file's SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. The digest identifies the file, it does not prove the source. Never manufacture a receipt from cache fields or a CRM label.
@@ -34,7 +36,7 @@ Preview and apply reject a database containing evidence for another Nutshell acc
 
 Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
 
-Inspect `results` for per-lead reasons and `failures` for failed attempts, including preflight failures, in the restricted `.audit` file. A 429 or 503 pauses that run until `retryAt`, which honors `Retry-After` with a one-minute minimum. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
+Inspect `results` for per-lead reasons and `failures` for failed attempts, including preflight failures, in the restricted `.audit` file. A 429 or 503 during preview or apply pauses all historical runs for the account until `retryAt`, which honors `Retry-After` with a one-minute minimum. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
 
 ## Reconcile before expanding
 
