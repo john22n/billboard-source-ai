@@ -680,8 +680,11 @@ function emailProvider(throttled = true) {
       url.endsWith('/json') &&
       JSON.parse(String(init.body)).method === 'findTimeline'
     ) {
-      if (Number(JSON.parse(String(init.body)).params.query.id) !== 1)
-        return provider(input, init)
+      const leadId = Number(JSON.parse(String(init.body)).params.query.id)
+      if (leadId !== 1)
+        return Response.json({
+          result: [{ id: 300 + leadId, entityType: 'Emails', leads: [leadId] }],
+        })
       if (throttled) {
         throttled = false
         return new Response(null, { status: 429 })
@@ -697,8 +700,11 @@ function emailProvider(throttled = true) {
       return new Response(pdf, {
         headers: { 'content-type': 'application/pdf' },
       })
-    if (!url.endsWith('/301-emails')) return provider(input, init)
-    const files = ['proposal.pdf', 'archive.zip'].map((filename, index) => ({
+    const emailId = url.match(/\/(\d+-emails)$/)?.[1]
+    if (!emailId) return provider(input, init)
+    const names =
+      emailId === '301-emails' ? ['proposal.pdf', 'archive.zip'] : []
+    const files = names.map((filename, index) => ({
       id: `${10 + index}-files`,
       filename,
       mimetype: index ? 'application/zip' : 'application/pdf',
@@ -708,14 +714,14 @@ function emailProvider(throttled = true) {
       modifiedTime: created,
       deletedTime: null,
       isAvailable: true,
-      links: { parent: { id: '301-emails' } },
+      links: { parent: { id: emailId } },
     }))
     return Response.json({
       meta: { instanceId: scope.accountId },
       files,
       emails: [
         {
-          id: '301-emails',
+          id: emailId,
           rev: 'one',
           subject: 'Private',
           body: 'Private message',
@@ -742,14 +748,43 @@ function emailProvider(throttled = true) {
 test('reconciles a cancellation between commit and audit while live work competes', async () => {
   const { processLeadTracking } = await import('../lib/lead-tracking')
   const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
-  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at) VALUES (99,'2025-01-01');
-    INSERT INTO lead_records(nutshell_lead_id,account_id) VALUES (99,'synthetic')`)
-  const control = async () =>
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (99,'2026-01-01');
+    INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+    VALUES (98,'2026-01-01','control','{35}','13-users','11-events');
+    INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('98-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01')`)
+  syntheticCrm([1, 2, 98, 99])
+  emailProvider(false)
+  expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
+  expect(await processEmailCaptureBatch()).toMatchObject({
+    processed: 2,
+    failed: 0,
+  })
+  const readEvidenceSnapshot = async (ids: number[]) =>
     (
-      await pool.query(`SELECT row_to_json(l) AS cached, row_to_json(r) AS evidence
-    FROM nutshell_leads l JOIN lead_records r USING(nutshell_lead_id) WHERE nutshell_lead_id=99`)
+      await pool.query(
+        `SELECT t.lead_id, row_to_json(l) AS cached, row_to_json(w) AS web,
+      row_to_json(n) AS notice, row_to_json(s) AS checkpoint, row_to_json(r) AS record,
+      (SELECT json_agg(h ORDER BY h.id) FROM lead_tracking_history h WHERE h.lead_id=t.lead_id) AS history,
+      (SELECT json_agg(c ORDER BY c.id) FROM lead_capture_runs c WHERE c.lead_id=r.id) AS runs,
+      (SELECT json_agg(v ORDER BY v.id) FROM lead_email_versions v WHERE v.lead_id=r.id) AS versions
+      FROM tracking_candidates t JOIN lead_tracking_state s USING(lead_id)
+      JOIN lead_records r ON r.nutshell_lead_id=t.lead_id
+      LEFT JOIN web_leads w ON w.lead_id=t.lead_id
+      LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=t.lead_id
+      LEFT JOIN lead_notifications n ON n.id=t.lead_id::text || '-leads'
+      WHERE t.lead_id=ANY($1) ORDER BY t.lead_id`,
+        [ids],
+      )
     ).rows
-  const before = await control()
+  const before = await readEvidenceSnapshot([98, 99])
+  expect(before).toMatchObject(
+    [98, 99].map((lead_id) => ({
+      lead_id,
+      history: [{ kind: 'baseline' }],
+      versions: [{ content_state: 'captured' }],
+    })),
+  )
   writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
@@ -773,32 +808,35 @@ test('reconciles a cancellation between commit and audit while live work compete
     interrupted.mockRestore()
   }
   expect(controller.signal.aborted).toBe(true)
-  expect(await control()).toEqual(before)
+  expect(await readEvidenceSnapshot([98, 99])).toEqual(before)
   expect(JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results).toEqual(
     [],
   )
   expect(
-    (await pool.query('SELECT lead_id FROM tracking_candidates')).rows,
-  ).toEqual([{ lead_id: 1 }])
+    (
+      await pool.query(
+        'SELECT lead_id FROM tracking_candidates ORDER BY lead_id',
+      )
+    ).rows,
+  ).toEqual([{ lead_id: 1 }, { lead_id: 98 }, { lead_id: 99 }])
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
     INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
   expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
-  emailProvider(false)
   expect(await processEmailCaptureBatch()).toMatchObject({
     processed: 2,
     failed: 0,
   })
-  const live = async () =>
-    (await pool.query('SELECT * FROM nutshell_leads WHERE nutshell_lead_id=5'))
-      .rows
-  const processedLive = await live()
+  const processedLive = await readEvidenceSnapshot([5])
   expect(processedLive).toMatchObject([
-    { email_capture: { paginationComplete: true } },
+    {
+      cached: { email_capture: { paginationComplete: true } },
+      versions: [{ content_state: 'captured' }],
+    },
   ])
   for (let pass = 0; pass < 2; pass++) {
     const result = await backfillHistoricalLeads(apply)
-    expect(await control()).toEqual(before)
-    expect(await live()).toEqual(processedLive)
+    expect(await readEvidenceSnapshot([98, 99])).toEqual(before)
+    expect(await readEvidenceSnapshot([5])).toEqual(processedLive)
     expect(result.enrolledLeadIds).toEqual([1, 2])
     expect(result.report).toMatchObject({
       sourceVersions: 1,
@@ -815,8 +853,10 @@ test('reconciles a cancellation between commit and audit while live work compete
         `SELECT lead_id FROM lead_tracking_history WHERE kind='baseline' ORDER BY lead_id`,
       )
     ).rows,
-  ).toEqual([{ lead_id: 1 }, { lead_id: 2 }, { lead_id: 5 }])
-  expect((await pool.query('SELECT FROM lead_notifications')).rowCount).toBe(0)
+  ).toEqual([1, 2, 5, 98, 99].map((lead_id) => ({ lead_id })))
+  expect((await pool.query('SELECT id FROM lead_notifications')).rows).toEqual([
+    { id: '98-leads' },
+  ])
 })
 
 test('replays a throttled historical scan and distinguishes retained originals from account-wide attribution', async () => {
