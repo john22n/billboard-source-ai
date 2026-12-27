@@ -6,6 +6,7 @@ import { serverConfig } from './config'
 import {
   createAttachmentCapture,
   timelineReviewer,
+  type TimelineCapture,
 } from './lead-attachment-capture'
 import {
   historicalCooldown,
@@ -256,10 +257,8 @@ function buildLeaseClaim(
     attempts: (previous?.attempts ?? 0) + 1,
     nextAttemptAt: new Date(now.getTime() + LEASE_MS).toISOString(),
   }
-  if (previous?.lastSyncedAt) claim.lastSyncedAt = previous.lastSyncedAt
-  if (previous?.knownEmailCount !== undefined)
-    claim.knownEmailCount = previous.knownEmailCount
-  if (previous?.runId) claim.runId = previous.runId
+  if (previous?.paginationComplete && previous.lastSyncedAt)
+    claim.initialScanComplete = true
   return claim
 }
 
@@ -286,7 +285,8 @@ const dueCaptureCandidates = `
       LEFT JOIN lead_tracking_state s ON s.lead_id = w.lead_id
       WHERE $1::integer IS NULL OR t.lead_id = $1
     ), candidates AS (
-      SELECT *, request_id IS NULL AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint ? 'scan')
+      SELECT *, request_id IS NULL AND checkpoint->>'initialScanComplete' IS DISTINCT FROM 'true'
+        AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint->>'paginationComplete' IS DISTINCT FROM 'true')
         AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4)) AS historical
       FROM enrolled
     ), due AS (
@@ -421,6 +421,10 @@ function buildOutcomeState(options: {
     attempts: options.failed ? options.claim.attempts : 0,
     nextAttemptAt: next.nextAttemptAt,
     paginationComplete: options.paginationComplete,
+    initialScanComplete:
+      options.claim.initialScanComplete ||
+      options.paginationComplete ||
+      undefined,
     scan: options.scan,
     ...optionalFields({
       lastSyncedAt,
@@ -474,7 +478,7 @@ async function checkpointEmailScan(
 
 async function executeEmailSync(options: {
   crmLeadId: number
-  historical: boolean
+  mode: TimelineCapture
   requestId: string | null
   previousCount: number
   previousScan: EmailCaptureState['scan']
@@ -545,7 +549,7 @@ async function executeEmailSync(options: {
 async function captureEmailBatch(
   options: {
     crmLeadId: number
-    historical: boolean
+    mode: TimelineCapture
     accountId: string
     encryptionKey: Buffer
     credentials: string
@@ -557,8 +561,7 @@ async function captureEmailBatch(
   const db = await getDb()
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
-    automaticTimeline: true,
-    historical: options.historical,
+    mode: options.mode,
     participants: {
       ...contactEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
@@ -637,6 +640,7 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
+  onPause?: () => void,
 ) {
   signal.throwIfAborted()
   const config = readCaptureConfig()
@@ -657,10 +661,21 @@ export async function processEmailCapture(
   }
   let failed = false
   let lastError: string | undefined
+  let pauseFailure: unknown
+  async function pause(retryAt: string) {
+    onPause?.()
+    try {
+      await pauseHistoricalJobs(await getPgPool(), retryAt)
+    } catch (error) {
+      pauseFailure = error
+    }
+  }
   try {
     result = await executeEmailSync({
       crmLeadId: lead.nutshellLeadId,
-      historical: lead.historical,
+      mode: lead.historical
+        ? { kind: 'historical' }
+        : { kind: 'live', onThrottle: pause },
       requestId: lead.emailCaptureRequestId,
       ...resumeEmailScan(previous),
       checkpoint: (scan, count) =>
@@ -674,7 +689,7 @@ export async function processEmailCapture(
     result.knownEmailCount = claim.knownEmailCount ?? result.knownEmailCount
     lastError = 'Email capture failed; inspect capture-run evidence'
     const retryAt = workerRetryAt(error, lead.historical)
-    if (retryAt) await pauseHistoricalJobs(await getPgPool(), retryAt)
+    if (retryAt) await pause(retryAt)
     throw error
   } finally {
     await saveEmailCaptureOutcome({
@@ -688,6 +703,7 @@ export async function processEmailCapture(
     })
   }
 
+  if (pauseFailure) throw pauseFailure
   return captureSummary(result)
 }
 
@@ -717,10 +733,12 @@ export async function processEmailCaptureBatch() {
       const result = await processEmailCapture(
         id,
         AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+        () => {
+          paused = true
+        },
       )
       if (['partial', 'busy'].includes(result.state)) partial++
-    } catch (error) {
-      paused ||= Boolean(workerRetryAt(error, historical))
+    } catch {
       failed++
     }
     processed++

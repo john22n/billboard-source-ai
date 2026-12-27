@@ -193,8 +193,18 @@ class CaptureFailure extends Error {
   }
 }
 
-function propagateWorkerPause(error: unknown, historical?: boolean) {
-  if (historical !== undefined && workerRetryAt(error, historical)) throw error
+export type TimelineCapture =
+  | { kind: 'historical' }
+  | { kind: 'live'; onThrottle: (retryAt: string) => Promise<void> }
+
+type CaptureMode = TimelineCapture | { kind: 'manual' }
+
+async function handleWorkerPause(error: unknown, mode: CaptureMode) {
+  if (mode.kind === 'manual') return
+  const retryAt = workerRetryAt(error, mode.kind === 'historical')
+  if (!retryAt) return
+  if (mode.kind === 'historical') throw error
+  await mode.onThrottle(retryAt)
 }
 
 function captureFailureCode(error: unknown) {
@@ -311,8 +321,8 @@ async function downloadFile(
   emailId: string,
   file: File,
   credentials: string,
+  mode: CaptureMode,
   signal?: AbortSignal,
-  historical?: boolean,
 ): Promise<{ state: AttachmentCaptureState; bytes?: Buffer }> {
   if (file.deletedTime != null || !file.isAvailable)
     return { state: 'unavailable' }
@@ -334,7 +344,7 @@ async function downloadFile(
       throw new CaptureFailure('quarantined')
     return { state: 'captured', bytes: download.bytes }
   } catch (error) {
-    propagateWorkerPause(error, historical)
+    await handleWorkerPause(error, mode)
     return {
       state: captureFailureCode(error) ?? 'inaccessible',
     }
@@ -406,8 +416,7 @@ async function retainReviewedRejections(
 }
 
 export function createAttachmentCapture(options: {
-  automaticTimeline?: true
-  historical?: boolean
+  mode?: CaptureMode
   participants?: Participants
   pool: Pool
   accountId: string
@@ -417,7 +426,7 @@ export function createAttachmentCapture(options: {
   waitForLock?: boolean
   signal?: AbortSignal
 }) {
-  const { pool, accountId, credentials } = options
+  const { pool, accountId, credentials, mode = { kind: 'manual' } } = options
   const key = Buffer.from(options.encryptionKey)
   if (key.length !== 32 || !accountId || !credentials)
     throw new Error('Invalid capture configuration')
@@ -473,8 +482,8 @@ export function createAttachmentCapture(options: {
       emailId,
       file,
       credentials,
+      mode,
       options.signal,
-      options.historical,
     )
     const sha256 = bytes ? hash(bytes) : null
     const metadata = fileMetadata(emailId, file)
@@ -718,7 +727,7 @@ export function createAttachmentCapture(options: {
     }
   }
   async function capture(input: unknown) {
-    const scope = parseCaptureScope(input, options.automaticTimeline)
+    const scope = parseCaptureScope(input, mode.kind !== 'manual')
     await authorize(scope.leadId, scope.notes.length > 0)
     const client = await pool.connect()
     const database = drizzle(client)
@@ -796,7 +805,7 @@ export function createAttachmentCapture(options: {
           entry.failure =
             captureFailureCode(error) ?? 'invalid_or_unavailable_response'
           await save()
-          propagateWorkerPause(error, options.historical)
+          await handleWorkerPause(error, mode)
           return
         }
         pagesRetrieved++
@@ -916,7 +925,7 @@ export function createAttachmentCapture(options: {
           .set({ state: 'failed', endedAt: sql`clock_timestamp()` })
           .where(eq(leadCaptureRuns.id, runId))
           .catch(() => {})
-      propagateWorkerPause(error, options.historical)
+      await handleWorkerPause(error, mode)
       throw new Error('Capture failed; inspect the local capture-run log')
     } finally {
       try {

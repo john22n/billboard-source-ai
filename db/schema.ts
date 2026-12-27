@@ -164,6 +164,7 @@ export const nutshellLeads = pgTable(
       attempts: number
       nextAttemptAt: string
       lastSyncedAt?: string
+      initialScanComplete?: true
       knownEmailCount?: number
       paginationComplete?: boolean
       runId?: string

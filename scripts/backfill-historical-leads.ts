@@ -176,7 +176,7 @@ async function checkDatabaseAccount(db: PoolClient, accountId: string) {
 async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
   const { scope, receipts, receiptsDigest, path } = opts
   await checkDatabaseAccount(db, scope.accountId)
-  const decisions = await historicalCandidates(db, scope, receipts, signal)
+  const decisions = await historicalCandidates({ db, scope, signal }, receipts)
   const manifest: Manifest = {
     scope,
     runId: randomUUID(),
@@ -272,8 +272,9 @@ async function enroll(
       candidate.decision === 'verifiedCall'
         ? await db.query(
             `UPDATE nutshell_leads SET platform_created_at=$2
-      WHERE nutshell_lead_id=$1 AND platform_created_at IS NULL AND (nutshell_created_at IS NULL OR nutshell_created_at AT TIME ZONE 'UTC'=$2::timestamptz)`,
-            [candidate.leadId, candidate.createdAt],
+      WHERE nutshell_lead_id=$1 AND platform_created_at IS NULL
+        AND nutshell_created_at AT TIME ZONE 'UTC' IS NOT DISTINCT FROM $3::timestamptz`,
+            [candidate.leadId, candidate.createdAt, candidate.cachedCreatedAt],
           )
         : await db.query(
             `INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
@@ -437,11 +438,9 @@ async function revalidate(
   signal: AbortSignal,
 ) {
   const fresh = await classifyHistoricalLead(
-    db,
-    opts.scope,
+    { db, scope: opts.scope, signal },
     candidate.leadId,
     opts.receipts.get(candidate.leadId),
-    signal,
   )
   return changeReason(candidate, fresh)
 }
@@ -477,7 +476,11 @@ async function preflight(
     const unfinished = await reconcile(db, manifest, audit, path)
     if (!unfinished.length) return []
     requireFreshPreview(manifest)
-    const ids = await enumerateHistoricalLeads(db, opts.scope, signal)
+    const ids = await enumerateHistoricalLeads({
+      db,
+      scope: opts.scope,
+      signal,
+    })
     const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
     if (missing.length) {
       for (const { leadId } of missing)

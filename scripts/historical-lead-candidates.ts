@@ -35,6 +35,7 @@ export const scopeSchema = z
       Date.parse(s.end) <= Date.now(),
   )
 type Scope = z.infer<typeof scopeSchema>
+type RunContext = { db: PoolClient; scope: Scope; signal: AbortSignal }
 
 export const receiptSchema = z.strictObject({
   event: z.literal('BillboardSourceAI.createLead.success'),
@@ -88,7 +89,12 @@ export type VerifiedCandidate = LeadEvidence &
         initialAssignee: string
         assignmentEventId: string
       }
-    | { decision: 'verifiedCall'; channel: 'call'; receipt: string }
+    | {
+        decision: 'verifiedCall'
+        channel: 'call'
+        receipt: string
+        cachedCreatedAt: string | null
+      }
   )
 export type Candidate = Unverified | VerifiedCandidate
 
@@ -150,12 +156,7 @@ async function cachedInventory(db: PoolClient, scope: Scope) {
   return ids
 }
 
-async function sourcePage(
-  db: PoolClient,
-  scope: Scope,
-  signal: AbortSignal,
-  page: number,
-) {
+async function sourcePage({ db, scope, signal }: RunContext, page: number) {
   await checkCooldown(db)
   const query = new URLSearchParams({
     'filter[createdTime]': `${scope.start} TO ${scope.end}`,
@@ -185,15 +186,11 @@ function reconcileTotal(
   return total.parse(expected ?? reported)
 }
 
-export async function enumerateHistoricalLeads(
-  db: PoolClient,
-  scope: Scope,
-  signal: AbortSignal,
-) {
+export async function enumerateHistoricalLeads(context: RunContext) {
   const ids = new Set<number>()
-  let expected = scope.expectedSourceCount
+  let expected = context.scope.expectedSourceCount
   for (let page = 0; page <= 100; page++) {
-    const { meta, leads } = await sourcePage(db, scope, signal, page)
+    const { meta, leads } = await sourcePage(context, page)
     expected = reconcileTotal(expected, meta.total)
     const before = ids.size
     for (const lead of leads) ids.add(id.parse(parseNumericLeadId(lead.id)))
@@ -247,11 +244,9 @@ function noticeConflicts(
 }
 
 async function verifyWeb(
-  db: PoolClient,
-  scope: Scope,
+  { db, scope, signal }: RunContext,
   candidate: Unverified,
   local: LocalEvidence,
-  signal: AbortSignal,
 ): Promise<Candidate> {
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
@@ -297,12 +292,7 @@ async function verifyWeb(
   }
 }
 
-async function scopedLead(
-  db: PoolClient,
-  scope: Scope,
-  leadId: number,
-  signal: AbortSignal,
-) {
+async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   await checkCooldown(db)
   const response = await nutshellRequest(
     'getLead',
@@ -341,6 +331,7 @@ function verifyCall(
     decision: 'verifiedCall',
     reason: 'creation_receipt',
     receipt: receipt.eventId,
+    cachedCreatedAt: local.cachedCreatedAt?.toISOString() ?? null,
   }
 }
 
@@ -352,16 +343,14 @@ function channelFor(local: LocalEvidence, web: boolean, receipt?: Receipt) {
 }
 
 export async function classifyHistoricalLead(
-  db: PoolClient,
-  scope: Scope,
+  context: RunContext,
   leadId: number,
   receipt: Receipt | undefined,
-  signal: AbortSignal,
 ): Promise<Candidate | null> {
-  const lead = await scopedLead(db, scope, leadId, signal)
+  const lead = await scopedLead(context, leadId)
   if (!lead) return null
   const { created, sourceIds } = lead
-  const local = await readLocal(db, leadId)
+  const local = await readLocal(context.db, leadId)
   const web = sourceIds.some(isEligibleWebSource)
   const candidate: Candidate = {
     leadId,
@@ -378,9 +367,9 @@ export async function classifyHistoricalLead(
       decision: 'alreadyEnrolled',
       reason: 'existing_enrollment',
     }
-  if (scope.inventory) return { ...candidate, reason: 'inventory_only' }
+  if (context.scope.inventory) return { ...candidate, reason: 'inventory_only' }
   if (receipt) return verifyCall(candidate, local, receipt)
-  if (web) return verifyWeb(db, scope, candidate, local, signal)
+  if (web) return verifyWeb(context, candidate, local)
   if (local.cached || local.notice !== 'none') return candidate
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
@@ -397,25 +386,18 @@ export function verifiedReceipts(scope: Scope, receipts: Receipt[]) {
 }
 
 export async function historicalCandidates(
-  db: PoolClient,
-  scope: Scope,
+  context: RunContext,
   proof: Map<number, Receipt>,
-  signal: AbortSignal,
 ) {
+  const { db, scope, signal } = context
   const ids = scope.inventory
     ? await cachedInventory(db, scope)
-    : await enumerateHistoricalLeads(db, scope, signal)
-  if (scope.inventory) await sourcePage(db, scope, signal, 0)
+    : await enumerateHistoricalLeads(context)
+  if (scope.inventory) await sourcePage(context, 0)
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {
     signal.throwIfAborted()
-    const decision = await classifyHistoricalLead(
-      db,
-      scope,
-      id,
-      proof.get(id),
-      signal,
-    )
+    const decision = await classifyHistoricalLead(context, id, proof.get(id))
     if (decision) candidates.push(decision)
   }
   return { sourceCount: ids.size, candidates }

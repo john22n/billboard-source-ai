@@ -26,7 +26,7 @@ export async function retainedEvidence(
     FROM lead_email_versions e JOIN cohort c ON c.record_id=e.lead_id
     LEFT JOIN attribution a ON a.record_id=e.lead_id AND a.email_id=e.email_id
   ), files AS (
-    SELECT f.state,NOT a.disputed AND a.version_id IS NOT NULL AS verified
+    SELECT f.lead_id,f.email_id,f.file_id,f.state,NOT a.disputed AND a.version_id IS NOT NULL AS verified
     FROM lead_document_attachments f JOIN cohort c ON c.record_id=f.lead_id
     LEFT JOIN attribution a ON a.record_id=f.lead_id AND a.email_id=f.email_id
   ), retained AS (
@@ -42,8 +42,8 @@ export async function retainedEvidence(
     (SELECT "emailVersions" + "attachmentVersions" + "noteVersions" FROM retained) AS "sourceVersions",
     (SELECT count(*)::int FROM versions WHERE content_state='captured') AS "capturedBodies",
     (SELECT count(*)::int FROM versions WHERE content_state='captured' AND verified) AS "verifiedBodies",
-    (SELECT count(*)::int FROM files WHERE state='captured' AND verified) AS attachments,
-    (SELECT count(*)::int FROM files WHERE state='unsupported') AS "unsupportedFiles",
+    (SELECT count(DISTINCT (lead_id,email_id,file_id))::int FROM files WHERE state='captured' AND verified) AS attachments,
+    (SELECT count(DISTINCT (lead_id,email_id,file_id))::int FROM files WHERE state='unsupported') AS "unsupportedFiles",
     (SELECT count(*)::int FROM attribution WHERE disputed) AS disputed,
     (SELECT count(*)::int FROM latest LEFT JOIN attribution USING(lead_id,email_id)
       WHERE ended_at IS NULL OR disputed OR state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
