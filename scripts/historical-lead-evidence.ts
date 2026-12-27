@@ -15,7 +15,8 @@ export async function retainedEvidence(
     LEFT JOIN lead_records r ON r.nutshell_lead_id=t.lead_id AND r.account_id=$1
     WHERE t.lead_id=ANY($2::int[])
   ), coverage AS (
-    SELECT *, scan->>'paginationComplete'='true' AND scan->>'lastSyncedAt' IS NOT NULL AS scanned FROM cohort
+    SELECT *, (scan->>'initialScanComplete'='true' OR scan->>'paginationComplete'='true')
+      AND scan->>'lastSyncedAt' IS NOT NULL AS scanned FROM cohort
   ), latest AS (
     SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item,ended_at FROM email_manifest_observations
     WHERE account_id=$1 AND lead_id=ANY($2::int[]) ORDER BY lead_id,email_id,started_at DESC,run_id DESC

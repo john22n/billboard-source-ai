@@ -20,6 +20,7 @@ import {
   historicalCandidates,
   HistoricalLeadError,
   receiptSchema,
+  registerAssignment,
   scopeSchema,
   verifiedReceipts,
   type Candidate,
@@ -338,29 +339,25 @@ function recordResult(
   audit.results.push({ leadId, status, reason, at: new Date().toISOString() })
 }
 
-async function reconcile(
+type ApprovedRun = Awaited<ReturnType<typeof approvedRun>>
+
+async function reconcileCandidate(
   db: PoolClient,
-  manifest: Manifest,
-  audit: Audit,
-  path: string,
+  { manifest, audit }: ApprovedRun,
+  candidate: VerifiedCandidate,
 ) {
-  const prior = audit.results.length
-  const unfinished: VerifiedCandidate[] = []
-  for (const candidate of selected(manifest)) {
-    const status = audit.results.findLast(
-      (result) => result.leadId === candidate.leadId,
-    )?.status
-    if (await committed(db, candidate, manifest.runId)) {
-      if (status === 'changed')
-        throw new HistoricalLeadError('unexpected_commit')
-      if (status !== 'enrolled')
-        recordResult(audit, candidate.leadId, 'enrolled', 'reconciled_commit')
-    } else if (status === 'enrolled')
-      throw new HistoricalLeadError('committed_job_missing')
-    else if (status !== 'changed') unfinished.push(candidate)
+  const status = audit.results.findLast(
+    (result) => result.leadId === candidate.leadId,
+  )?.status
+  if (await committed(db, candidate, manifest.runId)) {
+    if (status === 'changed') throw new HistoricalLeadError('unexpected_commit')
+    if (status !== 'enrolled')
+      recordResult(audit, candidate.leadId, 'enrolled', 'reconciled_commit')
+    return 'enrolled'
   }
-  if (prior !== audit.results.length) await replacePrivateFile(path, audit)
-  return unfinished
+  if (status === 'enrolled')
+    throw new HistoricalLeadError('committed_job_missing')
+  return status === 'changed' ? 'held' : 'unfinished'
 }
 
 async function approvedManifest(opts: Options) {
@@ -444,7 +441,12 @@ async function revalidate(
   return changeReason(candidate, fresh)
 }
 
-function recordFailure(audit: Audit, error: unknown, leadId?: number) {
+async function persistFailure(
+  context: CommandContext,
+  { audit, path }: ApprovedRun,
+  error: unknown,
+  leadId?: number,
+) {
   const failure: Audit['failures'][number] = {
     leadId,
     reason: failureReason(error),
@@ -452,14 +454,34 @@ function recordFailure(audit: Audit, error: unknown, leadId?: number) {
     retryAt: error instanceof NutshellHttpError ? error.retryAt : undefined,
   }
   audit.failures.push(failure)
-  if (leadId !== undefined)
+  const previous = audit.results.findLast((result) => result.leadId === leadId)
+  if (leadId !== undefined && (!previous || previous.status === 'failed'))
     audit.results.push({ ...failure, leadId, status: 'failed' })
+  try {
+    await saveCooldown(context.db, context, error)
+  } finally {
+    await replacePrivateFile(path, audit)
+  }
 }
 
-async function preflight(
+async function remainingInScope(
   context: CommandContext,
-  run: Awaited<ReturnType<typeof approvedRun>>,
+  { manifest, audit, path }: ApprovedRun,
+  unfinished: VerifiedCandidate[],
 ) {
+  if (!unfinished.length) return []
+  requireFreshPreview(manifest)
+  const ids = await enumerateHistoricalLeads(context)
+  const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
+  if (missing.length) {
+    for (const { leadId } of missing)
+      recordResult(audit, leadId, 'changed', 'outside_scope')
+    await replacePrivateFile(path, audit)
+  }
+  return unfinished.filter(({ leadId }) => ids.has(leadId))
+}
+
+async function preflight(context: CommandContext, run: ApprovedRun) {
   const { db, signal, scope } = context
   const { manifest, audit, digest, path } = run
   let checkingLeadId: number | undefined
@@ -471,19 +493,17 @@ async function preflight(
       await replacePrivateFile(path, audit)
     }
     await checkDatabaseAccount(db, scope.accountId)
-    const unfinished = await reconcile(db, manifest, audit, path)
-    if (!unfinished.length) return []
-    requireFreshPreview(manifest)
-    const ids = await enumerateHistoricalLeads(context)
-    const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
-    if (missing.length) {
-      for (const { leadId } of missing)
-        recordResult(audit, leadId, 'changed', 'outside_scope')
-      await replacePrivateFile(path, audit)
+    const prior = audit.results.length
+    const unfinished: VerifiedCandidate[] = []
+    for (const candidate of selected(manifest)) {
+      checkingLeadId = candidate.leadId
+      if ((await reconcileCandidate(db, run, candidate)) === 'unfinished')
+        unfinished.push(candidate)
     }
+    checkingLeadId = undefined
+    if (prior !== audit.results.length) await replacePrivateFile(path, audit)
     const ready: VerifiedCandidate[] = []
-    for (const candidate of unfinished) {
-      if (!ids.has(candidate.leadId)) continue
+    for (const candidate of await remainingInScope(context, run, unfinished)) {
       signal.throwIfAborted()
       checkingLeadId = candidate.leadId
       const reason = await revalidate(context, candidate)
@@ -495,20 +515,19 @@ async function preflight(
     }
     return ready
   } catch (error) {
-    recordFailure(audit, error, checkingLeadId)
-    try {
-      await saveCooldown(db, context, error)
-    } finally {
-      await replacePrivateFile(path, audit)
-    }
+    await persistFailure(context, run, error, checkingLeadId)
     throw error
   }
 }
 
 async function apply(context: CommandContext) {
-  const { db, signal } = context
+  const { signal } = context
   const run = await approvedRun(context)
   const { audit, manifest, path, digest } = run
+  for (const candidate of manifest.candidates) {
+    if (candidate.decision === 'verifiedWeb')
+      registerAssignment(context, candidate.assignmentEventId, candidate.leadId)
+  }
   const ready = await preflight(context, run)
   for (const candidate of ready) {
     if (signal.aborted) break
@@ -523,12 +542,10 @@ async function apply(context: CommandContext) {
         reason ?? candidate.reason,
       )
     } catch (error) {
-      recordFailure(audit, error, candidate.leadId)
-      await saveCooldown(db, context, error)
+      await persistFailure(context, run, error, candidate.leadId)
       break
-    } finally {
-      await replacePrivateFile(path, audit)
     }
+    await replacePrivateFile(path, audit)
   }
   return { manifest, digest, results: audit.results }
 }
@@ -567,7 +584,7 @@ export async function backfillHistoricalLeads(
     await reserveAccount(db, opts)
     const { manifest, digest, results } = await (
       opts.approval !== undefined ? apply : preview
-    )({ ...opts, db, signal })
+    )({ ...opts, db, signal, assignmentOwners: new Map() })
     const { runId, candidates, sourceCount } = manifest
     const latest = new Map(results.map((result) => [result.leadId, result]))
     const batch = selected(manifest)

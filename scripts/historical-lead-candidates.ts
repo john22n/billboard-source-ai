@@ -16,7 +16,7 @@ import { NutshellHttpError, nutshellRequest } from '../lib/nutshell'
 
 const id = z.int().positive().max(2147483647)
 const label = z.string().regex(/^[a-zA-Z0-9._@:-]{1,100}$/)
-const total = z.int().nonnegative().max(10000)
+const sourceCountSchema = z.int().nonnegative().max(10000)
 export const scopeSchema = z
   .strictObject({
     environment: label,
@@ -26,7 +26,7 @@ export const scopeSchema = z
     start: z.iso.datetime(),
     end: z.iso.datetime(),
     limit: z.int().min(1).max(25),
-    expectedSourceCount: total.optional(),
+    expectedSourceCount: sourceCountSchema.optional(),
     inventory: z.enum(['withCreator', 'withoutCreator']).optional(),
   })
   .refine(
@@ -35,7 +35,12 @@ export const scopeSchema = z
       Date.parse(s.end) <= Date.now(),
   )
 type Scope = z.infer<typeof scopeSchema>
-export type RunContext = { db: PoolClient; scope: Scope; signal: AbortSignal }
+export type RunContext = {
+  db: PoolClient
+  scope: Scope
+  signal: AbortSignal
+  assignmentOwners: Map<string, number>
+}
 
 export const receiptSchema = z.strictObject({
   event: z.literal('BillboardSourceAI.createLead.success'),
@@ -55,7 +60,10 @@ const rpcLead = z.object({
   sources: z.array(z.object({ id })),
 })
 const pageSchema = z.object({
-  meta: z.object({ instanceId: z.string(), total: total.optional() }),
+  meta: z.object({
+    instanceId: z.string(),
+    total: sourceCountSchema.optional(),
+  }),
   leads: z.array(z.object({ id: z.string() })).max(100),
 })
 
@@ -146,7 +154,7 @@ async function cachedInventory(db: PoolClient, scope: Scope) {
       AND (created_by_user_id IS NOT NULL) = $3 LIMIT 10001`,
     [scope.start, scope.end, scope.inventory === 'withCreator'],
   )
-  total.parse(cached.rowCount)
+  sourceCountSchema.parse(cached.rowCount)
   for (const row of cached.rows) ids.add(id.parse(row.nutshell_lead_id))
   if (
     scope.expectedSourceCount !== undefined &&
@@ -183,7 +191,7 @@ function reconcileTotal(
 ) {
   if (expected !== undefined && reported !== undefined && expected !== reported)
     throw new HistoricalLeadError('source_mismatch')
-  return total.parse(expected ?? reported)
+  return sourceCountSchema.parse(expected ?? reported)
 }
 
 export async function enumerateHistoricalLeads(context: RunContext) {
@@ -208,16 +216,16 @@ export async function enumerateHistoricalLeads(context: RunContext) {
 type LocalEvidence = {
   channel: 'web' | 'call' | null
   cached: number | null
-  cachedCreatedAt: Date | null
+  cachedCreationMatches: boolean | null
   notice: Candidate['notice']
   assignee_id: string | null
   assignment_event_id: string | null
   lead_created_at: Date | null
 }
 
-async function readLocal(db: PoolClient, leadId: number) {
+async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
   const { rows } = await db.query<LocalEvidence>(
-    `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' AS "cachedCreatedAt",
+    `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' = $4::timestamptz AS "cachedCreationMatches",
     n.assignee_id, n.assignment_event_id, n.lead_created_at,
     CASE WHEN n.id IS NOT NULL THEN CASE WHEN n.cleared_at IS NULL THEN 'active' ELSE 'cleared' END
       WHEN EXISTS (SELECT FROM nutshell_webhook_inbox WHERE lead_id = $2 AND event_id = $3 AND origin='cleanup') THEN 'expired'
@@ -226,7 +234,7 @@ async function readLocal(db: PoolClient, leadId: number) {
     LEFT JOIN tracking_candidates c ON c.lead_id=requested.id
     LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=requested.id
     LEFT JOIN lead_notifications n ON n.id=$2`,
-    [leadId, `${leadId}-leads`, clearedEventId],
+    [leadId, `${leadId}-leads`, clearedEventId, createdAt],
   )
   return rows[0]
 }
@@ -243,37 +251,68 @@ function noticeConflicts(
   )
 }
 
+async function checkStoredAssignment(
+  db: PoolClient,
+  eventId: string,
+  leadId: number,
+) {
+  const conflict = await db.query(
+    `SELECT FROM web_leads WHERE assignment_event_id=$1 AND lead_id<>$2
+     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=$1 AND id<>$3 LIMIT 1`,
+    [eventId, leadId, `${leadId}-leads`],
+  )
+  if (conflict.rowCount) throw new HistoricalLeadError('identity_mismatch')
+}
+
 export async function checkEnrollmentEvidence(
   db: PoolClient,
   candidate: VerifiedCandidate,
 ) {
-  const local = await readLocal(db, candidate.leadId)
+  const local = await readLocal(db, candidate.leadId, candidate.createdAt)
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
     candidate.decision === 'verifiedCall' &&
     (!local.cached ||
-      (local.cachedCreatedAt?.toISOString() ?? null) !==
-        candidate.cachedCreatedAt)
+      local.cachedCreationMatches !==
+        (candidate.cachedCreatedAt === null ? null : true))
   )
     return 'evidence_changed' as const
-  if (
-    candidate.decision === 'verifiedWeb' &&
-    noticeConflicts(local, {
-      assigneeId: candidate.initialAssignee,
-      assignmentEventId: candidate.assignmentEventId,
-      leadCreatedAt: new Date(candidate.createdAt),
-    })
-  )
-    return 'notice_conflict' as const
+  if (candidate.decision === 'verifiedWeb') {
+    await checkStoredAssignment(
+      db,
+      candidate.assignmentEventId,
+      candidate.leadId,
+    )
+    if (
+      noticeConflicts(local, {
+        assigneeId: candidate.initialAssignee,
+        assignmentEventId: candidate.assignmentEventId,
+        leadCreatedAt: new Date(candidate.createdAt),
+      })
+    )
+      return 'notice_conflict' as const
+  }
   if (local.notice !== candidate.notice) return 'evidence_changed' as const
   return null
 }
 
+export function registerAssignment(
+  { assignmentOwners }: RunContext,
+  eventId: string,
+  leadId: number,
+) {
+  const owner = assignmentOwners.get(eventId)
+  if (owner !== undefined && owner !== leadId)
+    throw new HistoricalLeadError('identity_mismatch')
+  assignmentOwners.set(eventId, leadId)
+}
+
 async function verifyWeb(
-  { db, scope, signal }: RunContext,
+  context: RunContext,
   candidate: Unverified,
   local: LocalEvidence,
 ): Promise<Candidate> {
+  const { db, scope, signal } = context
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
     cutoff: new Date(scope.start),
@@ -302,6 +341,8 @@ async function verifyWeb(
   }
   if (web.leadCreatedAt.toISOString() !== candidate.createdAt)
     throw new HistoricalLeadError('identity_mismatch')
+  registerAssignment(context, web.assignmentEventId, candidate.leadId)
+  await checkStoredAssignment(db, web.assignmentEventId, candidate.leadId)
   const verified = {
     ...candidate,
     allSourceIds: candidate.sourceIds,
@@ -349,7 +390,7 @@ function verifyCall(
   if (
     !local.cached ||
     Date.parse(receipt.createdAt) !== original ||
-    (local.cachedCreatedAt && local.cachedCreatedAt.getTime() !== original)
+    local.cachedCreationMatches === false
   )
     return { ...candidate, reason: 'creation_conflict' }
   return {
@@ -358,7 +399,7 @@ function verifyCall(
     decision: 'verifiedCall',
     reason: 'creation_receipt',
     receipt: receipt.eventId,
-    cachedCreatedAt: local.cachedCreatedAt?.toISOString() ?? null,
+    cachedCreatedAt: local.cachedCreationMatches ? candidate.createdAt : null,
   }
 }
 
@@ -370,7 +411,7 @@ export async function classifyHistoricalLead(
   const lead = await scopedLead(context, leadId)
   if (!lead) return null
   const { created, sourceIds } = lead
-  const local = await readLocal(context.db, leadId)
+  const local = await readLocal(context.db, leadId, created.toISOString())
   const inventory = context.scope.inventory
   const candidate: Unverified = {
     leadId,

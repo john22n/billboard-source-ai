@@ -134,10 +134,13 @@ async function loadVerifiedLeadContactEmails(
 
 function classifyTimelineRow(
   row: unknown,
-  crmLeadId: number,
+  { crmLeadId, mode }: EmailCaptureInput,
 ): DiscoveredEmail | null {
   const entity = z.object({ entityType: z.string().min(1) }).safeParse(row)
-  if (!entity.success) throw new NutshellPagingError('Malformed timeline row')
+  if (!entity.success) {
+    if (mode.kind === 'live') return null
+    throw new NutshellPagingError('Malformed timeline row')
+  }
   if (entity.data.entityType !== 'Emails') return null
   const parsed = timelineEmailIdentity.safeParse(row)
   if (!parsed.success) throw new NutshellPagingError('Malformed timeline email')
@@ -158,26 +161,25 @@ function classifyTimelineRow(
 function mergeTimelinePage(
   seen: Map<string, DiscoveredEmail>,
   rows: unknown[],
-  crmLeadId: number,
+  input: EmailCaptureInput,
 ) {
   for (const row of rows) {
-    const classified = classifyTimelineRow(row, crmLeadId)
+    const classified = classifyTimelineRow(row, input)
     if (classified && seen.get(classified.emailId)?.decision !== 'uncertain')
       seen.set(classified.emailId, classified)
   }
 }
 
 async function listTimelineEmails(
-  crmLeadId: number,
-  credentials: string,
+  input: EmailCaptureInput,
   scan: NonNullable<EmailCaptureState['scan']>,
-  signal: AbortSignal,
   checkpoint: (page: {
     emails: DiscoveredEmail[]
     paginationComplete: boolean
     nextPage: number
   }) => Promise<void>,
 ) {
+  const { crmLeadId, credentials, signal } = input
   const startPage = scan.nextPage
   const seen = new Map(scan.pending.map((entry) => [entry.emailId, entry]))
   const startedAt = Date.now()
@@ -203,7 +205,7 @@ async function listTimelineEmails(
     })
     if (response?.error || !Array.isArray(response?.result))
       throw new NutshellPagingError('Timeline lookup unavailable')
-    mergeTimelinePage(seen, response.result, crmLeadId)
+    mergeTimelinePage(seen, response.result, input)
     const progress = {
       emails: [...seen.values()],
       paginationComplete: response.result.length < PAGE_SIZE,
@@ -315,18 +317,26 @@ function captureTarget(lead: CaptureLead) {
       }
 }
 
-async function claimDueLead(leadId: number | undefined, now: Date) {
-  const db = await getDb()
+async function readDueLead(
+  leadId: number | undefined,
+  now: Date,
+  historicalPaused: boolean,
+) {
   const pool = await getPgPool()
   const {
     rows: [lead],
   } = await pool.query<CaptureLead>(
     `${dueCaptureCandidates}
      SELECT channel, historical, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
-            checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due`,
-    [leadId, now, 1, historicalJobPrefix],
+            checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due
+     WHERE NOT ($5::boolean AND historical)`,
+    [leadId, now, 1, historicalJobPrefix, historicalPaused],
   )
-  if (!lead) return { status: 'idle' as const }
+  return lead
+}
+
+async function claimDueLead(lead: CaptureLead, now: Date) {
+  const db = await getDb()
   const previous = lead.emailCapture
   if (
     previous &&
@@ -346,9 +356,15 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
   const claimed = await db
     .update(table)
     .set({ emailCapture: claim })
-    .where(and(match, expectedMatch))
+    .where(
+      and(
+        match,
+        expectedMatch,
+        lead.historical ? isNull(table.emailCaptureRequestId) : undefined,
+      ),
+    )
   if (claimed.rowCount !== 1) return { status: 'busy' as const }
-  return { status: 'claimed' as const, lead, previous, claim }
+  return { status: 'claimed' as const, previous, claim }
 }
 
 function nextSchedule(options: {
@@ -519,23 +535,17 @@ async function executeEmailSync(
   }
   let knownEmailCount = options.previousCount
   if (!scan.paginationComplete) {
-    const timeline = await listTimelineEmails(
-      options.crmLeadId,
-      options.credentials,
-      scan,
-      options.signal,
-      async (page) => {
-        await options.checkpoint(
-          {
-            ...scan,
-            nextPage: page.nextPage,
-            pending: page.emails,
-            paginationComplete: page.paginationComplete,
-          },
-          page.emails.length,
-        )
-      },
-    )
+    const timeline = await listTimelineEmails(options, scan, async (page) => {
+      await options.checkpoint(
+        {
+          ...scan,
+          nextPage: page.nextPage,
+          pending: page.emails,
+          paginationComplete: page.paginationComplete,
+        },
+        page.emails.length,
+      )
+    })
     knownEmailCount = timeline.emails.length
     scan.nextPage = timeline.nextPage
     scan.paginationComplete = timeline.paginationComplete
@@ -645,15 +655,18 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
-  onPause?: () => void,
+  batch = { historicalPaused: false },
 ) {
   signal.throwIfAborted()
   const config = readCaptureConfig()
   if (!config) return { state: 'disabled' }
 
-  const claimed = await claimDueLead(leadId, new Date())
+  const now = new Date()
+  const lead = await readDueLead(leadId, now, batch.historicalPaused)
+  if (!lead) return { state: batch.historicalPaused ? 'paused' : 'idle' }
+  const claimed = await claimDueLead(lead, now)
   if (claimed.status !== 'claimed') return { state: claimed.status }
-  const { lead, previous, claim } = claimed
+  const { previous, claim } = claimed
 
   let result: Awaited<ReturnType<typeof executeEmailSync>> = {
     knownEmailCount: previous?.knownEmailCount ?? 0,
@@ -668,7 +681,7 @@ export async function processEmailCapture(
   let lastError: string | undefined
   let pauseFailure: unknown
   async function pause(retryAt: string) {
-    onPause?.()
+    batch.historicalPaused = true
     try {
       await pauseHistoricalJobs(await getPgPool(), retryAt)
     } catch (error) {
@@ -719,8 +732,7 @@ export async function processEmailCaptureBatch() {
   const pool = await getPgPool()
   const { rows: due } = await pool.query<{
     lead_id: number
-    historical: boolean
-  }>(`${dueCaptureCandidates} SELECT lead_id, historical FROM due`, [
+  }>(`${dueCaptureCandidates} SELECT lead_id FROM due`, [
     null,
     new Date(),
     batchSize + 1,
@@ -730,18 +742,16 @@ export async function processEmailCaptureBatch() {
   let processed = 0
   let failed = 0
   let partial = 0
-  let paused = false
-  for (const { lead_id: id, historical } of due.slice(0, batchSize)) {
+  const batch = { historicalPaused: false }
+  for (const { lead_id: id } of due.slice(0, batchSize)) {
     if (signal.aborted) break
-    if (historical && paused) continue
     try {
       const result = await processEmailCapture(
         id,
         AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
-        () => {
-          paused = true
-        },
+        batch,
       )
+      if (result.state === 'paused') continue
       if (['partial', 'busy'].includes(result.state)) partial++
     } catch {
       failed++
