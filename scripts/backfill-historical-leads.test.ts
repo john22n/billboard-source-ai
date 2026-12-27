@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import * as files from 'node:fs/promises'
@@ -44,6 +46,13 @@ beforeAll(async () => {
   const parent = resolve('.amp/in/orb-backup')
   mkdirSync(parent, { recursive: true })
   root = mkdtempSync(`${parent}/historical-`)
+  const realpath = files.realpath
+  vi.spyOn(files, 'realpath').mockImplementation(async (path) => {
+    const directory = await realpath(path)
+    return directory.startsWith(`${root}/`)
+      ? directory.slice(root.length)
+      : directory
+  })
   const directory = `${root}/pg`
   execFileSync(
     'initdb',
@@ -89,6 +98,7 @@ beforeAll(async () => {
 }, 30000)
 
 afterAll(async () => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   await pool?.end()
@@ -178,22 +188,73 @@ function syntheticCrm(
   })
 }
 
+function writeScope(overrides: Record<string, unknown> = {}) {
+  writeFileSync(args[1], JSON.stringify({ ...scope, ...overrides }), {
+    mode: 0o600,
+  })
+}
+
 beforeEach(async () => {
   if (!enabled) return
   await pool.query(
-    'TRUNCATE web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state CASCADE',
+    'TRUNCATE web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state, rate_limit_buckets CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
   vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', directory)
   manifest = `${directory}/manifest`
-  writeFileSync(`${directory}/scope`, JSON.stringify(scope))
   args = ['--scope', `${directory}/scope`, '--manifest', manifest]
+  writeScope()
   syntheticCrm([1, 2, 3, 4])
 })
 
 function approvedArgs(digest: string, options = args) {
   return [...options, '--apply', '--approve', digest]
 }
+
+test('refuses a group-readable scope even in a private directory', async () => {
+  chmodSync(args[1], 0o640)
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+    'restricted_file_required',
+  )
+})
+
+test('refuses checkout storage through an ancestor symlink', async () => {
+  const checkout = mkdtempSync(resolve('.amp/in/orb-backup/checkout-'))
+  mkdirSync(`${checkout}/private`, { mode: 0o700 })
+  symlinkSync(checkout, `${manifest}.link`)
+  await expect(
+    backfillHistoricalLeads([
+      ...args.slice(0, 3),
+      `${manifest}.link/private/manifest`,
+    ]),
+  ).rejects.toThrow('outside_checkout_required')
+})
+
+test('holds a web candidate when a nonqualifying source is added', async () => {
+  const { digest } = await backfillHistoricalLeads(args)
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (input.endsWith('/json')) {
+      const data = await response.json()
+      data.result.sources.push({ id: 99 })
+      return Response.json(data)
+    }
+    if (input.endsWith('/1-leads')) {
+      const data = await response.json()
+      data.leads[0].links.sources.push('99-sources')
+      return Response.json(data)
+    }
+    return response
+  })
+  expect(
+    (await backfillHistoricalLeads(approvedArgs(digest))).report,
+  ).toMatchObject({
+    held: 1,
+    newlyEnrolled: 0,
+    reasons: { evidence_changed: 1 },
+  })
+})
 
 test('refuses preview and apply when unrelated evidence belongs to another account', async () => {
   const { digest } = await backfillHistoricalLeads(args)
@@ -229,7 +290,7 @@ async function withFailedQueueWrite(leadId: 1 | 2, run: () => Promise<void>) {
 }
 
 test('holds every missing ID before revalidating the first present lead', async () => {
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   syntheticCrm([1])
@@ -240,6 +301,9 @@ test('holds every missing ID before revalidating the first present lead', async 
       : provider(input, init),
   )
   await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
+  expect(
+    JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).failures,
+  ).toMatchObject([{ leadId: 1, reason: 'provider_unavailable' }])
   syntheticCrm([1, 2])
   expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([1])
 })
@@ -272,7 +336,7 @@ test.each([429, 503])(
 )
 
 test('keeps preflight holds when an earlier enrollment fails and the missing lead returns before resume', async () => {
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   syntheticCrm([1, 3])
@@ -359,9 +423,9 @@ test('apply binds the approved batch, holds changes and never substitutes a diff
   await expect(
     backfillHistoricalLeads(approvedArgs('0'.repeat(64))),
   ).rejects.toThrow()
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
-  writeFileSync(args[1], JSON.stringify(scope))
+  writeScope()
   syntheticCrm([1, 2], 'wrong')
   await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
   syntheticCrm([1, 1], 'synthetic', 2)
@@ -379,7 +443,7 @@ test('apply binds the approved batch, holds changes and never substitutes a diff
 test.each(['stalled', 'exhausted'])(
   '%s assignment paging on the last candidate blocks the entire approved batch',
   async (scenario) => {
-    writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+    writeScope({ limit: 2 })
     const { digest } = await backfillHistoricalLeads(args)
     const provider = fetch
     let page = 0
@@ -416,7 +480,7 @@ test.each(['stalled', 'exhausted'])(
 
 test('holds a lead reassigned while preflighting another candidate without promoting a substitute', async () => {
   syntheticCrm([1, 2, 5])
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   const { digest } = await backfillHistoricalLeads(args)
   const provider = fetch
   let reassigned = false
@@ -447,7 +511,7 @@ test('holds a lead reassigned while preflighting another candidate without promo
 
 test('apply and replay preserve matching active and cleared notices and an enrolled control', async () => {
   syntheticCrm([1, 2, 5])
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at,cleared_at)
     VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01',null),
            ('2-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01',now());
@@ -576,7 +640,7 @@ test('retained notices do not replace assignment verification, and cooldown bloc
 })
 
 test('resumes after a failed queue write without undoing the committed lead or taking a live lease', async () => {
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   await pool.query(
     `INSERT INTO lead_tracking_inbox(key,lead_id,lease_token,next_attempt_at) VALUES('live',999,'active',now()+interval '1 hour')`,
   )
@@ -627,14 +691,7 @@ test('requires the private source count if the provider omits its total and refu
       : provider(input, init),
   )
   await expect(backfillHistoricalLeads(args)).rejects.toThrow()
-  writeFileSync(
-    args[1],
-    JSON.stringify({
-      ...scope,
-      assigneeId: 'Users:22',
-      expectedSourceCount: 1,
-    }),
-  )
+  writeScope({ assigneeId: 'Users:22', expectedSourceCount: 1 })
   const { digest, report } = await backfillHistoricalLeads(args)
   expect(report.verifiedWeb).toBe(1)
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86400001)
@@ -651,10 +708,7 @@ test('cached inventory resolves the rep only in the configured account and canno
   await pool.query(
     `INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at) VALUES (1,'2026-01-01'),(3,'2026-01-01')`,
   )
-  writeFileSync(
-    args[1],
-    JSON.stringify({ ...scope, inventory: 'withoutCreator' }),
-  )
+  writeScope({ inventory: 'withoutCreator' })
   syntheticCrm([1, 3], 'other')
   await expect(backfillHistoricalLeads(args)).rejects.toThrow()
   syntheticCrm([1, 3])
@@ -785,7 +839,7 @@ test('reconciles a cancellation between commit and audit while live work compete
       versions: [{ content_state: 'captured' }],
     })),
   )
-  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  writeScope({ limit: 2 })
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   const controller = new AbortController()
@@ -839,7 +893,9 @@ test('reconciles a cancellation between commit and audit while live work compete
     expect(await readEvidenceSnapshot([5])).toEqual(processedLive)
     expect(result.enrolledLeadIds).toEqual([1, 2])
     expect(result.report).toMatchObject({
-      sourceVersions: 1,
+      sourceVersions: 2,
+      emailVersions: 1,
+      attachmentVersions: 1,
       observed: pass + 1,
     })
     expect(await processLeadTracking()).toMatchObject({
@@ -859,6 +915,80 @@ test('reconciles a cancellation between commit and audit while live work compete
   ])
 })
 
+test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
+  'a throttled %s request pauses both historical workers across batches',
+  async (stage) => {
+    const { processLeadTracking } = await import('../lib/lead-tracking')
+    const { processEmailCaptureBatch } =
+      await import('../lib/lead-email-capture')
+    writeScope({ limit: 2 })
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    emailProvider(false)
+    const provider = fetch
+    const before = Date.now()
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const request = input.endsWith('/json')
+        ? JSON.parse(String(init.body)).method === 'getLead'
+          ? 'outcome'
+          : 'timeline'
+        : input.endsWith('-leads')
+          ? 'contact'
+          : input.endsWith('-emails')
+            ? 'email'
+            : 'pdf'
+      if (stage === request)
+        return new Response(null, {
+          status: stage === 'contact' ? 503 : 429,
+          headers: { 'Retry-After': '300' },
+        })
+      return provider(input, init)
+    })
+    const worker =
+      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
+    expect(await worker()).toMatchObject({ failed: 1 })
+    syntheticCrm([1, 2])
+    expect(await processLeadTracking()).toMatchObject({
+      processed: 0,
+      pending: 2,
+    })
+    expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+    expect(
+      (
+        await pool.query(
+          'SELECT lead_id FROM web_leads WHERE lead_id=2 AND email_capture IS NULL',
+        )
+      ).rowCount,
+    ).toBe(1)
+    const deadline = (
+      await pool.query('SELECT reset_at FROM rate_limit_buckets')
+    ).rows[0].reset_at
+    expect(deadline.getTime()).toBeGreaterThanOrEqual(before + 300000)
+    await pool.query(
+      `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
+    )
+    expect((await processLeadTracking()).processed).toBeGreaterThan(0)
+  },
+)
+
+test('an unfinished capture with a completed item remains a gap until finalized', async () => {
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  syntheticCrm([2])
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = approvedArgs(digest)
+  await backfillHistoricalLeads(apply)
+  emailProvider(false)
+  await processEmailCapture(2)
+  expect((await backfillHistoricalLeads(apply)).report.captureGaps).toBe(0)
+  await pool.query(
+    `INSERT INTO lead_capture_runs(lead_id,scope,manifest,started_at) SELECT lead_id,scope,manifest,clock_timestamp() FROM lead_capture_runs`,
+  )
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    captureGaps: 1,
+    verifiedBodies: 1,
+  })
+})
+
 test('replays a throttled historical scan and distinguishes retained originals from account-wide attribution', async () => {
   const { processLeadTracking } = await import('../lib/lead-tracking')
   const { processEmailCapture } = await import('../lib/lead-email-capture')
@@ -876,7 +1006,8 @@ test('replays a throttled historical scan and distinguishes retained originals f
     captureGaps: 1,
   })
   await pool.query(
-    `UPDATE web_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"') WHERE lead_id=1`,
+    `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second';
+    UPDATE web_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"') WHERE lead_id=1`,
   )
   await processEmailCapture(1)
   const reader = createAttachmentCapture({
@@ -950,7 +1081,9 @@ test('replays a throttled historical scan and distinguishes retained originals f
     scanned: 1,
     pending: 0,
     messages: 1,
-    sourceVersions: 1,
+    sourceVersions: 2,
+    emailVersions: 1,
+    attachmentVersions: 1,
     capturedBodies: 1,
     verifiedBodies: 1,
     attachments: 1,
@@ -959,7 +1092,9 @@ test('replays a throttled historical scan and distinguishes retained originals f
     captureGaps: 2,
   })
   expect(after).toMatchObject({
-    sourceVersions: 1,
+    sourceVersions: 2,
+    emailVersions: 1,
+    attachmentVersions: 1,
     capturedBodies: 1,
     verifiedBodies: 0,
     attachments: 0,
