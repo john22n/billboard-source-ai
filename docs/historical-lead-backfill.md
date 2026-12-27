@@ -30,9 +30,13 @@ pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "
 
 Interrupt with Ctrl+C. Reuse the same files and approval to reconcile committed jobs and resume unfinished items within 24 hours of preview. After expiry, preview unfinished work again and obtain fresh approval. After completion the same invocation reports retained results without enrolling more leads.
 
+Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A changed candidate stays held on replay. Inspect `reason` in the restricted `.audit` results to distinguish scope or evidence changes from retryable failures. The audit does not retain raw provider or database errors.
+
 ## Reconcile before expanding
 
 The command queues work. Allow the existing workers to process it on their normal schedule. Live outcome jobs and webhook email requests take priority. Do not run a global cron to accelerate a pilot. A pending job is not a tracked lead, and a completed scan does not imply that every attachment was captured.
+
+`capturedBodies` counts retained body versions. `verifiedBodies` counts only the currently attributed version of each undisputed message. `attachments` counts captured file versions on undisputed messages, not `unsupportedFiles`. Conflicting claims elsewhere in the account can increase `disputed` and reduce verified counts without removing retained originals. `captureGaps` counts affected lead-message pairs once plus scan errors.
 
 Compare the restricted results to the approved manifest and the controls. Check `scripts/lead-trace-completeness.sql` for incomplete scans and gaps, and `scripts/lead-insights.sql` for original creation times, baseline dates and conversions. These reports cover the whole window, so isolate the approved IDs privately before attributing changes to a run. A first observation already showing Won and Complete is a baseline. A late observation cannot establish an earlier transition. Missing evidence does not establish no contact or a loss.
 

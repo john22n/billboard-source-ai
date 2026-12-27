@@ -9,10 +9,12 @@ import { closeDb, getPgPool } from '../db'
 import { serverConfig } from '../lib/config'
 import {
   checkCooldown,
+  classifyHistoricalLead,
   historicalCandidates,
   receiptSchema,
   scopeSchema,
   type Candidate,
+  type VerifiedCandidate,
 } from './historical-lead-candidates'
 
 type Scope = z.infer<typeof scopeSchema>
@@ -28,6 +30,7 @@ type Manifest = {
 type Result = {
   leadId: number
   at: string
+  reason: string
   status: 'enrolled' | 'changed' | 'failed'
 }
 type Audit = {
@@ -147,13 +150,20 @@ async function saveAudit(path: string, audit: Audit) {
   await rename(temp, path)
 }
 
+function trackingJob(c: VerifiedCandidate, runId: string) {
+  return {
+    key: `backfill:${runId}:${c.leadId}`,
+    eventId: c.decision === 'verifiedCall' ? c.receipt : c.assignmentEventId,
+  }
+}
+
 async function enroll(
   db: PoolClient,
-  c: Candidate,
+  c: VerifiedCandidate,
   runId: string,
   signal: AbortSignal,
 ) {
-  const key = `backfill:${runId}:${c.leadId}`
+  const { key, eventId } = trackingJob(c, runId)
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
   try {
     await checkCooldown(db)
@@ -186,7 +196,7 @@ async function enroll(
     if (saved.rowCount !== 1) throw new Error('unexpected_enrollment')
     const job = await db.query(
       `INSERT INTO lead_tracking_inbox(key,lead_id,event_id) VALUES($1,$2,$3)`,
-      [key, c.leadId, c.receipt ?? c.assignmentEventId],
+      [key, c.leadId, eventId],
     )
     if (job.rowCount !== 1) throw new Error('unexpected_queue_write')
     signal.throwIfAborted()
@@ -197,8 +207,8 @@ async function enroll(
   }
 }
 
-async function committed(db: PoolClient, c: Candidate, runId: string) {
-  const key = `backfill:${runId}:${c.leadId}`
+async function committed(db: PoolClient, c: VerifiedCandidate, runId: string) {
+  const { key, eventId } = trackingJob(c, runId)
   const job = (
     await db.query(
       `SELECT i.lead_id,t.channel,t.created_at,i.event_id FROM lead_tracking_inbox i
@@ -211,14 +221,20 @@ async function committed(db: PoolClient, c: Candidate, runId: string) {
     job.lead_id !== c.leadId ||
     job.channel !== c.channel ||
     job.created_at.toISOString() !== c.createdAt ||
-    job.event_id !== (c.receipt ?? c.assignmentEventId)
+    job.event_id !== eventId
   )
     throw new Error('committed_identity_mismatch')
   return true
 }
 
-async function reconcile(db: PoolClient, m: Manifest, audit: Audit) {
-  const unfinished: Candidate[] = []
+async function reconcile(
+  db: PoolClient,
+  m: Manifest,
+  audit: Audit,
+  path: string,
+) {
+  const prior = audit.results.length
+  const unfinished: VerifiedCandidate[] = []
   for (const c of selected(m)) {
     const status = audit.results.findLast((r) => r.leadId === c.leadId)?.status
     if (await committed(db, c, m.runId)) {
@@ -227,11 +243,13 @@ async function reconcile(db: PoolClient, m: Manifest, audit: Audit) {
         audit.results.push({
           leadId: c.leadId,
           status: 'enrolled',
+          reason: 'reconciled_commit',
           at: new Date().toISOString(),
         })
     } else if (status === 'enrolled') throw new Error('committed_job_missing')
     else if (status !== 'changed') unfinished.push(c)
   }
+  if (prior !== audit.results.length) await saveAudit(path, audit)
   return unfinished
 }
 
@@ -278,12 +296,72 @@ function requireFreshPreview(manifest: Manifest) {
     throw new Error('approval_expired')
 }
 
+function databaseFailure(code: string) {
+  if (code.startsWith('23')) return 'constraint_violation'
+  if (code === '40001') return 'serialization_failure'
+  if (code === '55P03') return 'lock_timeout'
+  return 'database_failure'
+}
+
+function failureReason(error: unknown) {
+  if (!(error instanceof Error)) return 'operation_failed'
+  if (error.name === 'AbortError') return 'cancelled'
+  if (error.name === 'TimeoutError') return 'provider_timeout'
+  if ('code' in error && typeof error.code === 'string')
+    return databaseFailure(error.code)
+  if (error.message === 'Nutshell request failed (HTTP 429).')
+    return 'provider_throttled'
+  return [
+    'api_cooldown',
+    'approval_expired',
+    'identity_mismatch',
+    'source_mismatch',
+    'verification_incomplete',
+    'concurrent_enrollment',
+    'unexpected_enrollment',
+    'unexpected_queue_write',
+  ].includes(error.message)
+    ? error.message
+    : 'operation_failed'
+}
+
+function changeReason(
+  approved: VerifiedCandidate,
+  current: Candidate | null | undefined,
+) {
+  if (!current) return 'outside_scope'
+  if (current.decision !== approved.decision) return current.reason
+  if (!isDeepStrictEqual(approved, current)) return 'evidence_changed'
+  return null
+}
+
+async function revalidate(
+  db: PoolClient,
+  opts: Options,
+  c: VerifiedCandidate,
+  preflight: Candidate[],
+  signal: AbortSignal,
+) {
+  const changed = changeReason(
+    c,
+    preflight.find((row) => row.leadId === c.leadId),
+  )
+  if (changed) return changed
+  const receipt = opts.receipts.find((r) => r.leadId === c.leadId)
+  const fresh = await classifyHistoricalLead(
+    db,
+    opts.scope,
+    c.leadId,
+    receipt,
+    signal,
+  )
+  return changeReason(c, fresh)
+}
+
 async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
   const { audit, manifest, path, digest } = await approvedRun(db, opts)
   const { scope, runId } = manifest
-  const prior = audit.results.length
-  const unfinished = await reconcile(db, manifest, audit)
-  if (prior !== audit.results.length) await saveAudit(path, audit)
+  const unfinished = await reconcile(db, manifest, audit, path)
   if (!unfinished.length) return { manifest, digest, results: audit.results }
   requireFreshPreview(manifest)
   const current = await historicalCandidates(
@@ -298,22 +376,21 @@ async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
   await saveAudit(path, audit)
   for (const c of unfinished) {
     if (signal.aborted) break
-    requireFreshPreview(manifest)
-    const match = isDeepStrictEqual(
-      c,
-      current.candidates.find((row) => row.leadId === c.leadId),
-    )
     try {
-      if (match) await enroll(db, c, runId, signal)
+      const reason = await revalidate(db, opts, c, current.candidates, signal)
+      requireFreshPreview(manifest)
+      if (!reason) await enroll(db, c, runId, signal)
       audit.results.push({
         leadId: c.leadId,
-        status: match ? 'enrolled' : 'changed',
+        status: reason ? 'changed' : 'enrolled',
+        reason: reason ?? c.reason,
         at: new Date().toISOString(),
       })
-    } catch {
+    } catch (error) {
       audit.results.push({
         leadId: c.leadId,
         status: 'failed',
+        reason: failureReason(error),
         at: new Date().toISOString(),
       })
       break
@@ -339,19 +416,27 @@ async function evidence(db: PoolClient, accountId: string, ids: number[]) {
   ), latest AS (
     SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item FROM email_manifest_observations
     WHERE account_id=$1 AND lead_id=ANY($2::int[]) ORDER BY lead_id,email_id,started_at DESC,run_id DESC
+  ), attribution AS (
+    SELECT a.* FROM public.email_attribution_at('infinity') a JOIN cohort c USING(record_id)
   ), versions AS (
-    SELECT e.email_id,e.content_state FROM lead_email_versions e JOIN cohort c ON c.record_id=e.lead_id
+    SELECT e.email_id,e.content_state,NOT a.disputed AND a.version_id=e.id::text AS verified
+    FROM lead_email_versions e JOIN cohort c ON c.record_id=e.lead_id
+    LEFT JOIN attribution a ON a.record_id=e.lead_id AND a.email_id=e.email_id
   ), files AS (
-    SELECT a.state FROM lead_document_attachments a JOIN cohort c ON c.record_id=a.lead_id
+    SELECT f.state,NOT a.disputed AND a.version_id IS NOT NULL AS verified
+    FROM lead_document_attachments f JOIN cohort c ON c.record_id=f.lead_id
+    LEFT JOIN attribution a ON a.record_id=f.lead_id AND a.email_id=f.email_id
   ) SELECT count(*) FILTER(WHERE observed)::int AS observed,count(*) FILTER(WHERE scanned)::int AS scanned,
     count(*) FILTER(WHERE (observed AND scanned) IS NOT TRUE)::int AS pending,
     (SELECT count(DISTINCT email_id)::int FROM versions) AS messages,
     (SELECT count(*)::int FROM versions) AS "sourceVersions",
     (SELECT count(*)::int FROM versions WHERE content_state='captured') AS "capturedBodies",
-    (SELECT count(*)::int FROM files) AS attachments,
+    (SELECT count(*)::int FROM versions WHERE content_state='captured' AND verified) AS "verifiedBodies",
+    (SELECT count(*)::int FROM files WHERE state='captured' AND verified) AS attachments,
     (SELECT count(*)::int FROM files WHERE state='unsupported') AS "unsupportedFiles",
-    (SELECT count(*)::int FROM latest WHERE state IN ('uncertain','rejected','association_conflict')) AS disputed,
-    (SELECT count(*)::int FROM latest WHERE state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
+    (SELECT count(*)::int FROM attribution WHERE disputed) AS disputed,
+    (SELECT count(*)::int FROM latest LEFT JOIN attribution USING(lead_id,email_id)
+      WHERE disputed OR state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
       OR EXISTS (SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'))
        + count(*) FILTER(WHERE scan->>'lastError' IS NOT NULL)::int AS "captureGaps"
     FROM coverage`,

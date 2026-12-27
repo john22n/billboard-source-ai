@@ -54,14 +54,19 @@ beforeAll(async () => {
       '-l',
       `${root}/log`,
       '-o',
-      `-h '' -k ${root}`,
+      "-h 127.0.0.1 -p 54347 -k ''",
       '-w',
       'start',
     ],
     { stdio: 'pipe' },
   )
   started = true
-  pool = new Pool({ host: root, user: 'postgres', database: 'postgres' })
+  pool = new Pool({
+    host: '127.0.0.1',
+    port: 54347,
+    user: 'postgres',
+    database: 'postgres',
+  })
   await pool.query('CREATE EXTENSION vector')
   for (const migration of readMigrationFiles({ migrationsFolder: 'drizzle' }))
     for (const sql of migration.sql) await pool.query(sql)

@@ -52,23 +52,29 @@ const pageSchema = z.object({
   leads: z.array(z.object({ id: z.string() })).max(100),
 })
 
-export type Candidate = {
+type LeadEvidence = {
   leadId: number
   createdAt: string
-  channel: 'call' | 'web' | 'other'
-  decision:
-    | 'verifiedWeb'
-    | 'verifiedCall'
-    | 'alreadyEnrolled'
-    | 'held'
-    | 'excluded'
   reason: string
   notice: 'active' | 'cleared' | 'expired' | 'none'
   sourceIds: number[]
-  initialAssignee?: string
-  assignmentEventId?: string
-  receipt?: string
 }
+
+type Unverified = LeadEvidence & {
+  channel: 'call' | 'web' | 'other'
+  decision: 'alreadyEnrolled' | 'held' | 'excluded'
+}
+export type VerifiedCandidate = LeadEvidence &
+  (
+    | {
+        decision: 'verifiedWeb'
+        channel: 'web'
+        initialAssignee: string
+        assignmentEventId: string
+      }
+    | { decision: 'verifiedCall'; channel: 'call'; receipt: string }
+  )
+export type Candidate = Unverified | VerifiedCandidate
 
 export async function checkCooldown(db: PoolClient) {
   if (
@@ -202,7 +208,7 @@ function noticeConflicts(
 async function verifyWeb(
   db: PoolClient,
   scope: Scope,
-  candidate: Candidate,
+  candidate: Unverified,
   local: LocalEvidence,
   signal: AbortSignal,
 ): Promise<Candidate> {
@@ -230,6 +236,7 @@ async function verifyWeb(
         'rest_unavailable_or_invalid',
         'lead_join_missing',
         'history_incomplete',
+        'history_no_progress',
         'history_cursor_loop',
         'unsafe_history_cursor',
         'history_id_conflict',
@@ -255,7 +262,12 @@ async function verifyWeb(
   }
   if (noticeConflicts(local, web))
     return { ...verified, reason: 'notice_conflict' }
-  return { ...verified, decision: 'verifiedWeb', reason: 'initial_assignment' }
+  return {
+    ...verified,
+    channel: 'web',
+    decision: 'verifiedWeb',
+    reason: 'initial_assignment',
+  }
 }
 
 async function scopedLead(
@@ -284,7 +296,7 @@ async function scopedLead(
 }
 
 function verifyCall(
-  candidate: Candidate,
+  candidate: Unverified,
   local: LocalEvidence,
   receipt: Receipt,
 ): Candidate {
@@ -297,6 +309,7 @@ function verifyCall(
     return { ...candidate, reason: 'creation_conflict' }
   return {
     ...candidate,
+    channel: 'call',
     decision: 'verifiedCall',
     reason: 'creation_receipt',
     receipt: receipt.eventId,
@@ -310,7 +323,7 @@ function channelFor(local: LocalEvidence, web: boolean, receipt?: Receipt) {
   return local.cached ? 'call' : 'other'
 }
 
-async function classify(
+export async function classifyHistoricalLead(
   db: PoolClient,
   scope: Scope,
   leadId: number,
@@ -366,7 +379,13 @@ export async function historicalCandidates(
   for (const id of [...ids].sort((a, b) => a - b)) {
     if (selected && !selected.includes(id)) continue
     signal.throwIfAborted()
-    const decision = await classify(db, scope, id, proof.get(id), signal)
+    const decision = await classifyHistoricalLead(
+      db,
+      scope,
+      id,
+      proof.get(id),
+      signal,
+    )
     if (decision) candidates.push(decision)
   }
   return { sourceCount: ids.size, candidates }
