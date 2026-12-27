@@ -641,6 +641,41 @@ test('holds a call if the reviewed cached creation time disappears', async () =>
   expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
 })
 
+test('a cached timestamp lost at transaction entry stays held after restoration', async () => {
+  const apply = await previewVerifiedCall()
+  pool.once('acquire', (client) => {
+    const query = client.query
+    client.query = new Proxy(query, {
+      apply(target, receiver, params) {
+        if (params[0] === 'BEGIN ISOLATION LEVEL SERIALIZABLE') {
+          client.query = query
+          return client
+            .query(
+              'UPDATE nutshell_leads SET nutshell_created_at=NULL WHERE nutshell_lead_id=1',
+            )
+            .then(() => Reflect.apply(target, receiver, params))
+        }
+        return Reflect.apply(target, receiver, params)
+      },
+    })
+  })
+  const held = {
+    enrolledLeadIds: [],
+    report: {
+      held: 1,
+      failed: 0,
+      unfinished: 0,
+      reasons: { evidence_changed: 1 },
+    },
+  }
+  expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+  await pool.query(
+    "UPDATE nutshell_leads SET nutshell_created_at='2026-01-01' WHERE nutshell_lead_id=1",
+  )
+  expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
+})
+
 test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
   const result = await backfillHistoricalLeads(await previewVerifiedCall())
   expect(result.enrolledLeadIds).toEqual([1])
@@ -704,6 +739,7 @@ test('resumes after a failed queue write without undoing the committed lead or t
     expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
       newlyEnrolled: 1,
       failed: 1,
+      unfinished: 1,
       reasons: { constraint_violation: 1 },
     })
     const audit = readFileSync(`${manifest}.audit`, 'utf8')
@@ -720,6 +756,7 @@ test('resumes after a failed queue write without undoing the committed lead or t
   expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
     newlyEnrolled: 2,
     failed: 0,
+    unfinished: 0,
   })
   expect(
     (
@@ -1151,24 +1188,68 @@ test('retains two PDF versions for one attachment occurrence', async () => {
   })
 })
 
-test('pauses on a historical file parent mismatch without losing the captured body', async () => {
-  const provider = await enrollWorkerPair()
-  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-    const response = await provider(input, init)
-    if (!input.endsWith('/301-emails')) return response
-    const detail = await response.json()
-    detail.files[0].links.parent.id = '999-emails'
-    return Response.json(detail)
-  })
-  await expectHistoricalPause('pdf')
-  expect(
-    (await pool.query('SELECT email_id,content_state FROM lead_email_versions'))
-      .rows,
-  ).toEqual([{ email_id: '301-emails', content_state: 'captured' }])
-  expect(
-    (await pool.query('SELECT FROM lead_document_attachments')).rowCount,
-  ).toBe(0)
-})
+test.each(['parent', 'href'])(
+  'pauses on a historical file %s mismatch without losing the captured body',
+  async (field) => {
+    const provider = await enrollWorkerPair()
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const response = await provider(input, init)
+      if (!input.endsWith('/301-emails')) return response
+      const detail = await response.json()
+      if (field === 'parent') detail.files[0].links.parent.id = '999-emails'
+      else
+        detail.files[0].href = detail.files[0].href.replace(
+          '301-emails',
+          '999-emails',
+        )
+      return Response.json(detail)
+    })
+    await expectHistoricalPause('pdf')
+    expect(
+      (
+        await pool.query(
+          'SELECT email_id,content_state FROM lead_email_versions',
+        )
+      ).rows,
+    ).toEqual([{ email_id: '301-emails', content_state: 'captured' }])
+    expect(
+      (await pool.query('SELECT FROM lead_document_attachments')).rowCount,
+    ).toBe(0)
+  },
+)
+
+test.each(['payload', 'row', 'network', 'rpc'])(
+  'a second timeline page %s failure pauses historical work at the last checkpoint',
+  async (failure) => {
+    const provider = await enrollWorkerPair()
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      if (!input.endsWith('/json')) return provider(input, init)
+      const { params } = JSON.parse(String(init.body))
+      if (params.query.id !== 1) return provider(input, init)
+      if (params.page === 1)
+        return Response.json({
+          result: Array.from({ length: 100 }, (_, index) => ({
+            id: index + 301,
+            entityType: 'Emails',
+            leads: [1],
+          })),
+        })
+      if (failure === 'network') throw new Error('connection lost')
+      if (failure === 'rpc')
+        return Response.json({ error: { code: 500 }, result: [] })
+      return Response.json({
+        result: failure === 'row' ? [{ entityType: 'Emails' }] : null,
+      })
+    })
+    await expectHistoricalPause('timeline')
+    const { rows } = await pool.query(
+      'SELECT email_capture FROM web_leads ORDER BY lead_id',
+    )
+    expect(rows[0].email_capture.scan.nextPage).toBe(2)
+    expect(rows[0].email_capture.scan.pending).toHaveLength(100)
+    expect(rows[1].email_capture).toBeNull()
+  },
+)
 
 test('publishes the historical pause even when the failed listing cannot be recorded', async () => {
   const provider = await enrollWorkerPair()
