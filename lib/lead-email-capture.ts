@@ -16,6 +16,7 @@ import {
 import {
   NutshellHttpError,
   NutshellIdentityError,
+  NutshellPagingError,
   nutshellRequest,
   workerRetryAt,
 } from './nutshell'
@@ -135,10 +136,11 @@ function classifyTimelineRow(
   row: unknown,
   crmLeadId: number,
 ): DiscoveredEmail | null {
-  if (!z.object({ entityType: z.literal('Emails') }).safeParse(row).success)
-    return null
+  const entity = z.object({ entityType: z.string().min(1) }).safeParse(row)
+  if (!entity.success) throw new NutshellPagingError('Malformed timeline row')
+  if (entity.data.entityType !== 'Emails') return null
   const parsed = timelineEmailIdentity.safeParse(row)
-  if (!parsed.success) throw new Error('Malformed timeline email')
+  if (!parsed.success) throw new NutshellPagingError('Malformed timeline email')
   const associations = timelineAssociations.safeParse(row)
   const uniqueLeads = [
     ...new Set(associations.success ? associations.data.leads : []),
@@ -193,9 +195,14 @@ async function listTimelineEmails(
       },
       credentials,
       signal,
-    )
-    if (response.error || !Array.isArray(response.result))
-      throw new Error('Timeline lookup unavailable')
+    ).catch((error: unknown) => {
+      if (error instanceof NutshellHttpError && error.retryAt) throw error
+      throw new NutshellPagingError('Timeline lookup unavailable', {
+        cause: error,
+      })
+    })
+    if (response?.error || !Array.isArray(response?.result))
+      throw new NutshellPagingError('Timeline lookup unavailable')
     mergeTimelinePage(seen, response.result, crmLeadId)
     const progress = {
       emails: [...seen.values()],
@@ -476,21 +483,26 @@ async function checkpointEmailScan(
   Object.assign(claim, nextClaim)
 }
 
-async function executeEmailSync(options: {
+type EmailCaptureInput = {
   crmLeadId: number
   mode: TimelineCapture
-  requestId: string | null
-  previousCount: number
-  previousScan: EmailCaptureState['scan']
   accountId: string
   encryptionKey: Buffer
   credentials: string
   signal: AbortSignal
-  checkpoint: (
-    scan: NonNullable<EmailCaptureState['scan']>,
-    count: number,
-  ) => Promise<void>
-}) {
+}
+
+async function executeEmailSync(
+  options: EmailCaptureInput & {
+    requestId: string | null
+    previousCount: number
+    previousScan: EmailCaptureState['scan']
+    checkpoint: (
+      scan: NonNullable<EmailCaptureState['scan']>,
+      count: number,
+    ) => Promise<void>
+  },
+) {
   const contactEmails = await loadVerifiedLeadContactEmails(
     options.crmLeadId,
     options.accountId,
@@ -547,14 +559,7 @@ async function executeEmailSync(options: {
 }
 
 async function captureEmailBatch(
-  options: {
-    crmLeadId: number
-    mode: TimelineCapture
-    accountId: string
-    encryptionKey: Buffer
-    credentials: string
-    signal: AbortSignal
-  },
+  options: EmailCaptureInput,
   batch: DiscoveredEmail[],
   contactEmails: ReturnType<typeof linkedContactEmails>,
 ) {

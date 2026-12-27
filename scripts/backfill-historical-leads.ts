@@ -598,7 +598,10 @@ export async function backfillHistoricalLeads(
       ),
       controls: await retainedEvidence(db, opts.scope.accountId, controls),
       ...retained,
-      unfinished: batch.filter(({ leadId }) => !latest.has(leadId)).length,
+      unfinished: batch.filter(({ leadId }) => {
+        const status = latest.get(leadId)?.status
+        return status === undefined || status === 'failed'
+      }).length,
     }
     return { runId, digest, enrolledLeadIds, report }
   } catch (error) {

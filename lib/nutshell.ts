@@ -13,6 +13,7 @@ export function retryAt(value: string | null, fallback: number) {
 }
 
 export class NutshellIdentityError extends Error {}
+export class NutshellPagingError extends Error {}
 
 export class NutshellHttpError extends Error {
   readonly status: number
@@ -31,7 +32,11 @@ export class NutshellHttpError extends Error {
 }
 
 export function workerRetryAt(error: unknown, historical: boolean) {
-  if (historical && error instanceof NutshellIdentityError)
+  if (
+    historical &&
+    (error instanceof NutshellIdentityError ||
+      error instanceof NutshellPagingError)
+  )
     return new Date(Date.now() + 60_000).toISOString()
   if (
     error instanceof NutshellHttpError &&

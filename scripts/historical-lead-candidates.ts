@@ -250,6 +250,13 @@ export async function checkEnrollmentEvidence(
   const local = await readLocal(db, candidate.leadId)
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
+    candidate.decision === 'verifiedCall' &&
+    (!local.cached ||
+      (local.cachedCreatedAt?.toISOString() ?? null) !==
+        candidate.cachedCreatedAt)
+  )
+    return 'evidence_changed' as const
+  if (
     candidate.decision === 'verifiedWeb' &&
     noticeConflicts(local, {
       assigneeId: candidate.initialAssignee,
@@ -355,13 +362,6 @@ function verifyCall(
   }
 }
 
-function channelFor(local: LocalEvidence, web: boolean, receipt?: Receipt) {
-  if (local.channel) return local.channel
-  if (receipt) return 'call'
-  if (web) return 'web'
-  return local.cached ? 'call' : 'other'
-}
-
 export async function classifyHistoricalLead(
   context: RunContext,
   leadId: number,
@@ -371,26 +371,32 @@ export async function classifyHistoricalLead(
   if (!lead) return null
   const { created, sourceIds } = lead
   const local = await readLocal(context.db, leadId)
-  const web = sourceIds.some(isEligibleWebSource)
-  const candidate: Candidate = {
+  const inventory = context.scope.inventory
+  const candidate: Unverified = {
     leadId,
     createdAt: created.toISOString(),
     sourceIds,
     notice: local.notice,
-    channel: channelFor(local, web, receipt),
+    channel: local.cached ? 'call' : 'other',
     decision: 'held',
-    reason: 'creation_unverified',
+    reason: inventory ? 'inventory_only' : 'creation_unverified',
   }
   if (local.channel)
     return {
       ...candidate,
+      channel: local.channel,
       decision: 'alreadyEnrolled',
       reason: 'existing_enrollment',
     }
-  if (context.scope.inventory) return { ...candidate, reason: 'inventory_only' }
-  if (receipt) return verifyCall(candidate, local, receipt)
-  if (web) return verifyWeb(context, candidate, local)
-  if (local.cached || local.notice !== 'none') return candidate
+  if (receipt) {
+    candidate.channel = 'call'
+    return inventory ? candidate : verifyCall(candidate, local, receipt)
+  }
+  if (sourceIds.some(isEligibleWebSource)) {
+    candidate.channel = 'web'
+    return inventory ? candidate : verifyWeb(context, candidate, local)
+  }
+  if (inventory || local.cached || local.notice !== 'none') return candidate
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
 

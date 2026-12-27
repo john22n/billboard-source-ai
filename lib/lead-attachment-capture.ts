@@ -329,7 +329,8 @@ async function downloadFile(
   if (file.mimetype !== 'application/pdf') return { state: 'unsupported' }
   const expectedUrl = `${origin}/rest/emails/${emailId}/files/${file.id}`
   try {
-    if (file.href !== expectedUrl) throw new CaptureFailure('quarantined')
+    if (file.href !== expectedUrl)
+      throw new NutshellIdentityError('Attachment URL mismatch')
     const download = await requestBytes(
       expectedUrl,
       credentials,
