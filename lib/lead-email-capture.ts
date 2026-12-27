@@ -7,8 +7,12 @@ import {
   createAttachmentCapture,
   timelineReviewer,
 } from './lead-attachment-capture'
-import { historicalJobPrefix } from './lead-tracking-jobs'
-import { nutshellRequest } from './nutshell'
+import {
+  historicalCooldown,
+  historicalJobPrefix,
+  pauseHistoricalJobs,
+} from './lead-tracking-jobs'
+import { NutshellHttpError, nutshellRequest } from './nutshell'
 
 const origin = 'https://app.nutshell.com'
 const SCAN_VERSION = 2
@@ -92,8 +96,7 @@ async function loadVerifiedLeadContactEmails(
     cache: 'no-store',
     redirect: 'error',
   })
-  if (!response.ok)
-    throw new Error(`Lead identity check failed (HTTP ${response.status})`)
+  if (!response.ok) throw new NutshellHttpError(response)
   const parsed = z
     .object({
       meta: z.object({ instanceId: z.string() }),
@@ -257,6 +260,7 @@ function buildLeaseClaim(
 
 type CaptureLead = {
   channel: 'call' | 'web'
+  historical: boolean
   nutshellLeadId: number
   closedAt: Date | null
   emailCapture: EmailCaptureState | null
@@ -265,7 +269,9 @@ type CaptureLead = {
 
 const dueCaptureCandidates = `
     WITH candidates AS (
-      SELECT t.channel, t.lead_id, coalesce(l.closed_at,
+      SELECT t.channel, t.lead_id,
+        t.lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4)) AS historical,
+        coalesce(l.closed_at,
         CASE WHEN pg_input_is_valid(s.snapshot->>'closedAt', 'timestamp with time zone')
           THEN (s.snapshot->>'closedAt')::timestamptz END) AS closed_at,
         coalesce(l.email_capture, w.email_capture) AS checkpoint,
@@ -277,13 +283,14 @@ const dueCaptureCandidates = `
       WHERE $1::integer IS NULL OR t.lead_id = $1
     ), due AS (
       SELECT * FROM candidates
-      WHERE $1 IS NOT NULL OR checkpoint IS NULL
+      WHERE NOT (historical AND ${historicalCooldown})
+        AND ($1 IS NOT NULL OR checkpoint IS NULL
         OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
-        OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
+        OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL))
       ORDER BY request_id IS NULL,
         ($1 IS NULL AND request_id IS NULL
           AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint ? 'scan')
-          AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4))),
+          AND historical),
         checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
     )`
 
@@ -303,7 +310,7 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
     rows: [lead],
   } = await pool.query<CaptureLead>(
     `${dueCaptureCandidates}
-     SELECT channel, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
+     SELECT channel, historical, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
             checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due`,
     [leadId, now, 1, historicalJobPrefix],
   )
@@ -462,6 +469,7 @@ async function checkpointEmailScan(
 
 async function executeEmailSync(options: {
   crmLeadId: number
+  historical: boolean
   requestId: string | null
   previousCount: number
   previousScan: EmailCaptureState['scan']
@@ -532,6 +540,7 @@ async function executeEmailSync(options: {
 async function captureEmailBatch(
   options: {
     crmLeadId: number
+    historical: boolean
     accountId: string
     encryptionKey: Buffer
     credentials: string
@@ -544,6 +553,7 @@ async function captureEmailBatch(
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
     automaticTimeline: true,
+    pauseOnThrottle: options.historical,
     participants: {
       ...contactEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
@@ -619,6 +629,12 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
   }
 }
 
+function historicalRetryAt(historical: boolean, error: unknown) {
+  return historical && error instanceof NutshellHttpError
+    ? error.retryAt
+    : undefined
+}
+
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
@@ -645,6 +661,7 @@ export async function processEmailCapture(
   try {
     result = await executeEmailSync({
       crmLeadId: lead.nutshellLeadId,
+      historical: lead.historical,
       requestId: lead.emailCaptureRequestId,
       ...resumeEmailScan(previous),
       checkpoint: (scan, count) =>
@@ -657,6 +674,8 @@ export async function processEmailCapture(
     result.scan = claim.scan
     result.knownEmailCount = claim.knownEmailCount ?? result.knownEmailCount
     lastError = 'Email capture failed; inspect capture-run evidence'
+    const retryAt = historicalRetryAt(lead.historical, error)
+    if (retryAt) await pauseHistoricalJobs(await getPgPool(), retryAt)
     throw error
   } finally {
     await saveEmailCaptureOutcome({
@@ -678,23 +697,31 @@ export async function processEmailCaptureBatch() {
   const signal = AbortSignal.timeout(270_000)
   const batchSize = 1000
   const pool = await getPgPool()
-  const { rows: due } = await pool.query<{ lead_id: number }>(
-    `${dueCaptureCandidates} SELECT lead_id FROM due`,
-    [null, new Date(), batchSize + 1, historicalJobPrefix],
-  )
+  const { rows: due } = await pool.query<{
+    lead_id: number
+    historical: boolean
+  }>(`${dueCaptureCandidates} SELECT lead_id, historical FROM due`, [
+    null,
+    new Date(),
+    batchSize + 1,
+    historicalJobPrefix,
+  ])
   if (!due.length) return { state: 'idle' }
   let processed = 0
   let failed = 0
   let partial = 0
-  for (const { lead_id: id } of due.slice(0, batchSize)) {
+  let paused = false
+  for (const { lead_id: id, historical } of due.slice(0, batchSize)) {
     if (signal.aborted) break
+    if (historical && paused) continue
     try {
       const result = await processEmailCapture(
         id,
         AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
       )
       if (['partial', 'busy'].includes(result.state)) partial++
-    } catch {
+    } catch (error) {
+      paused ||= Boolean(historicalRetryAt(historical, error))
       failed++
     }
     processed++

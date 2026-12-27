@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
+import { historicalCooldown } from '../lib/lead-tracking-jobs'
 import {
   assignmentGaps,
   hydrateLead,
@@ -83,6 +84,7 @@ export type VerifiedCandidate = LeadEvidence &
     | {
         decision: 'verifiedWeb'
         channel: 'web'
+        allSourceIds: number[]
         initialAssignee: string
         assignmentEventId: string
       }
@@ -116,13 +118,7 @@ export class HistoricalLeadError extends Error {
 }
 
 export async function checkCooldown(db: PoolClient) {
-  if (
-    (
-      await db.query(
-        'SELECT FROM lead_discovery_state WHERE api_cooldown_until > now()',
-      )
-    ).rowCount
-  )
+  if ((await db.query(`SELECT WHERE ${historicalCooldown}`)).rowCount)
     throw new HistoricalLeadError('api_cooldown')
 }
 
@@ -286,6 +282,7 @@ async function verifyWeb(
     throw new HistoricalLeadError('identity_mismatch')
   const verified = {
     ...candidate,
+    allSourceIds: candidate.sourceIds,
     sourceIds: web.sourceIds,
     initialAssignee: web.assigneeId,
     assignmentEventId: web.assignmentEventId,

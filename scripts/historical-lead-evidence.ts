@@ -17,7 +17,7 @@ export async function retainedEvidence(
   ), coverage AS (
     SELECT *, scan->>'paginationComplete'='true' AND scan->>'lastSyncedAt' IS NOT NULL AS scanned FROM cohort
   ), latest AS (
-    SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item FROM email_manifest_observations
+    SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item,ended_at FROM email_manifest_observations
     WHERE account_id=$1 AND lead_id=ANY($2::int[]) ORDER BY lead_id,email_id,started_at DESC,run_id DESC
   ), attribution AS (
     SELECT a.* FROM public.email_attribution_at('infinity') a JOIN cohort c USING(record_id)
@@ -29,17 +29,24 @@ export async function retainedEvidence(
     SELECT f.state,NOT a.disputed AND a.version_id IS NOT NULL AS verified
     FROM lead_document_attachments f JOIN cohort c ON c.record_id=f.lead_id
     LEFT JOIN attribution a ON a.record_id=f.lead_id AND a.email_id=f.email_id
+  ), retained AS (
+    SELECT (SELECT count(*)::int FROM versions) AS "emailVersions",
+      (SELECT count(*)::int FROM files WHERE state='captured') AS "attachmentVersions",
+      (SELECT count(*)::int FROM lead_note_versions n JOIN cohort c ON c.record_id=n.lead_id) AS "noteVersions"
   ) SELECT count(*) FILTER(WHERE observed)::int AS observed,count(*) FILTER(WHERE scanned)::int AS scanned,
     count(*) FILTER(WHERE (observed AND scanned) IS NOT TRUE)::int AS pending,
     (SELECT count(DISTINCT email_id)::int FROM versions) AS messages,
-    (SELECT count(*)::int FROM versions) AS "sourceVersions",
+    (SELECT "emailVersions" FROM retained) AS "emailVersions",
+    (SELECT "attachmentVersions" FROM retained) AS "attachmentVersions",
+    (SELECT "noteVersions" FROM retained) AS "noteVersions",
+    (SELECT "emailVersions" + "attachmentVersions" + "noteVersions" FROM retained) AS "sourceVersions",
     (SELECT count(*)::int FROM versions WHERE content_state='captured') AS "capturedBodies",
     (SELECT count(*)::int FROM versions WHERE content_state='captured' AND verified) AS "verifiedBodies",
     (SELECT count(*)::int FROM files WHERE state='captured' AND verified) AS attachments,
     (SELECT count(*)::int FROM files WHERE state='unsupported') AS "unsupportedFiles",
     (SELECT count(*)::int FROM attribution WHERE disputed) AS disputed,
     (SELECT count(*)::int FROM latest LEFT JOIN attribution USING(lead_id,email_id)
-      WHERE disputed OR state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
+      WHERE ended_at IS NULL OR disputed OR state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
       OR EXISTS (SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'))
        + count(*) FILTER(WHERE scan->>'lastError' IS NOT NULL)::int AS "captureGaps"
     FROM coverage`,

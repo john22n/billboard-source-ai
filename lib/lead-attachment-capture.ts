@@ -10,6 +10,7 @@ import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { communicationKind, type Participants } from './email-classification'
 import { emailPricingSignals } from './email-pricing-signals'
+import { NutshellHttpError } from './nutshell'
 import { trackingCandidates } from '@/db/schema'
 import {
   leadRecords,
@@ -188,6 +189,24 @@ class CaptureFailure extends Error {
   }
 }
 
+function propagateThrottle(error: unknown, pauseOnThrottle?: boolean) {
+  if (pauseOnThrottle && error instanceof NutshellHttpError && error.retryAt)
+    throw error
+}
+
+function captureFailureCode(error: unknown) {
+  if (error instanceof CaptureFailure) return error.code
+  if (error instanceof NutshellHttpError) return 'inaccessible'
+}
+
+function hasCaptureGap(entry: ManifestEntry) {
+  return (
+    !['completed', 'captured', 'rejected'].includes(entry.state) ||
+    entry.contentState === 'missing' ||
+    entry.files?.some((file) => file.state !== 'captured')
+  )
+}
+
 function findRequestedNote(rows: unknown[], noteId: number, crmLeadId: number) {
   const matches = rows.filter(
     (row) => z.object({ id: leadIdSchema }).safeParse(row).data?.id === noteId,
@@ -238,9 +257,8 @@ async function requestBytes(
   })
   if (response.status !== 200 || response.redirected || !response.body) {
     await response.body?.cancel()
-    throw new CaptureFailure(
-      response.status === 206 ? 'truncated' : 'inaccessible',
-    )
+    if (response.status === 206) throw new CaptureFailure('truncated')
+    throw new NutshellHttpError(response)
   }
   const length = response.headers.get('content-length')
   if (length && (!/^\d+$/.test(length) || Number(length) > limit)) {
@@ -290,6 +308,7 @@ async function downloadFile(
   file: File,
   credentials: string,
   signal?: AbortSignal,
+  pauseOnThrottle?: boolean,
 ): Promise<{ state: AttachmentCaptureState; bytes?: Buffer }> {
   if (file.deletedTime != null || !file.isAvailable)
     return { state: 'unavailable' }
@@ -311,8 +330,9 @@ async function downloadFile(
       throw new CaptureFailure('quarantined')
     return { state: 'captured', bytes: download.bytes }
   } catch (error) {
+    propagateThrottle(error, pauseOnThrottle)
     return {
-      state: error instanceof CaptureFailure ? error.code : 'inaccessible',
+      state: captureFailureCode(error) ?? 'inaccessible',
     }
   }
 }
@@ -383,6 +403,7 @@ async function retainReviewedRejections(
 
 export function createAttachmentCapture(options: {
   automaticTimeline?: true
+  pauseOnThrottle?: boolean
   participants?: Participants
   pool: Pool
   accountId: string
@@ -449,6 +470,7 @@ export function createAttachmentCapture(options: {
       file,
       credentials,
       options.signal,
+      options.pauseOnThrottle,
     )
     const sha256 = bytes ? hash(bytes) : null
     const metadata = fileMetadata(emailId, file)
@@ -768,10 +790,9 @@ export function createAttachmentCapture(options: {
         } catch (error) {
           entry.state = 'listing_failed'
           entry.failure =
-            error instanceof CaptureFailure
-              ? error.code
-              : 'invalid_or_unavailable_response'
+            captureFailureCode(error) ?? 'invalid_or_unavailable_response'
           await save()
+          propagateThrottle(error, options.pauseOnThrottle)
           return
         }
         pagesRetrieved++
@@ -877,25 +898,21 @@ export function createAttachmentCapture(options: {
         await save()
       }
       for (const source of scope.notes) await captureNote(source)
-      const gaps = manifest.some(
-        (e) =>
-          !['completed', 'captured', 'rejected'].includes(e.state) ||
-          e.contentState === 'missing' ||
-          e.files?.some((f) => f.state !== 'captured'),
-      )
+      const gaps = manifest.some(hasCaptureGap)
       const state = !gaps ? 'completed' : pagesRetrieved ? 'partial' : 'failed'
       await database
         .update(leadCaptureRuns)
         .set({ state, endedAt: sql`clock_timestamp()` })
         .where(eq(leadCaptureRuns.id, run.id))
       return { id: run.id, state }
-    } catch {
+    } catch (error) {
       if (runId)
         await database
           .update(leadCaptureRuns)
           .set({ state: 'failed', endedAt: sql`clock_timestamp()` })
           .where(eq(leadCaptureRuns.id, runId))
           .catch(() => {})
+      propagateThrottle(error, options.pauseOnThrottle)
       throw new Error('Capture failed; inspect the local capture-run log')
     } finally {
       try {
