@@ -924,6 +924,103 @@ test('reconciles a cancellation between commit and audit while live work compete
   ])
 })
 
+test('publishes an apply pause even if private cooldown storage fails', async () => {
+  const { digest } = await backfillHistoricalLeads(args)
+  const rename = files.rename
+  const storage = vi
+    .spyOn(files, 'rename')
+    .mockImplementation(async (from, to) => {
+      if (String(to).endsWith('.cooldown')) throw new Error('disk_full')
+      await rename(from, to)
+    })
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
+  try {
+    await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
+      'disk_full',
+    )
+    expect(
+      (
+        await pool.query(
+          'SELECT FROM rate_limit_buckets WHERE reset_at > now()',
+        )
+      ).rowCount,
+    ).toBe(1)
+  } finally {
+    storage.mockRestore()
+  }
+})
+
+test.each(['outcome', 'email'])(
+  'a live %s throttle defers historical jobs but allows a fresh webhook on a backfilled lead',
+  async (stage) => {
+    const { processLeadTracking } = await import('../lib/lead-tracking')
+    const { processEmailCaptureBatch } =
+      await import('../lib/lead-email-capture')
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+      INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
+    const worker =
+      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
+    expect(await worker()).toMatchObject({ failed: 1 })
+    syntheticCrm([1, 5])
+    await pool.query(
+      `UPDATE web_leads SET email_capture_request_id='fresh' WHERE lead_id=1`,
+    )
+    await processEmailCaptureBatch()
+    expect(
+      (
+        await pool.query(
+          'SELECT email_capture_request_id, email_capture FROM web_leads WHERE lead_id=1',
+        )
+      ).rows[0],
+    ).toMatchObject({
+      email_capture_request_id: null,
+      email_capture: { paginationComplete: true },
+    })
+    expect(await processLeadTracking()).toMatchObject({
+      processed: stage === 'email' ? 1 : 0,
+    })
+  },
+)
+
+test.each(['outcome', 'contact', 'email'])(
+  'a mismatched historical %s identity pauses both workers before the next lead',
+  async (stage) => {
+    const { processLeadTracking } = await import('../lib/lead-tracking')
+    const { processEmailCaptureBatch } =
+      await import('../lib/lead-email-capture')
+    writeScope({ limit: 2 })
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    emailProvider(false)
+    const provider = fetch
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const response = await provider(input, init)
+      if (stage === 'outcome' && input.endsWith('/json')) {
+        const { result } = await response.json()
+        return Response.json({ result: { ...result, id: 99 } })
+      }
+      if (input.endsWith(stage === 'contact' ? '-leads' : '-emails'))
+        return Response.json({
+          ...(await response.json()),
+          meta: { instanceId: 'wrong' },
+        })
+      return response
+    })
+    const worker =
+      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
+    expect(await worker()).toMatchObject({ failed: 1 })
+    syntheticCrm([1, 2])
+    expect(await processLeadTracking()).toMatchObject({
+      processed: 0,
+      pending: 2,
+    })
+    expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+  },
+)
+
 test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
   'a throttled %s request pauses both historical workers across batches',
   async (stage) => {
