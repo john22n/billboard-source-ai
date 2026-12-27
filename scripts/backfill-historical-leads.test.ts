@@ -278,6 +278,23 @@ test('only an authenticated tick can claim a database approval, once across conc
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(2)
 })
 
+test('a database pause during provider checks prevents the pending enrollment and job from committing', async () => {
+  await scheduleDaily([1])
+  const provider = fetch
+  vi.stubGlobal('fetch', async (...request: Parameters<typeof fetch>) => {
+    await pool.query(
+      "UPDATE historical_lead_runs SET status='paused' WHERE status='scheduled'",
+    )
+    return provider(...request)
+  })
+  await cron()
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
+  expect(
+    (await pool.query('SELECT status FROM historical_lead_runs')).rows,
+  ).toEqual([{ status: 'paused' }])
+})
+
 test('one approval freezes the full list, runs once per UTC day and stops after the final partial batch', async () => {
   const ids = Array.from({ length: 27 }, (_, index) => index + 10)
   const { approve } = await scheduleDaily(ids)
