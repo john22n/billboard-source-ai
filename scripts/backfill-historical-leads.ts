@@ -161,6 +161,10 @@ function selected(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
     .slice(0, manifest.scope.limit)
 }
 
+function selectedLeadIds(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
+  return selected(manifest).map(({ leadId }) => leadId)
+}
+
 async function checkDatabaseAccount(db: PoolClient, accountId: string) {
   const other = await db.query(
     'SELECT FROM lead_records WHERE account_id <> $1 LIMIT 1',
@@ -178,9 +182,10 @@ async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
     runId: randomUUID(),
     previewedAt: new Date().toISOString(),
     receiptsDigest,
-    selectedLeadIds: selected({ scope, candidates: decisions.candidates }).map(
-      (candidate) => candidate.leadId,
-    ),
+    selectedLeadIds: selectedLeadIds({
+      scope,
+      candidates: decisions.candidates,
+    }),
     ...decisions,
   }
   const text = JSON.stringify(manifest)
@@ -226,8 +231,12 @@ async function reserveAccount(db: PoolClient, opts: Options) {
 
 async function saveCooldown(db: PoolClient, opts: Options, error: unknown) {
   if (!(error instanceof NutshellHttpError && error.retryAt)) return
-  await replacePrivateFile(opts.cooldownPath, error.retryAt)
-  if (opts.approval !== undefined) await pauseHistoricalJobs(db, error.retryAt)
+  try {
+    await replacePrivateFile(opts.cooldownPath, error.retryAt)
+  } finally {
+    if (opts.approval !== undefined)
+      await pauseHistoricalJobs(db, error.retryAt)
+  }
 }
 
 function trackingJob(candidate: VerifiedCandidate, runId: string) {
@@ -359,10 +368,7 @@ async function approvedManifest(opts: Options) {
   if (
     digest !== opts.approval ||
     !isDeepStrictEqual(opts.scope, manifest.scope) ||
-    !isDeepStrictEqual(
-      manifest.selectedLeadIds,
-      selected(manifest).map((candidate) => candidate.leadId),
-    ) ||
+    !isDeepStrictEqual(manifest.selectedLeadIds, selectedLeadIds(manifest)) ||
     opts.receiptsDigest !== manifest.receiptsDigest
   )
     throw new Error('approval_mismatch')
@@ -493,7 +499,11 @@ async function preflight(
     return ready
   } catch (error) {
     recordFailure(audit, error, checkingLeadId)
-    await replacePrivateFile(path, audit)
+    try {
+      await saveCooldown(db, opts, error)
+    } finally {
+      await replacePrivateFile(path, audit)
+    }
     throw error
   }
 }
@@ -594,10 +604,14 @@ export async function backfillHistoricalLeads(
     }
     return { runId, digest, enrolledLeadIds, report }
   } catch (error) {
-    await saveCooldown(db, opts, error)
+    if (opts.approval === undefined) await saveCooldown(db, opts, error)
     throw error
   } finally {
-    db.release(true)
+    try {
+      await db.query('SELECT pg_advisory_unlock_all()')
+    } finally {
+      db.release(true)
+    }
   }
 }
 

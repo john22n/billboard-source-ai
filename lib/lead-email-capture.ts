@@ -12,7 +12,12 @@ import {
   historicalJobPrefix,
   pauseHistoricalJobs,
 } from './lead-tracking-jobs'
-import { NutshellHttpError, nutshellRequest } from './nutshell'
+import {
+  NutshellHttpError,
+  NutshellIdentityError,
+  nutshellRequest,
+  workerRetryAt,
+} from './nutshell'
 
 const origin = 'https://app.nutshell.com'
 const SCAN_VERSION = 2
@@ -118,7 +123,7 @@ async function loadVerifiedLeadContactEmails(
     parsed.meta.instanceId !== accountId ||
     parsed.leads[0].id !== `${crmLeadId}-leads`
   )
-    throw new Error('Lead account mismatch')
+    throw new NutshellIdentityError('Lead account mismatch')
   return linkedContactEmails(
     parsed.leads[0].links?.contacts ?? [],
     parsed.contacts,
@@ -268,9 +273,8 @@ type CaptureLead = {
 }
 
 const dueCaptureCandidates = `
-    WITH candidates AS (
+    WITH enrolled AS (
       SELECT t.channel, t.lead_id,
-        t.lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4)) AS historical,
         coalesce(l.closed_at,
         CASE WHEN pg_input_is_valid(s.snapshot->>'closedAt', 'timestamp with time zone')
           THEN (s.snapshot->>'closedAt')::timestamptz END) AS closed_at,
@@ -281,16 +285,17 @@ const dueCaptureCandidates = `
       LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
       LEFT JOIN lead_tracking_state s ON s.lead_id = w.lead_id
       WHERE $1::integer IS NULL OR t.lead_id = $1
+    ), candidates AS (
+      SELECT *, request_id IS NULL AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint ? 'scan')
+        AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4)) AS historical
+      FROM enrolled
     ), due AS (
       SELECT * FROM candidates
       WHERE NOT (historical AND ${historicalCooldown})
         AND ($1 IS NOT NULL OR checkpoint IS NULL
         OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
         OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL))
-      ORDER BY request_id IS NULL,
-        ($1 IS NULL AND request_id IS NULL
-          AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint ? 'scan')
-          AND historical),
+      ORDER BY request_id IS NULL, historical,
         checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
     )`
 
@@ -553,7 +558,7 @@ async function captureEmailBatch(
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
     automaticTimeline: true,
-    pauseOnThrottle: options.historical,
+    historical: options.historical,
     participants: {
       ...contactEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
@@ -629,12 +634,6 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
   }
 }
 
-function historicalRetryAt(historical: boolean, error: unknown) {
-  return historical && error instanceof NutshellHttpError
-    ? error.retryAt
-    : undefined
-}
-
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
@@ -674,7 +673,7 @@ export async function processEmailCapture(
     result.scan = claim.scan
     result.knownEmailCount = claim.knownEmailCount ?? result.knownEmailCount
     lastError = 'Email capture failed; inspect capture-run evidence'
-    const retryAt = historicalRetryAt(lead.historical, error)
+    const retryAt = workerRetryAt(error, lead.historical)
     if (retryAt) await pauseHistoricalJobs(await getPgPool(), retryAt)
     throw error
   } finally {
@@ -721,7 +720,7 @@ export async function processEmailCaptureBatch() {
       )
       if (['partial', 'busy'].includes(result.state)) partial++
     } catch (error) {
-      paused ||= Boolean(historicalRetryAt(historical, error))
+      paused ||= Boolean(workerRetryAt(error, historical))
       failed++
     }
     processed++

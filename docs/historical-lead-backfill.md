@@ -38,7 +38,9 @@ Apply checks the whole unfinished batch before enrollment, then checks each cand
 
 Inspect `results` for per-lead reasons and `failures` for failed attempts in the restricted `.audit` file. A failed candidate check records the lead ID and remains retryable. A failure before candidate selection belongs to the run. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
 
-A 429 or 503 pauses historical requests until `retryAt`, honoring `Retry-After` with a one-minute minimum. Preview writes only private files, so a preview throttle pauses other operator commands but cannot signal remote workers. Approved apply and historical workers also share a deadline in the database's `rate_limit_buckets`. Both workers check this deadline and the discovery cooldown before claiming more historical work. Unrelated live jobs keep their normal priority and retries.
+A 429 or 503 during a historical request pauses historical work until `retryAt`, honoring `Retry-After` with a one-minute minimum. Preview writes only private files, so a preview throttle pauses other operator commands but cannot signal remote workers. Approved apply and both workers share a deadline in the database's `rate_limit_buckets`. A live worker's 429 or 503 with an explicit retry deadline also pauses historical work. A live 429 without a deadline pauses it for one minute, as does a historical worker identity mismatch.
+
+Both workers check this deadline and the discovery cooldown before claiming more historical work. Fresh webhook requests keep their live priority even for backfilled leads. Once the initial scan finishes, ordinary scheduled scans also follow the live retry policy.
 
 ## Reconcile before expanding
 

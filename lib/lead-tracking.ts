@@ -17,7 +17,11 @@ import {
   historicalJobPrefix,
   pauseHistoricalJobs,
 } from './lead-tracking-jobs'
-import { NutshellHttpError, nutshellRequest } from './nutshell'
+import {
+  NutshellIdentityError,
+  nutshellRequest,
+  workerRetryAt,
+} from './nutshell'
 
 const id = z.coerce.number().int().positive().max(2147483647)
 const entity = z.object({ id, name: z.string() })
@@ -229,7 +233,8 @@ async function fetchLeadSnapshot(leadId: number) {
   const response = await nutshellRequest('getLead', { leadId }, credentials())
   if (response.error) throw new Error('Lead tracking fetch failed')
   const lead = rpcLead.parse(response.result)
-  if (lead.id !== leadId) throw new Error('Lead tracking identity mismatch')
+  if (lead.id !== leadId)
+    throw new NutshellIdentityError('Lead tracking identity mismatch')
   return snapshotLead(lead)
 }
 
@@ -377,12 +382,8 @@ export async function processLeadTracking() {
         .where(fence)
       processed++
     } catch (error) {
-      if (
-        key.startsWith(historicalJobPrefix) &&
-        error instanceof NutshellHttpError &&
-        error.retryAt
-      )
-        await pauseHistoricalJobs(await getPgPool(), error.retryAt)
+      const retryAt = workerRetryAt(error, key.startsWith(historicalJobPrefix))
+      if (retryAt) await pauseHistoricalJobs(await getPgPool(), retryAt)
       await db
         .update(leadTrackingInbox)
         .set({

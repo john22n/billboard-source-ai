@@ -10,7 +10,11 @@ import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { communicationKind, type Participants } from './email-classification'
 import { emailPricingSignals } from './email-pricing-signals'
-import { NutshellHttpError } from './nutshell'
+import {
+  NutshellHttpError,
+  NutshellIdentityError,
+  workerRetryAt,
+} from './nutshell'
 import { trackingCandidates } from '@/db/schema'
 import {
   leadRecords,
@@ -189,13 +193,13 @@ class CaptureFailure extends Error {
   }
 }
 
-function propagateThrottle(error: unknown, pauseOnThrottle?: boolean) {
-  if (pauseOnThrottle && error instanceof NutshellHttpError && error.retryAt)
-    throw error
+function propagateWorkerPause(error: unknown, historical?: boolean) {
+  if (historical !== undefined && workerRetryAt(error, historical)) throw error
 }
 
 function captureFailureCode(error: unknown) {
   if (error instanceof CaptureFailure) return error.code
+  if (error instanceof NutshellIdentityError) return 'quarantined'
   if (error instanceof NutshellHttpError) return 'inaccessible'
 }
 
@@ -308,7 +312,7 @@ async function downloadFile(
   file: File,
   credentials: string,
   signal?: AbortSignal,
-  pauseOnThrottle?: boolean,
+  historical?: boolean,
 ): Promise<{ state: AttachmentCaptureState; bytes?: Buffer }> {
   if (file.deletedTime != null || !file.isAvailable)
     return { state: 'unavailable' }
@@ -330,7 +334,7 @@ async function downloadFile(
       throw new CaptureFailure('quarantined')
     return { state: 'captured', bytes: download.bytes }
   } catch (error) {
-    propagateThrottle(error, pauseOnThrottle)
+    propagateWorkerPause(error, historical)
     return {
       state: captureFailureCode(error) ?? 'inaccessible',
     }
@@ -403,7 +407,7 @@ async function retainReviewedRejections(
 
 export function createAttachmentCapture(options: {
   automaticTimeline?: true
-  pauseOnThrottle?: boolean
+  historical?: boolean
   participants?: Participants
   pool: Pool
   accountId: string
@@ -470,7 +474,7 @@ export function createAttachmentCapture(options: {
       file,
       credentials,
       options.signal,
-      options.pauseOnThrottle,
+      options.historical,
     )
     const sha256 = bytes ? hash(bytes) : null
     const metadata = fileMetadata(emailId, file)
@@ -533,7 +537,7 @@ export function createAttachmentCapture(options: {
     )
     const detail = detailSchema.parse(JSON.parse(bytes.toString('utf8')))
     if (detail.meta.instanceId !== accountId || detail.emails[0].id !== emailId)
-      throw new CaptureFailure('quarantined')
+      throw new NutshellIdentityError('Email identity mismatch')
     return detail
   }
   function filesForEmail(
@@ -792,7 +796,7 @@ export function createAttachmentCapture(options: {
           entry.failure =
             captureFailureCode(error) ?? 'invalid_or_unavailable_response'
           await save()
-          propagateThrottle(error, options.pauseOnThrottle)
+          propagateWorkerPause(error, options.historical)
           return
         }
         pagesRetrieved++
@@ -912,7 +916,7 @@ export function createAttachmentCapture(options: {
           .set({ state: 'failed', endedAt: sql`clock_timestamp()` })
           .where(eq(leadCaptureRuns.id, runId))
           .catch(() => {})
-      propagateThrottle(error, options.pauseOnThrottle)
+      propagateWorkerPause(error, options.historical)
       throw new Error('Capture failed; inspect the local capture-run log')
     } finally {
       try {

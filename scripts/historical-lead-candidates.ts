@@ -211,7 +211,7 @@ export async function enumerateHistoricalLeads(
 type LocalEvidence = {
   channel: 'web' | 'call' | null
   cached: number | null
-  imported: Date | null
+  cachedCreatedAt: Date | null
   notice: Candidate['notice']
   assignee_id: string | null
   assignment_event_id: string | null
@@ -220,7 +220,7 @@ type LocalEvidence = {
 
 async function readLocal(db: PoolClient, leadId: number) {
   const { rows } = await db.query<LocalEvidence>(
-    `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' AS imported,
+    `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' AS "cachedCreatedAt",
     n.assignee_id, n.assignment_event_id, n.lead_created_at,
     CASE WHEN n.id IS NOT NULL THEN CASE WHEN n.cleared_at IS NULL THEN 'active' ELSE 'cleared' END
       WHEN EXISTS (SELECT FROM nutshell_webhook_inbox WHERE lead_id = $2 AND event_id = $3 AND origin='cleanup') THEN 'expired'
@@ -332,7 +332,7 @@ function verifyCall(
   if (
     !local.cached ||
     Date.parse(receipt.createdAt) !== original ||
-    (local.imported && local.imported.getTime() !== original)
+    (local.cachedCreatedAt && local.cachedCreatedAt.getTime() !== original)
   )
     return { ...candidate, reason: 'creation_conflict' }
   return {

@@ -12,18 +12,32 @@ export function retryAt(value: string | null, fallback: number) {
     : fallback
 }
 
+export class NutshellIdentityError extends Error {}
+
 export class NutshellHttpError extends Error {
   readonly status: number
   readonly retryAt?: string
+  readonly hasRetryAfter: boolean
 
   constructor(response: Response) {
     super(`Nutshell request failed (HTTP ${response.status}).`)
     this.status = response.status
+    this.hasRetryAfter = response.headers.has('retry-after')
     if (this.status === 429 || this.status === 503)
       this.retryAt = new Date(
         retryAt(response.headers.get('retry-after'), Date.now() + 60_000),
       ).toISOString()
   }
+}
+
+export function workerRetryAt(error: unknown, historical: boolean) {
+  if (historical && error instanceof NutshellIdentityError)
+    return new Date(Date.now() + 60_000).toISOString()
+  if (
+    error instanceof NutshellHttpError &&
+    (historical || error.status === 429 || error.hasRetryAfter)
+  )
+    return error.retryAt
 }
 
 export async function nutshellRequest(
