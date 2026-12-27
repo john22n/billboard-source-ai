@@ -1,0 +1,3 @@
+ALTER TABLE "lead_email_versions" ADD COLUMN "communication_kind" text;--> statement-breakpoint
+ALTER TABLE "lead_email_versions" ADD COLUMN "pricing_signals" jsonb;--> statement-breakpoint
+ALTER TABLE "lead_email_versions" ADD CONSTRAINT "lead_email_versions_communication_check" CHECK ("lead_email_versions"."communication_kind" in ('rep', 'customer', 'automated_outbound', 'automated_reply', 'automation', 'unmatched', 'excluded'));

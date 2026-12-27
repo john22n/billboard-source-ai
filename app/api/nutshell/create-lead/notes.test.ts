@@ -150,6 +150,7 @@ function transcriptFixture(leadId: unknown = 42) {
     changed: false,
     rejectNote: false,
     written: false,
+    fields: {} as Record<string, string>,
   }
   vi.stubGlobal(
     'fetch',
@@ -162,6 +163,7 @@ function transcriptFixture(leadId: unknown = 42) {
         })
       }
       const { method, params } = JSON.parse(init.body)
+      if (method === 'newLead') source.fields = params.lead.customFields
       if (method === 'newNote') {
         source.text = params.note
         if (source.rejectNote)
@@ -229,7 +231,7 @@ const denver = {
 }
 
 test('saves the original intake and unpriced target without copying private evidence', async () => {
-  transcriptFixture()
+  const source = transcriptFixture()
   const response = await submitTranscript(sampleTranscript, {
     targetCity: 'Denver',
     state: 'CO',
@@ -245,6 +247,11 @@ test('saves the original intake and unpriced target without copying private evid
     marketInquiries: [denver],
   })
   expect(response.status).toBe(200)
+  expect(source.fields).toMatchObject({
+    Budget: '$2,000 - $3,000 per month',
+    'Rate Estimate': '$0',
+  })
+  expect(source.fields).not.toHaveProperty("ADV's Budget")
   const { rows } = await pool.query(`SELECT created_by_user_id, intake, inquiry
     FROM nutshell_leads l JOIN lead_market_inquiries m ON m.lead_id=l.id
     WHERE nutshell_lead_id=42`)
@@ -487,11 +494,14 @@ test.each([
 )
 
 test('keeps a spoken budget separate from Ballpark without copying the conversation', async () => {
-  transcriptFixture()
+  const source = transcriptFixture()
   await submitTranscript(
-    'Sales Rep: Budget is $9,000.\nCaller: Our budget is $2,500 per month. Email me at private@example.test.',
+    'Sales Rep: Budget is $9,000.\nCaller: Our monthly budget is $2,500. Email me at private@example.test.',
     { ballpark: '$3,000' },
   )
+  expect(source.fields).toMatchObject({ 'Rate Estimate': '$3,000' })
+  expect(source.fields).not.toHaveProperty('Budget')
+  expect(source.fields).not.toHaveProperty("ADV's Budget")
   const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
   expect(rows[0].intake).toMatchObject({
     budgetSource: 'conversation',
@@ -502,11 +512,13 @@ test('keeps a spoken budget separate from Ballpark without copying the conversat
 })
 
 test('discards unrelated form text without hiding a clear spoken budget', async () => {
-  transcriptFixture()
+  const source = transcriptFixture()
   await submitTranscript('Caller: I can spend $2,500 per month.', {
     budget: 'call private@example.test',
     ballpark: '$900, email private@example.test',
   })
+  expect(source.fields).toHaveProperty('Budget', 'call private@example.test')
+  expect(source.fields).not.toHaveProperty("ADV's Budget")
   const { rows } = await pool.query('SELECT intake FROM nutshell_leads')
   expect(rows[0].intake).toMatchObject({
     budgetSource: 'conversation',

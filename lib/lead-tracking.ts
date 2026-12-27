@@ -1,11 +1,11 @@
 import { z } from 'zod'
-import { and, asc, eq, isNull, isNotNull, or, lte, sql } from 'drizzle-orm'
+import { and, asc, eq, isNull, or, lte, sql } from 'drizzle-orm'
 import { getDb } from '@/db'
 import {
   leadTrackingHistory,
   leadTrackingInbox,
   leadTrackingState,
-  nutshellLeads,
+  trackingCandidates,
   type LeadOutcomeSnapshot,
   type OutcomeObservationKind,
   type SalesStatus,
@@ -19,7 +19,7 @@ const entity = z.object({ id, name: z.string() })
 const amountText = z
   .union([z.string().trim().max(500), z.number().finite()])
   .transform(String)
-const crmBudget = z
+const crmMoney = z
   .union([
     amountText.transform(money),
     z
@@ -31,6 +31,13 @@ const crmBudget = z
       })),
   ])
   .transform((value) => (value?.low === undefined ? undefined : value))
+  .catch(undefined)
+const campaignField = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .optional()
   .catch(undefined)
 const rpcLead = z.object({
   id,
@@ -45,14 +52,34 @@ const rpcLead = z.object({
   ]),
   milestone: entity.nullable(),
   stageset: entity.nullable(),
-  customFields: z.object({ Budget: crmBudget }).optional().catch(undefined),
+  outcome: z
+    .object({ id, description: z.string().max(500) })
+    .optional()
+    .catch(undefined),
+  customFields: z
+    .object({
+      "ADV's Budget": crmMoney,
+      Budget: crmMoney,
+      'Rate Estimate': crmMoney,
+      'Target Market(s) - City/State/Area': campaignField,
+      'Potential Start Date?': campaignField,
+      'Contract Length?': campaignField,
+      'OOH Type of Interest': campaignField,
+    })
+    .optional()
+    .catch(undefined),
   assignee: z
     .object({
       id,
       entityType: z.enum(['Users', 'Teams']),
-      emails: z.array(z.string().email()).optional(),
+      emails: z
+        .array(z.string().trim().email())
+        .nullish()
+        .transform((emails): string[] | null => emails ?? [])
+        .catch(null),
     })
-    .nullable(),
+    .nullish()
+    .catch(null),
   value: z
     .object({
       amount: z
@@ -94,6 +121,21 @@ type Trigger = {
   receivedAt?: Date | null
 }
 
+function snapshotFields(fields: z.infer<typeof rpcLead>['customFields']) {
+  if (!fields) return {}
+  const campaign = {
+    market: fields['Target Market(s) - City/State/Area'],
+    start: fields['Potential Start Date?'],
+    duration: fields['Contract Length?'],
+    boardType: fields['OOH Type of Interest'],
+  }
+  return {
+    budget: fields["ADV's Budget"] ?? fields.Budget,
+    rateEstimate: fields['Rate Estimate'],
+    campaign: Object.values(campaign).some(Boolean) ? campaign : undefined,
+  }
+}
+
 function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
   const complete = completeStage()
   const stage = lead.milestone ?? { id: null, name: null }
@@ -112,7 +154,8 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
       pipeline.id === complete.completePipelineId &&
       stage.id === complete.completeStageId,
     ...snapshotAssignee(lead.assignee),
-    budget: lead.customFields?.Budget,
+    ...snapshotFields(lead.customFields),
+    outcome: lead.outcome,
     value: value.amount,
     currency: value.currency,
     sourceIds: lead.sources.map((source) => source.id),
@@ -123,14 +166,22 @@ function snapshotLead(lead: z.infer<typeof rpcLead>): LeadOutcomeSnapshot {
 
 function snapshotAssignee(
   assignee: z.infer<typeof rpcLead>['assignee'],
-): Pick<LeadOutcomeSnapshot, 'assigneeId' | 'assigneeEmail'> {
+): Pick<
+  LeadOutcomeSnapshot,
+  'assigneeId' | 'assigneeEmail' | 'assigneeEmailIssue'
+> {
   if (!assignee) return { assigneeId: null, assigneeEmail: null }
+  const assigneeId = `${assignee.entityType}:${assignee.id}` as const
+  const { emails } = assignee
+  if (assignee.entityType === 'Teams')
+    return { assigneeId, assigneeEmail: null }
+  if (emails?.length === 1)
+    return { assigneeId, assigneeEmail: emails[0].toLowerCase() }
   return {
-    assigneeId: `${assignee.entityType}:${assignee.id}`,
-    assigneeEmail:
-      assignee.entityType === 'Users' && assignee.emails?.length === 1
-        ? assignee.emails[0].toLowerCase()
-        : null,
+    assigneeId,
+    assigneeEmail: null,
+    assigneeEmailIssue:
+      emails === null ? 'invalid' : emails?.length ? 'ambiguous' : 'missing',
   }
 }
 
@@ -151,10 +202,22 @@ function changeKinds(
       kinds.map((kind) => sql`${kind}`),
       sql`, `,
     )}]::text[]`
+  const financials = (s: LeadOutcomeSnapshot) =>
+    JSON.stringify([s.budget, s.rateEstimate])
+  const details = (s: LeadOutcomeSnapshot) =>
+    JSON.stringify([
+      s.outcome,
+      s.campaign,
+      s.assigneeId,
+      s.assigneeEmailIssue,
+      s.sourceIds,
+    ])
   return sql`CASE WHEN ${before.value}::numeric IS DISTINCT FROM ${current.value}::numeric
     OR ${before.currency}::text IS DISTINCT FROM ${current.currency}::text
-    OR ${JSON.stringify(before.budget ?? null)}::jsonb IS DISTINCT FROM ${JSON.stringify(current.budget ?? null)}::jsonb
-    THEN ARRAY['value'] ELSE ARRAY[]::text[] END`
+    OR ${financials(before)}::jsonb IS DISTINCT FROM ${financials(current)}::jsonb
+    THEN ARRAY['value']
+    WHEN ${details(before)}::jsonb IS DISTINCT FROM ${details(current)}::jsonb
+    THEN ARRAY['details'] ELSE ARRAY[]::text[] END`
 }
 
 async function fetchLeadSnapshot(leadId: number) {
@@ -171,16 +234,11 @@ export async function refreshTrackedLead(
 ) {
   id.parse(leadId)
   const db = await getDb()
-  const [created] = await db
-    .select({ id: nutshellLeads.nutshellLeadId })
-    .from(nutshellLeads)
-    .where(
-      and(
-        eq(nutshellLeads.nutshellLeadId, leadId),
-        isNotNull(nutshellLeads.platformCreatedAt),
-      ),
-    )
-  if (!created) return
+  const [candidate] = await db
+    .select({ id: trackingCandidates.leadId })
+    .from(trackingCandidates)
+    .where(eq(trackingCandidates.leadId, leadId))
+  if (!candidate) return
   const [previous] = await db
     .select({
       version: leadTrackingState.version,
@@ -231,11 +289,8 @@ export async function readTrackedLead(leadId: number) {
     })
     .from(leadTrackingState)
     .innerJoin(
-      nutshellLeads,
-      and(
-        eq(nutshellLeads.nutshellLeadId, leadTrackingState.leadId),
-        isNotNull(nutshellLeads.platformCreatedAt),
-      ),
+      trackingCandidates,
+      eq(trackingCandidates.leadId, leadTrackingState.leadId),
     )
     .leftJoin(
       leadTrackingHistory,
@@ -254,10 +309,9 @@ export async function reconcileLeadPage(page: number) {
   completeStage()
   const db = await getDb()
   const leads = await db
-    .select({ id: nutshellLeads.nutshellLeadId })
-    .from(nutshellLeads)
-    .where(isNotNull(nutshellLeads.platformCreatedAt))
-    .orderBy(asc(nutshellLeads.nutshellLeadId))
+    .select({ id: trackingCandidates.leadId })
+    .from(trackingCandidates)
+    .orderBy(asc(trackingCandidates.leadId))
     .limit(100)
     .offset((page - 1) * 100)
   if (leads.length) {
@@ -340,30 +394,29 @@ export async function processLeadTracking() {
 async function queueStaleLeads(db: Awaited<ReturnType<typeof getDb>>) {
   const stale = await db
     .select({
-      leadId: nutshellLeads.nutshellLeadId,
+      leadId: trackingCandidates.leadId,
       version: leadTrackingState.version,
     })
-    .from(nutshellLeads)
+    .from(trackingCandidates)
     .leftJoin(
       leadTrackingState,
-      eq(leadTrackingState.leadId, nutshellLeads.nutshellLeadId),
+      eq(leadTrackingState.leadId, trackingCandidates.leadId),
     )
     .where(
       and(
-        isNotNull(nutshellLeads.platformCreatedAt),
         or(
           isNull(leadTrackingState.leadId),
           lte(leadTrackingState.syncedAt, new Date(Date.now() - 3600000)),
         ),
         sql`NOT EXISTS (SELECT 1 FROM lead_tracking_inbox i
-          WHERE i.lead_id = ${nutshellLeads.nutshellLeadId} AND i.processed_at IS NULL)`,
+          WHERE i.lead_id = ${trackingCandidates.leadId} AND i.processed_at IS NULL)`,
       ),
     )
     .orderBy(
       asc(
-        sql`coalesce(${leadTrackingState.syncedAt}, ${nutshellLeads.platformCreatedAt})`,
+        sql`coalesce(${leadTrackingState.syncedAt}, ${trackingCandidates.createdAt})`,
       ),
-      asc(nutshellLeads.nutshellLeadId),
+      asc(trackingCandidates.leadId),
     )
     .limit(100)
   if (stale.length)

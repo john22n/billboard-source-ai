@@ -7,7 +7,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('next/server', () => ({ after: mocks.after }))
 vi.mock('@/db', () => ({
   getDb: async () => ({
-    select: () => ({ from: () => ({ where: async () => [{ id: 101 }] }) }),
+    select: () => ({
+      from: () => ({ where: async () => [{ id: 101, channel: 'call' }] }),
+    }),
     update: () => ({ set: () => ({ where: mocks.requestCapture }) }),
     insert: () => ({
       values: () => ({
