@@ -26,11 +26,13 @@ export const scopeSchema = z
     start: z.iso.datetime(),
     end: z.iso.datetime(),
     limit: z.int().min(1).max(25),
+    daily: z.literal(true).optional(),
     expectedSourceCount: sourceCountSchema.optional(),
     inventory: z.enum(['withCreator', 'withoutCreator']).optional(),
   })
   .refine(
     (s) =>
+      (!s.daily || (s.limit === 25 && !s.inventory)) &&
       Date.parse(s.start) < Date.parse(s.end) &&
       Date.parse(s.end) <= Date.now(),
   )

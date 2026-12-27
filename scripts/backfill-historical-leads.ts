@@ -28,6 +28,7 @@ import {
   type VerifiedCandidate,
 } from './historical-lead-candidates'
 import { retainedEvidence } from './historical-lead-evidence'
+import { dailySchedule, reserveDailyBatch } from './historical-lead-schedule'
 
 type Scope = z.infer<typeof scopeSchema>
 type Manifest = {
@@ -54,6 +55,7 @@ type Audit = {
   operator: string
   approval: string | null
   approvedAt: string | null
+  schedule?: z.infer<typeof dailySchedule>
   failures: {
     leadId?: number
     at: string
@@ -75,9 +77,10 @@ async function restrictedFile(path: string) {
 
 async function readScope(file: string, apply: boolean) {
   const scope = scopeSchema.parse(JSON.parse(await restrictedFile(file)))
+  const target = process.env.VERCEL_TARGET_ENV ?? process.env.VERCEL_ENV
   if (
     scope.environment !== process.env.HISTORICAL_LEADS_ENVIRONMENT ||
-    (process.env.VERCEL_ENV && process.env.VERCEL_ENV !== scope.environment) ||
+    (target && target !== scope.environment) ||
     scope.accountId !== serverConfig.emailCapture.accountId ||
     (scope.inventory && apply)
   )
@@ -106,7 +109,7 @@ async function requirePrivateDirectory(directory: string, checkout: string) {
     throw new Error('restricted_directory_required')
 }
 
-async function options(args: string[]) {
+function commandArgs(args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
@@ -114,15 +117,23 @@ async function options(args: string[]) {
       manifest: { type: 'string' },
       receipts: { type: 'string' },
       apply: { type: 'boolean' },
+      schedule: { type: 'boolean' },
+      daily: { type: 'boolean' },
       approve: { type: 'string' },
     },
   })
   if (
     !values.scope ||
     !values.manifest ||
-    Boolean(values.apply) !== (values.approve !== undefined)
+    [values.apply, values.daily, values.schedule].filter(Boolean).length > 1 ||
+    Boolean(values.apply || values.schedule) !== (values.approve !== undefined)
   )
     throw new Error('invalid_options')
+  return { ...values, scope: values.scope, manifest: values.manifest }
+}
+
+async function options(args: string[]) {
+  const values = commandArgs(args)
   const path = resolve(values.manifest)
   const state = resolve(
     z.string().min(1).parse(process.env.HISTORICAL_LEADS_STATE_DIR),
@@ -139,12 +150,19 @@ async function options(args: string[]) {
   for (const directory of directories)
     await requirePrivateDirectory(directory, checkout)
   const scope = await readScope(resolve(values.scope), Boolean(values.apply))
+  if (scope.daily ? values.apply : values.schedule || values.daily)
+    throw new Error('invalid_scope')
   const { receipts, receiptsDigest } = await readReceipts(
     values.receipts && resolve(values.receipts),
   )
+  const accountPath = resolve(state, digestOf(scope.accountId))
   return {
     path,
-    cooldownPath: resolve(state, `${digestOf(scope.accountId)}.cooldown`),
+    accountPath,
+    cooldownPath: `${accountPath}.cooldown`,
+    daily: values.daily,
+    schedule: values.schedule,
+    preview: !values.apply && !values.daily && !values.schedule,
     scope,
     receipts: verifiedReceipts(scope, receipts),
     receiptsDigest,
@@ -153,7 +171,7 @@ async function options(args: string[]) {
 }
 
 type Options = Awaited<ReturnType<typeof options>>
-type CommandContext = RunContext & Options
+type CommandContext = RunContext & Options & { deadline?: number }
 function selected(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
   return manifest.candidates
     .filter(
@@ -161,7 +179,7 @@ function selected(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
         candidate.decision === 'verifiedWeb' ||
         candidate.decision === 'verifiedCall',
     )
-    .slice(0, manifest.scope.limit)
+    .slice(0, manifest.scope.daily ? undefined : manifest.scope.limit)
 }
 
 function selectedLeadIds(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
@@ -206,10 +224,10 @@ async function preview(context: CommandContext) {
     }),
     privateWrite,
   )
-  return { manifest, digest, results: [] as Result[] }
+  return { manifest, digest, results: [] as Result[], schedule: undefined }
 }
 
-async function replacePrivateFile(path: string, value: Audit | string) {
+async function replacePrivateFile(path: string, value: object | string) {
   const temp = `${path}.${randomUUID()}`
   await writeFile(temp, JSON.stringify(value), privateWrite)
   await rename(temp, path)
@@ -237,8 +255,7 @@ async function saveCooldown(db: PoolClient, opts: Options, error: unknown) {
   try {
     await replacePrivateFile(opts.cooldownPath, error.retryAt)
   } finally {
-    if (opts.approval !== undefined)
-      await pauseHistoricalJobs(db, error.retryAt)
+    if (!opts.preview) await pauseHistoricalJobs(db, error.retryAt)
   }
 }
 
@@ -253,10 +270,11 @@ function trackingJob(candidate: VerifiedCandidate, runId: string) {
 }
 
 async function enroll(
-  { db, signal }: RunContext,
+  context: CommandContext,
   candidate: VerifiedCandidate,
   manifest: Manifest,
 ) {
+  const { db, signal } = context
   const { key, eventId } = trackingJob(candidate, manifest.runId)
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
   try {
@@ -298,6 +316,7 @@ async function enroll(
     if (job.rowCount !== 1)
       throw new HistoricalLeadError('unexpected_queue_write')
     signal.throwIfAborted()
+    requireActiveApproval(context, manifest)
     await db.query('COMMIT')
     return null
   } catch (error) {
@@ -365,7 +384,7 @@ async function approvedManifest(opts: Options) {
   const digest = digestOf(text)
   const manifest: Manifest = JSON.parse(text)
   if (
-    digest !== opts.approval ||
+    (!opts.daily && digest !== opts.approval) ||
     !isDeepStrictEqual(opts.scope, manifest.scope) ||
     !isDeepStrictEqual(manifest.selectedLeadIds, selectedLeadIds(manifest)) ||
     opts.receiptsDigest !== manifest.receiptsDigest
@@ -380,10 +399,11 @@ async function approvedRun(opts: Options) {
   const { runId, scope } = manifest
   const path = `${opts.path}.audit`
   const audit: Audit = JSON.parse(await restrictedFile(path))
+  const permittedApprovals = opts.daily ? [digest] : [null, digest]
   if (
     audit.runId !== runId ||
     audit.operator !== scope.operator ||
-    ![null, digest].includes(audit.approval)
+    !permittedApprovals.includes(audit.approval)
   )
     throw new Error('audit_mismatch')
   audit.failures ??= []
@@ -396,6 +416,12 @@ async function approvedRun(opts: Options) {
 function requireFreshPreview(manifest: Manifest) {
   const age = Date.now() - Date.parse(manifest.previewedAt)
   if (!Number.isFinite(age) || age < 0 || age > 86400000)
+    throw new HistoricalLeadError('approval_expired')
+}
+
+function requireActiveApproval(context: CommandContext, manifest: Manifest) {
+  if (!context.daily) return requireFreshPreview(manifest)
+  if (!context.deadline || Date.now() >= context.deadline)
     throw new HistoricalLeadError('approval_expired')
 }
 
@@ -454,6 +480,9 @@ async function persistFailure(
     retryAt: error instanceof NutshellHttpError ? error.retryAt : undefined,
   }
   audit.failures.push(failure)
+  if (audit.schedule && !failure.retryAt && failure.reason !== 'api_cooldown')
+    audit.schedule.status =
+      failure.reason === 'approval_expired' ? 'expired' : 'paused'
   const previous = audit.results.findLast((result) => result.leadId === leadId)
   if (leadId !== undefined && (!previous || previous.status === 'failed'))
     audit.results.push({ ...failure, leadId, status: 'failed' })
@@ -470,7 +499,7 @@ async function remainingInScope(
   unfinished: VerifiedCandidate[],
 ) {
   if (!unfinished.length) return []
-  requireFreshPreview(manifest)
+  requireActiveApproval(context, manifest)
   const ids = await enumerateHistoricalLeads(context)
   const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
   if (missing.length) {
@@ -496,6 +525,7 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
     for (const candidate of selected(manifest)) {
+      if (unfinished.length === scope.limit) break
       checkingLeadId = candidate.leadId
       if ((await reconcileCandidate(db, run, candidate)) === 'unfinished')
         unfinished.push(candidate)
@@ -505,6 +535,7 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
     const ready: VerifiedCandidate[] = []
     for (const candidate of await remainingInScope(context, run, unfinished)) {
       signal.throwIfAborted()
+      requireActiveApproval(context, manifest)
       checkingLeadId = candidate.leadId
       const reason = await revalidate(context, candidate)
       checkingLeadId = undefined
@@ -520,10 +551,9 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
   }
 }
 
-async function apply(context: CommandContext) {
+async function runBatch(context: CommandContext, run: ApprovedRun) {
   const { signal } = context
-  const run = await approvedRun(context)
-  const { audit, manifest, path, digest } = run
+  const { audit, manifest, path } = run
   for (const candidate of manifest.candidates) {
     if (candidate.decision === 'verifiedWeb')
       registerAssignment(context, candidate.assignmentEventId, candidate.leadId)
@@ -533,7 +563,7 @@ async function apply(context: CommandContext) {
     if (signal.aborted) break
     try {
       const changed = await revalidate(context, candidate)
-      requireFreshPreview(manifest)
+      requireActiveApproval(context, manifest)
       const reason = changed ?? (await enroll(context, candidate, manifest))
       recordResult(
         audit,
@@ -547,7 +577,61 @@ async function apply(context: CommandContext) {
     }
     await replacePrivateFile(path, audit)
   }
-  return { manifest, digest, results: audit.results }
+}
+
+async function beginSchedule(
+  context: CommandContext,
+  { manifest, audit, digest, path }: ApprovedRun,
+) {
+  if (context.schedule) {
+    if (audit.approval !== null || audit.schedule)
+      throw new Error('already_approved')
+    requireFreshPreview(manifest)
+    await checkDatabaseAccount(context.db, manifest.scope.accountId)
+    audit.approval = digest
+    audit.approvedAt = new Date(Date.now()).toISOString()
+    audit.schedule = {
+      status: manifest.selectedLeadIds.length ? 'scheduled' : 'completed',
+      days: [],
+    }
+    await replacePrivateFile(path, audit)
+    return false
+  }
+  audit.schedule = dailySchedule.parse(audit.schedule)
+  const previous = audit.schedule.status
+  const deadline = await reserveDailyBatch(
+    audit.schedule,
+    audit.approvedAt,
+    context.accountPath,
+  )
+  if (deadline || previous !== audit.schedule.status)
+    await replacePrivateFile(path, audit)
+  if (!deadline) return false
+  context.deadline = deadline
+  return true
+}
+
+async function apply(context: CommandContext) {
+  const run = await approvedRun(context)
+  const { manifest, digest, audit, path } = run
+  if (!manifest.scope.daily || (await beginSchedule(context, run))) {
+    await runBatch(context, run)
+    if (audit.schedule?.status === 'scheduled') {
+      const finished = new Set(
+        audit.results.filter((r) => r.status !== 'failed').map((r) => r.leadId),
+      )
+      if (manifest.selectedLeadIds.every((id) => finished.has(id))) {
+        audit.schedule.status = 'completed'
+        await replacePrivateFile(path, audit)
+      }
+    }
+  }
+  return {
+    manifest,
+    digest,
+    results: audit.results,
+    schedule: audit.schedule?.status,
+  }
 }
 
 function counts(candidates: Candidate[], latest: Map<number, Result>) {
@@ -582,8 +666,8 @@ export async function backfillHistoricalLeads(
   const db = await (await getPgPool()).connect()
   try {
     await reserveAccount(db, opts)
-    const { manifest, digest, results } = await (
-      opts.approval !== undefined ? apply : preview
+    const { manifest, digest, results, schedule } = await (
+      opts.preview ? preview : apply
     )({ ...opts, db, signal, assignmentOwners: new Map() })
     const { runId, candidates, sourceCount } = manifest
     const latest = new Map(results.map((result) => [result.leadId, result]))
@@ -600,6 +684,7 @@ export async function backfillHistoricalLeads(
       .filter(({ decision }) => decision === 'alreadyEnrolled')
       .map(({ leadId }) => leadId)
     const report = {
+      ...(schedule ? { schedule } : {}),
       sourceCount,
       previewed: candidates.length,
       selected: batch.length,
@@ -620,9 +705,17 @@ export async function backfillHistoricalLeads(
         return status === undefined || status === 'failed'
       }).length,
     }
+    if (opts.daily && schedule) {
+      const suffix = schedule === 'scheduled' ? 'progress' : 'stopped'
+      await replacePrivateFile(`${opts.path}.${suffix}`, {
+        runId,
+        digest,
+        report,
+      })
+    }
     return { runId, digest, enrolledLeadIds, report }
   } catch (error) {
-    if (opts.approval === undefined) await saveCooldown(db, opts, error)
+    if (opts.preview) await saveCooldown(db, opts, error)
     throw error
   } finally {
     try {

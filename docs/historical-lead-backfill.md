@@ -6,9 +6,9 @@ Start with one privately designated Sales Rep. Shipping the command does not aut
 
 1. Verify the target database and environment independently. Confirm the configured Nutshell instance, integration account access to the entire window, and the pilot's current CRM **user ID** in Nutshell. The integration login, local notification recipient, creator and initial assignee are not substitutes for current ownership.
 2. Select already tracked controls in both channels. Record their evidence versions, baseline, checkpoint and notice state privately. Record outstanding live jobs and provider cooldowns. Check the [tracking and capture prerequisites](lead-outcome-tracking.md) before authorizing any writes.
-3. Use a single UTC creation window with an inclusive start and exclusive end. Limit each approval to at most 25 leads. Inventory older cached records separately by date and presence of a creator. Neither group qualifies for call enrollment without independent proof of a successful platform creation for the same account, lead and time.
+3. Use a single UTC creation window with an inclusive start and exclusive end. Choose one manual batch or a daily schedule for the frozen list. Inventory older cached records separately by date and presence of a creator. Neither group qualifies for call enrollment without independent proof of a successful platform creation for the same account, lead and time.
 
-## Preview and approve one batch
+## Preview one rep
 
 Use the application's PostgreSQL or Cloud SQL connection, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_API_KEY` and `NUTSHELL_CAPTURE_ACCOUNT_ID`. Set `HISTORICAL_LEADS_ENVIRONMENT` independently of the scope. Use private directories (0700) on durable storage and files readable only by the operator (0600). The command checks the scope, receipt, manifest and state directories before connecting. It rejects paths resolving inside the checkout. Retain the manifest and its `.audit` file together across restarts.
 
@@ -18,19 +18,38 @@ Prepare `$SCOPE` as a JSON object with `environment`, `accountId`, `operator`, `
 
 For cached calls, add `--receipts "$RECEIPTS"` to both commands. Supply a JSON array of independently verified creation receipts with `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Pin the reviewed file's SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. The digest identifies the file, it does not prove the source. Never manufacture a receipt from cache fields or a CRM label.
 
-Choose a new `$MANIFEST` path for every preview. Review counts, reasons, controls and the first `limit` verified candidates in manifest order. The command does not replace candidates that change after preview.
+Choose a new `$MANIFEST` path for every preview. For manual enrollment, review the first `limit` verified candidates. For automatic enrollment, include `"daily": true` and `"limit": 25` in the scope before preview and review **all** `selectedLeadIds`, counts, reasons and controls. Daily inventory is forbidden. Neither mode adds candidates or substitutes leads after approval.
 
 ```sh
 pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST"
 ```
 
-Only after explicit approval of that exact digest and target, set `$APPROVED_DIGEST` from the approval record. Never pipe preview output into apply. Inventory cannot be applied.
+Only after explicit approval of that exact digest and target, set `$APPROVED_DIGEST` from the approval record. Never pipe preview output into approval. Inventory cannot be applied.
+
+## Approve the frozen daily list once
+
+Within 24 hours of preview, record the approval on the operator host. This writes only the private audit, enrolls nobody and does not install or start the timer. Include the same receipts argument as the preview when applicable.
+
+```sh
+pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST" --schedule --approve "$APPROVED_DIGEST"
+```
+
+The timer runs `--daily` at 05:30 UTC, ahead of the 05:45 tracking and 05:55 email jobs. It requires a persistent Linux operator host with a running systemd user manager, a trusted clock, Node 26, installed dependencies and the same private state and database connection as preview. Vercel does not host this timer. Enabling it and running against production require separate authorization.
+
+1. Check out the reviewed release at `~/billboard-source-ai` or adjust the service working directory. Under `~/.config/historical-leads` (0700), create `environment` (0600) in systemd EnvironmentFile format. Configure the database, Nutshell and historical environment settings above, an absolute `PATH` that includes Node, and absolute `SCOPE`, `MANIFEST` and optional `RECEIPTS` paths. Set `RECEIPTS=` for web only. Do not put the approval digest or credentials in the unit files.
+2. Copy `scripts/systemd/historical-leads.service` and `scripts/systemd/historical-leads.timer` into `~/.config/systemd/user/`. Run `systemctl --user daemon-reload`. After activation approval, run `systemctl --user enable --now historical-leads.timer` and verify `systemctl --user list-timers historical-leads.timer`. The user manager must remain active after logout. To stop early, run `systemctl --user disable --now historical-leads.timer` and `systemctl --user stop historical-leads.service`.
+3. Keep the private `.audit`, `.cooldown` and dated `.daily` files on durable storage. A reservation consumes the account's UTC day before processing starts, even on interruption. A missed date never creates a catch-up batch. Each run checks up to 25 unfinished leads in manifest order. Changed or missing candidates count toward the limit and remain held. Throttled work waits for the next eligible day. An identity conflict, incomplete history or unexpected write pauses automatic enrollment for investigation.
+4. Review `$MANIFEST.progress` and `$MANIFEST.audit`. Enrollment stops when every candidate is enrolled or held, after 30 daily reservations, or 30 days after approval, whichever comes first. At most 750 leads can be enrolled. `$MANIFEST.stopped` holds the terminal report and prevents the timer from launching the command again. A failed preflight can record the pause in the audit before the next invocation writes the report. Check the service status after failures. Disable the timer when finished. Paused, expired or remaining work requires a new preview and approval. Never delete state to restart a run.
+
+## Approve one manual batch instead
 
 ```sh
 pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST" --apply --approve "$APPROVED_DIGEST"
 ```
 
 Interrupt with Ctrl+C. Reuse the same files and approval to reconcile committed jobs and resume unfinished items within 24 hours of preview. After expiry, preview unfinished work again and obtain fresh approval. After completion the same invocation reports retained results without enrolling more leads.
+
+## Enrollment safeguards
 
 Preview and apply reject a database containing evidence for another Nutshell account, even on unrelated leads. An empty evidence table cannot establish the database identity, so verify the connection independently. Apply repeats the account check inside each enrollment transaction.
 
