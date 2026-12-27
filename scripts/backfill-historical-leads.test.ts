@@ -198,7 +198,7 @@ function writeScope(overrides: Record<string, unknown> = {}) {
 beforeEach(async () => {
   if (!enabled) return
   await pool.query(
-    'TRUNCATE web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state, rate_limit_buckets CASCADE',
+    'TRUNCATE historical_lead_runs, web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state, rate_limit_buckets CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
   vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', directory)
@@ -221,25 +221,79 @@ async function scheduleDaily(ids: number[]) {
   expect(await backfillHistoricalLeads(approve)).toMatchObject({
     report: { newlyEnrolled: 0, schedule: 'scheduled' },
   })
-  return { approve, tick: [...args, '--daily'] }
+  return { approve }
 }
+
+async function cron(secret = 'test-secret') {
+  vi.stubEnv('CRON_SECRET', 'test-secret')
+  const route = '../app/api/cron/backfill-historical-leads/route'
+  const { GET } = await import(route)
+  return GET(
+    new Request('https://example.test/api/cron/backfill-historical-leads', {
+      headers: { authorization: `Bearer ${secret}` },
+    }),
+  ) as Promise<Response>
+}
+
+async function tick() {
+  const response = await cron()
+  if (!response.ok) throw new Error('cron failed')
+  const { rows } = await pool.query(
+    'SELECT status, audit, manifest FROM historical_lead_runs',
+  )
+  const { status, audit, manifest } = rows[0]
+  const latest = new Map<number, string>()
+  for (const result of audit.results) latest.set(result.leadId, result.status)
+  const ids = (state: string) =>
+    [...latest].filter(([, value]) => value === state).map(([id]) => id)
+  const enrolledLeadIds = ids('enrolled')
+  return {
+    enrolledLeadIds,
+    report: {
+      schedule: status,
+      newlyEnrolled: enrolledLeadIds.length,
+      held: ids('changed').length,
+      failed: ids('failed').length,
+      unfinished:
+        JSON.parse(manifest).selectedLeadIds.length -
+        enrolledLeadIds.length -
+        ids('changed').length,
+    },
+  }
+}
+
+test('only an authenticated tick can claim a database approval, once across concurrent invocations without operator files', async () => {
+  expect(await (await cron()).json()).toEqual({ status: 'idle' })
+  await scheduleDaily([1, 2])
+  await files.unlink(manifest)
+  await files.unlink(`${manifest}.audit`)
+  await files.unlink(args[1])
+  vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', undefined)
+  expect((await cron('wrong')).status).toBe(401)
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  const responses = await Promise.all([cron(), cron()])
+  expect(await Promise.all(responses.map((r) => r.json()))).toEqual(
+    expect.arrayContaining([{ status: 'idle' }, { status: 'completed' }]),
+  )
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(2)
+})
 
 test('one approval freezes the full list, runs once per UTC day and stops after the final partial batch', async () => {
   const ids = Array.from({ length: 27 }, (_, index) => index + 10)
-  const { approve, tick } = await scheduleDaily(ids)
+  const { approve } = await scheduleDaily(ids)
   const now = Date.now()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
   try {
     syntheticCrm([...ids, 37])
-    expect(await backfillHistoricalLeads(tick)).toMatchObject({
+    expect(await tick()).toMatchObject({
       enrolledLeadIds: ids.slice(0, 25),
       report: { unfinished: 2 },
     })
     await expect(backfillHistoricalLeads(approve)).rejects.toThrow()
-    expect((await backfillHistoricalLeads(tick)).report.newlyEnrolled).toBe(25)
+    expect((await tick()).report.newlyEnrolled).toBe(25)
     clock.mockReturnValue(now + 2 * 86400000)
     syntheticCrm([...ids.slice(0, 26), 37])
-    expect(await backfillHistoricalLeads(tick)).toMatchObject({
+    expect(await tick()).toMatchObject({
       enrolledLeadIds: ids.slice(0, 26),
       report: { schedule: 'completed', held: 1, unfinished: 0 },
     })
@@ -248,7 +302,7 @@ test('one approval freezes the full list, runs once per UTC day and stops after 
       .fn()
       .mockRejectedValue(new Error('no more provider calls'))
     vi.stubGlobal('fetch', provider)
-    expect((await backfillHistoricalLeads(tick)).report.newlyEnrolled).toBe(26)
+    expect((await tick()).report.newlyEnrolled).toBe(26)
     expect(provider).not.toHaveBeenCalled()
     expect(
       (await pool.query('SELECT count(*)::int AS n FROM lead_tracking_inbox'))
@@ -260,13 +314,13 @@ test('one approval freezes the full list, runs once per UTC day and stops after 
 })
 
 test('daily enrollment stops at the exclusive 30-day cutoff even with untouched candidates', async () => {
-  const { tick, approve } = await scheduleDaily([1, 2])
-  const approved = Date.parse(
-    JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).approvedAt,
-  )
+  const { approve } = await scheduleDaily([1, 2])
+  const approved = (
+    await pool.query('SELECT approved_at FROM historical_lead_runs')
+  ).rows[0].approved_at.getTime()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(approved + 30 * 86400000)
   try {
-    expect((await backfillHistoricalLeads(tick)).report).toMatchObject({
+    expect((await tick()).report).toMatchObject({
       schedule: 'expired',
       unfinished: 2,
     })
@@ -302,19 +356,22 @@ test('daily runs require a fresh explicit schedule approval and reject manual mo
   } finally {
     clock.mockRestore()
   }
-  await backfillHistoricalLeads(approve)
   writeScope({ daily: true, limit: 25, assigneeId: 'Users:22' })
-  await expect(backfillHistoricalLeads(tick)).rejects.toThrow()
+  await expect(backfillHistoricalLeads(approve)).rejects.toThrow(
+    'approval_mismatch',
+  )
   writeScope({ daily: true, limit: 25 })
   writeFileSync(manifest, readFileSync(manifest, 'utf8') + ' ')
-  await expect(backfillHistoricalLeads(tick)).rejects.toThrow()
+  await expect(backfillHistoricalLeads(approve)).rejects.toThrow(
+    'approval_mismatch',
+  )
   expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(0)
 })
 
 test('an unexpected write pauses subsequent daily runs without losing an earlier commit', async () => {
-  const { tick } = await scheduleDaily([1, 2])
+  await scheduleDaily([1, 2])
   await withFailedQueueWrite(2, async () => {
-    expect((await backfillHistoricalLeads(tick)).report).toMatchObject({
+    expect((await tick()).report).toMatchObject({
       schedule: 'paused',
       newlyEnrolled: 1,
       failed: 1,
@@ -322,7 +379,7 @@ test('an unexpected write pauses subsequent daily runs without losing an earlier
   })
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86400000)
   try {
-    expect((await backfillHistoricalLeads(tick)).report).toMatchObject({
+    expect((await tick()).report).toMatchObject({
       schedule: 'paused',
     })
     expect((await pool.query('SELECT lead_id FROM web_leads')).rows).toEqual([
@@ -334,9 +391,9 @@ test('an unexpected write pauses subsequent daily runs without losing an earlier
 })
 
 test('a throttle defers the frozen batch until the next day without consuming a replacement', async () => {
-  const { tick } = await scheduleDaily([1, 2])
+  await scheduleDaily([1, 2])
   vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
-  await expect(backfillHistoricalLeads(tick)).rejects.toThrow()
+  await expect(tick()).rejects.toThrow()
   await pool.query(
     `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
   )
@@ -344,7 +401,7 @@ test('a throttle defers the frozen batch until the next day without consuming a 
   const now = Date.now()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 86400000)
   try {
-    expect(await backfillHistoricalLeads(tick)).toMatchObject({
+    expect(await tick()).toMatchObject({
       enrolledLeadIds: [1, 2],
       report: { schedule: 'completed' },
     })
