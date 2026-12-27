@@ -69,6 +69,14 @@ beforeAll(async () => {
   vi.stubEnv('NUTSHELL_CAPTURE_ACCOUNT_ID', 'synthetic')
   vi.stubEnv('NUTSHELL_API_KEY', 'synthetic')
   vi.stubEnv('NUTSHELL_INTEGRATION_EMAIL', 'integration@example.test')
+  vi.stubEnv('NUTSHELL_LEAD_TRACKING_ENABLED', 'true')
+  vi.stubEnv('NUTSHELL_EMAIL_CAPTURE_ENABLED', 'true')
+  vi.stubEnv('NUTSHELL_COMPLETE_PIPELINE_ID', '7')
+  vi.stubEnv('NUTSHELL_COMPLETE_STAGE_ID', '19')
+  vi.stubEnv(
+    'LEAD_CAPTURE_ENCRYPTION_KEY',
+    Buffer.alloc(32, 3).toString('base64'),
+  )
 }, 30000)
 
 afterAll(async () => {
@@ -96,11 +104,16 @@ function syntheticCrm(
       })
     if (url.pathname === '/api/v1/json') {
       const { method, params } = JSON.parse(String(init.body))
+      if (method === 'findTimeline') return Response.json({ result: [] })
       expect(method).toBe('getLead')
       const id = params.leadId
       return Response.json({
         result: {
           id,
+          rev: 'one',
+          status: 10,
+          milestone: { id: 19, name: 'Complete' },
+          stageset: { id: 7, name: 'Sales' },
           createdTime: id === 4 ? scope.end : scope.start,
           assignee: { entityType: 'Users', id: id === 3 ? 22 : 21 },
           sources: [{ id: 35 }],
@@ -159,7 +172,7 @@ function syntheticCrm(
 beforeEach(async () => {
   if (!enabled) return
   await pool.query(
-    'TRUNCATE web_leads, nutshell_leads, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox CASCADE',
+    'TRUNCATE web_leads, nutshell_leads, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
   manifest = `${directory}/manifest`
@@ -254,4 +267,75 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   expect(
     (await pool.query('SELECT FROM nutshell_webhook_inbox')).rowCount,
   ).toBe(1)
+  const { processLeadTracking } = await import('../lib/lead-tracking')
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  expect(await processLeadTracking()).toMatchObject({ processed: 1, failed: 0 })
+  expect(await processEmailCapture(1)).toMatchObject({ capturedEmails: 0 })
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    observed: 1,
+    scanned: 1,
+    pending: 0,
+    newlyEnrolled: 1,
+  })
+  expect(
+    (await pool.query('SELECT kind FROM lead_tracking_history')).rows,
+  ).toEqual([{ kind: 'baseline' }])
+})
+
+test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
+  const { backfillHistoricalLeads } = await import(entry)
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at,platform_created_at) VALUES
+    (1,'2026-01-01',null),(2,'2026-01-01',null),(5,'2026-01-01','2026-01-01')`)
+  syntheticCrm([1, 2, 5])
+  const evidence = JSON.stringify([
+    {
+      accountId: scope.accountId,
+      leadId: 1,
+      createdAt: scope.start,
+      eventId: 'receipt-a',
+      event: 'BillboardSourceAI.createLead.success',
+    },
+  ])
+  writeFileSync(`${manifest}.receipts`, evidence, { mode: 0o600 })
+  const { createHash } = await import('node:crypto')
+  vi.stubEnv(
+    'HISTORICAL_LEADS_RECEIPTS_SHA256',
+    createHash('sha256').update(evidence).digest('hex'),
+  )
+  const options = [...args, '--receipts', `${manifest}.receipts`]
+  const { digest, report } = await backfillHistoricalLeads(options)
+  expect(report).toMatchObject({
+    verifiedCall: 1,
+    alreadyEnrolled: 1,
+    verifiedWeb: 1,
+  })
+  const result = await backfillHistoricalLeads([
+    ...options,
+    '--apply',
+    '--approve',
+    digest,
+  ])
+  expect(result.enrolledLeadIds).toEqual([1])
+  expect(
+    (
+      await pool.query(
+        'SELECT nutshell_lead_id FROM nutshell_leads WHERE platform_created_at IS NOT NULL ORDER BY 1',
+      )
+    ).rows,
+  ).toEqual([{ nutshell_lead_id: 1 }, { nutshell_lead_id: 5 }])
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+})
+
+test('retained notices do not replace assignment verification, and cooldown blocks preview', async () => {
+  const { backfillHistoricalLeads } = await import(entry)
+  await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('1-leads','9-users','rep@example.test','22-events','Private','https://example.test','2026-01-01')`)
+  const { report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({ held: 1, verifiedWeb: 1 })
+  await pool.query(
+    `INSERT INTO lead_discovery_state(cutoff,upper_bound,window_start,api_cooldown_until) VALUES(now(),now(),now(),now()+interval '5 minutes')`,
+  )
+  await expect(
+    backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.new`]),
+  ).rejects.toThrow()
 })
