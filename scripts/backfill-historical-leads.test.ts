@@ -172,7 +172,7 @@ function syntheticCrm(
 beforeEach(async () => {
   if (!enabled) return
   await pool.query(
-    'TRUNCATE web_leads, nutshell_leads, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state CASCADE',
+    'TRUNCATE web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
   manifest = `${directory}/manifest`
@@ -224,6 +224,52 @@ test('apply binds the approved batch, holds changes and never substitutes a diff
   syntheticCrm([1, 2])
   expect((await backfillHistoricalLeads(apply)).report.held).toBe(1)
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+})
+
+test('stalled assignment paging on the last candidate blocks the entire approved batch', async () => {
+  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  const { digest } = await backfillHistoricalLeads(args)
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+    new URL(input).searchParams.get('entity_id') === '2-leads'
+      ? Response.json({
+          meta: { instanceId: scope.accountId },
+          events: [],
+          payloads: [],
+        })
+      : provider(input, init),
+  )
+  await expect(
+    backfillHistoricalLeads([...args, '--apply', '--approve', digest]),
+  ).rejects.toThrow('verification_incomplete')
+  expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(0)
+})
+
+test('holds a lead reassigned while preflighting another candidate without promoting a substitute', async () => {
+  syntheticCrm([1, 2, 5])
+  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  const { digest } = await backfillHistoricalLeads(args)
+  const provider = fetch
+  let reassigned = false
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (new URL(input).searchParams.get('entity_id') === '2-leads')
+      reassigned = true
+    if (!reassigned || !input.endsWith('/json')) return response
+    const data = await response.json()
+    if (data.result.id === 1) data.result.assignee.id = 22
+    return Response.json(data)
+  })
+  const apply = [...args, '--apply', '--approve', digest]
+  expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([2])
+  expect(
+    JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results[0],
+  ).toMatchObject({ leadId: 1, status: 'changed', reason: 'outside_scope' })
+  syntheticCrm([1, 2, 5])
+  expect((await backfillHistoricalLeads(apply)).report.held).toBe(1)
+  expect(
+    (await pool.query('SELECT lead_id FROM tracking_candidates')).rows,
+  ).toEqual([{ lead_id: 2 }])
 })
 
 test('enrolls once without notifying, preserves first assignment and reconciles pending work on replay', async () => {
@@ -353,6 +399,13 @@ test('resumes after a failed queue write without undoing the committed lead or t
       newlyEnrolled: 1,
       failed: 1,
     })
+    const audit = readFileSync(`${manifest}.audit`, 'utf8')
+    expect(JSON.parse(audit).results[1]).toMatchObject({
+      leadId: 2,
+      status: 'failed',
+      reason: 'constraint_violation',
+    })
+    expect(audit).not.toContain('disposable_failure')
     expect((await pool.query('SELECT lead_id FROM web_leads')).rows).toEqual([
       { lead_id: 1 },
     ])
@@ -430,4 +483,184 @@ test('cached inventory resolves the rep only in the configured account and canno
   await expect(
     backfillHistoricalLeads([...args, '--apply', '--approve', digest]),
   ).rejects.toThrow()
+})
+
+const pdf = Buffer.from(
+  '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n',
+)
+
+function emailProvider() {
+  const provider = fetch
+  let throttled = true
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = String(input)
+    if (
+      url.endsWith('/json') &&
+      JSON.parse(String(init.body)).method === 'findTimeline'
+    ) {
+      if (throttled) {
+        throttled = false
+        return new Response(null, { status: 429 })
+      }
+      return Response.json({
+        result: [
+          { id: 301, entityType: 'Emails', leads: [1] },
+          { id: 302, entityType: 'Emails', leads: [1, 9] },
+        ],
+      })
+    }
+    if (url.endsWith('/files/10-files'))
+      return new Response(pdf, {
+        headers: { 'content-type': 'application/pdf' },
+      })
+    if (!url.endsWith('/301-emails')) return provider(input, init)
+    const files = ['proposal.pdf', 'archive.zip'].map((filename, index) => ({
+      id: `${10 + index}-files`,
+      filename,
+      mimetype: index ? 'application/zip' : 'application/pdf',
+      href: `${url}/files/${10 + index}-files`,
+      rev: 'one',
+      createdTime: created,
+      modifiedTime: created,
+      deletedTime: null,
+      isAvailable: true,
+      links: { parent: { id: '301-emails' } },
+    }))
+    return Response.json({
+      meta: { instanceId: scope.accountId },
+      files,
+      emails: [
+        {
+          id: '301-emails',
+          rev: 'one',
+          subject: 'Private',
+          body: 'Private message',
+          bodyHtml: null,
+          failedToSend: false,
+          isAutomatedReply: false,
+          createdTime: created,
+          modifiedTime: created,
+          sentTime: created,
+          deletedTime: null,
+          links: {
+            from: ['rep@example.test'],
+            to: ['buyer@example.test'],
+            cc: [],
+            bcc: [],
+            files: files.map((file) => file.id),
+          },
+        },
+      ],
+    })
+  })
+}
+
+test('replays a throttled historical scan and distinguishes retained originals from account-wide attribution', async () => {
+  const { processLeadTracking } = await import('../lib/lead-tracking')
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  const { createAttachmentCapture } =
+    await import('../lib/lead-attachment-capture')
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = [...args, '--apply', '--approve', digest]
+  await backfillHistoricalLeads(apply)
+  expect(await processLeadTracking()).toMatchObject({ processed: 1, failed: 0 })
+  emailProvider()
+  await expect(processEmailCapture(1)).rejects.toThrow()
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    pending: 1,
+    scanned: 0,
+    captureGaps: 1,
+  })
+  await pool.query(
+    `UPDATE web_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"') WHERE lead_id=1`,
+  )
+  await processEmailCapture(1)
+  const reader = createAttachmentCapture({
+    pool,
+    accountId: scope.accountId,
+    credentials: 'synthetic',
+    encryptionKey: Buffer.alloc(32, 3),
+    allowedLeadIds: [1, 9],
+  })
+  const trace = await reader.read(1)
+  expect(trace.emails).toHaveLength(1)
+  expect(await reader.emailOriginal(1, trace.emails[0].id)).toMatchObject({
+    body: 'Private message',
+  })
+  expect(
+    await reader.original(
+      1,
+      trace.attachments.find((a) => a.documentId)!.documentId!,
+    ),
+  ).toEqual(pdf)
+  const window = [scope.start, scope.end]
+  expect(
+    (
+      await pool.query(
+        readFileSync('scripts/lead-trace-completeness.sql', 'utf8'),
+        window,
+      )
+    ).rows[0],
+  ).toMatchObject({
+    leads: 1,
+    email_uncertain: 1,
+    attachment_gap: 1,
+    email_incomplete: 1,
+  })
+  expect(
+    (
+      await pool.query(readFileSync('scripts/lead-insights.sql', 'utf8'), [
+        ...window,
+        new Date(Date.now() + 1000),
+        1,
+      ])
+    ).rows,
+  ).toMatchObject([
+    {
+      created_at: new Date(scope.start),
+      first_conversion_at: null,
+      target: 'baseline_qualified',
+      denominator: 0,
+    },
+  ])
+  const before = (await backfillHistoricalLeads(apply)).report
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES(9,'2025-03-01')`,
+  )
+  await reader.capture({
+    leadId: 9,
+    emails: [
+      {
+        emailId: '301-emails',
+        decision: 'confirmed',
+        reviewer: 'tester',
+        reason: 'association review',
+        reviewedAt: new Date().toISOString(),
+      },
+    ],
+  })
+  const after = (await backfillHistoricalLeads(apply)).report
+  expect((await backfillHistoricalLeads(apply)).report).toEqual(after)
+  expect.soft(before).toMatchObject({
+    observed: 1,
+    scanned: 1,
+    pending: 0,
+    messages: 1,
+    sourceVersions: 1,
+    capturedBodies: 1,
+    verifiedBodies: 1,
+    attachments: 1,
+    unsupportedFiles: 1,
+    disputed: 1,
+    captureGaps: 2,
+  })
+  expect(after).toMatchObject({
+    sourceVersions: 1,
+    capturedBodies: 1,
+    verifiedBodies: 0,
+    attachments: 0,
+    unsupportedFiles: 1,
+    disputed: 2,
+    captureGaps: 2,
+  })
 })
