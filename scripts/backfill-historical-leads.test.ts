@@ -322,6 +322,9 @@ test.each([429, 503])(
         new Response(null, { status, headers: { 'Retry-After': '120' } }),
     )
     await expect(backfillHistoricalLeads(other)).rejects.toThrow()
+    expect((await pool.query('SELECT FROM rate_limit_buckets')).rowCount).toBe(
+      0,
+    )
     syntheticCrm([1, 2])
     await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
       'api_cooldown',
@@ -383,6 +386,12 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
     ).rejects.toThrow('api_cooldown')
     expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
       0,
+    )
+    expect(
+      (await pool.query('SELECT reset_at FROM rate_limit_buckets')).rows,
+    ).toEqual([{ reset_at: new Date(audit.failures[0].retryAt) }])
+    await pool.query(
+      `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
     )
     const clock = vi.spyOn(Date, 'now').mockReturnValue(before + 121000)
     try {
@@ -953,6 +962,9 @@ test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
       pending: 2,
     })
     expect(await processEmailCaptureBatch()).toMatchObject({ state: 'idle' })
+    await expect(
+      backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.new`]),
+    ).rejects.toThrow('api_cooldown')
     expect(
       (
         await pool.query(
@@ -964,6 +976,16 @@ test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
       await pool.query('SELECT reset_at FROM rate_limit_buckets')
     ).rows[0].reset_at
     expect(deadline.getTime()).toBeGreaterThanOrEqual(before + 300000)
+    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+      INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
+    expect(await processLeadTracking()).toMatchObject({
+      processed: 1,
+      pending: 2,
+    })
+    expect(await processEmailCaptureBatch()).toMatchObject({
+      processed: 1,
+      failed: 0,
+    })
     await pool.query(
       `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
     )
