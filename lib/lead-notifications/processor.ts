@@ -3,16 +3,19 @@ import { serverConfig, type ServerConfig } from '@/lib/config'
 import {
   leadDiscoveryState,
   leadNotifications,
+  leadTrackingInbox,
   nutshellWebhookInbox,
   user,
+  webLeads,
 } from '@/db/schema'
 import { discoverLeadNotifications, recoveryFetch } from './discovery'
 import {
   hydrateLead,
   type HydrationExclusionReason,
   type HydrationPendingReason,
+  type HydrationResult,
 } from './hydrate'
-import { clearedEventId } from './store'
+import { clearedEventId, parseNumericLeadId } from './store'
 
 type Database = Awaited<ReturnType<typeof import('@/db').getDb>>
 type InboxEntry = typeof nutshellWebhookInbox.$inferSelect
@@ -113,6 +116,31 @@ async function readDeliveryState(db: Database, claimed: InboxEntry) {
   return state
 }
 
+async function enrollWebLead(
+  db: Database,
+  claimed: InboxEntry,
+  hydration: HydrationResult,
+  config: ServerConfig,
+) {
+  if (!config.leadTracking.enabled || hydration.status === 'excluded') return
+  const result =
+    hydration.status === 'eligible' ? hydration : hydration.verifiedLead
+  if (!result) return
+  const numericId = parseNumericLeadId(claimed.leadId)
+  if (numericId === null) return
+  await db.execute(sql`
+    WITH enrolled AS (
+      INSERT INTO ${webLeads} (lead_id, created_at, event_id, source_ids, initial_assignee, assignment_event_id)
+      VALUES (${numericId}, ${result.leadCreatedAt.toISOString()}::timestamptz, ${claimed.eventId},
+        ${sql.param(result.sourceIds, webLeads.sourceIds)}, ${result.assigneeId}, ${result.assignmentEventId})
+      ON CONFLICT DO NOTHING RETURNING lead_id
+    )
+    INSERT INTO ${leadTrackingInbox} (key, lead_id, event_id, received_at)
+    SELECT 'web:' || lead_id, lead_id, ${claimed.eventId}, ${claimed.receivedAt.toISOString()}::timestamptz FROM enrolled
+    ON CONFLICT DO NOTHING
+  `)
+}
+
 async function processClaimedLead(
   db: Database,
   claimed: InboxEntry,
@@ -144,6 +172,7 @@ async function processClaimedLead(
       Math.max(1, Math.min(8000, deadline - Date.now())),
     ),
   })
+  await enrollWebLead(db, claimed, result, config)
   if (result.status !== 'eligible') return result
   await db
     .insert(leadNotifications)

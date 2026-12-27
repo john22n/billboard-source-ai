@@ -19,7 +19,7 @@ A Nutshell sales opportunity originating through Contact Us Page (`35-sources`) 
 _Avoid_: Lead (without context)
 
 **Tracked Lead**:
-A Platform-created Lead with a retained observation of its Nutshell stage and sales status. Eligibility for tracking does not imply that an observation has succeeded.
+A Platform-created Lead or verified Nutshell Web Lead with a retained observation of its Nutshell stage and sales status. Eligibility for tracking does not imply that an observation has succeeded.
 _Avoid_: Every CRM lead, submitted lead
 
 **CRM Assignee**:

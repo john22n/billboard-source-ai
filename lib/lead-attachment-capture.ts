@@ -6,9 +6,11 @@ import {
 } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { and, asc, eq, ne, isNotNull, sql } from 'drizzle-orm'
+import { and, asc, eq, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { nutshellLeads } from '@/db/schema'
+import { communicationKind, type Participants } from './email-classification'
+import { emailPricingSignals } from './email-pricing-signals'
+import { trackingCandidates } from '@/db/schema'
 import {
   leadRecords,
   leadCaptureRuns,
@@ -165,6 +167,7 @@ type ManifestEntry = {
   emailId?: string
   emailVersionId?: string
   contentState?: string
+  ignoredFileCount?: number
   noteId?: number
   noteVersionId?: string
   versionHash?: string
@@ -324,7 +327,63 @@ async function acquireCaptureLock(client: PoolClient, wait = true) {
   }
 }
 
+export const timelineReviewer = 'system:verified-lead-timeline'
+const automaticReviewers = [timelineReviewer, 'system:platform-lead-timeline']
+
+function parseCaptureScope(input: unknown, automaticTimeline = false) {
+  const scope = scopeSchema.parse(input)
+  if (automaticTimeline) {
+    if (
+      scope.notes.length ||
+      scope.emails.some((source) => source.reviewer !== timelineReviewer)
+    )
+      throw new Error('Invalid automatic timeline scope')
+  } else if (
+    [...scope.emails, ...scope.notes].some((source) =>
+      automaticReviewers.includes(source.reviewer),
+    )
+  ) {
+    throw new Error('Reserved automatic timeline reviewer')
+  }
+  return scope
+}
+
+async function retainReviewedRejections(
+  client: PoolClient,
+  recordId: string,
+  emails: z.infer<typeof scopeSchema>['emails'],
+) {
+  const automatic = emails.filter(
+    (source) => source.reviewer === timelineReviewer,
+  )
+  if (!automatic.length) return
+  const result = await client.query<{ email_id: string }>(
+    `WITH reviews AS (
+       SELECT DISTINCT ON (source->>'emailId') source->>'emailId' AS email_id,
+              source->>'decision' = 'rejected' OR item->>'state' = 'rejected' AS rejected
+       FROM lead_capture_runs r CROSS JOIN LATERAL jsonb_array_elements(r.scope) source
+       LEFT JOIN LATERAL jsonb_array_elements(r.manifest) item ON item->>'emailId' = source->>'emailId'
+       WHERE r.lead_id = $1 AND source ? 'emailId' AND source->>'reviewer' <> ALL($2::text[])
+         AND (source->>'decision' = 'rejected' OR item->>'state' = 'rejected'
+              OR (source->>'decision' = 'confirmed' AND r.ended_at IS NOT NULL AND EXISTS (
+                SELECT FROM lead_email_versions v WHERE v.lead_id = r.lead_id
+                  AND v.email_id = source->>'emailId' AND v.id::text = item->>'emailVersionId'
+              )))
+       ORDER BY source->>'emailId', r.started_at DESC, r.id DESC
+     ) SELECT email_id FROM reviews WHERE rejected`,
+    [recordId, automaticReviewers],
+  )
+  const rejected = new Set(result.rows.map((row) => row.email_id))
+  for (const source of automatic) {
+    if (!rejected.has(source.emailId)) continue
+    source.decision = 'rejected'
+    source.reason = 'Existing reviewer rejection retained'
+  }
+}
+
 export function createAttachmentCapture(options: {
+  automaticTimeline?: true
+  participants?: Participants
   pool: Pool
   accountId: string
   credentials: string
@@ -341,22 +400,20 @@ export function createAttachmentCapture(options: {
     options.allowedLeadIds.map((id) => leadIdSchema.parse(id)),
   )
   const db = drizzle(pool)
-  async function authorize(id: number) {
+  async function authorize(id: number, callOnly = false) {
     if (!allowed.has(leadIdSchema.parse(id)))
       throw new Error('Lead access denied')
-    const [created] = await db
-      .select({ id: nutshellLeads.nutshellLeadId })
-      .from(nutshellLeads)
-      .where(
-        and(
-          eq(nutshellLeads.nutshellLeadId, id),
-          isNotNull(nutshellLeads.platformCreatedAt),
-        ),
-      )
-    if (!created) throw new Error('Lead was not created by this platform')
+    const [trackingCandidate] = await db
+      .select({ channel: trackingCandidates.channel })
+      .from(trackingCandidates)
+      .where(eq(trackingCandidates.leadId, id))
+    if (!trackingCandidate)
+      throw new Error('Not eligible for Tracked Lead capture')
+    if (callOnly && trackingCandidate.channel !== 'call')
+      throw new Error('Note capture requires a Platform-created Lead')
   }
-  async function lead(id: number) {
-    await authorize(id)
+  async function lead(id: number, callOnly = false) {
+    await authorize(id, callOnly)
     const [record] = await db
       .select()
       .from(leadRecords)
@@ -468,16 +525,20 @@ export function createAttachmentCapture(options: {
       .parse(
         detail.files === undefined && listed.length === 0 ? [] : detail.files,
       )
-    const ids = files.map((f) => f.id)
+    const requested = new Set(listed)
+    const linked = files.filter((f) => requested.has(f.id))
     if (
-      new Set(ids).size !== ids.length ||
-      new Set(listed).size !== listed.length ||
-      ids.length !== listed.length ||
-      listed.some((id) => !ids.includes(id)) ||
-      files.some((f) => f.links.parent.id !== emailId)
+      requested.size !== listed.length ||
+      linked.length !== requested.size ||
+      new Set(linked.map((f) => f.id)).size !== linked.length ||
+      files.some((f) => requested.has(f.id) !== (f.links.parent.id === emailId))
     )
       throw new CaptureFailure('quarantined')
-    return files
+    return {
+      linked,
+      ignoredFileCount:
+        files.length > linked.length ? files.length - linked.length : undefined,
+    }
   }
   async function storeEmail(
     database: NodePgDatabase,
@@ -507,10 +568,17 @@ export function createAttachmentCapture(options: {
       sourceDeletedAt: date(email.deletedTime),
     }
     const versionHash = hash(JSON.stringify({ ...metadata, contentHash }))
+    const kind = communicationKind(email, options.participants)
     await database
       .insert(leadEmailVersions)
       .values({
         ...metadata,
+        customerOutreach: kind == null ? null : kind === 'rep',
+        communicationKind: kind,
+        pricingSignals:
+          kind === 'rep' || kind === 'customer'
+            ? emailPricingSignals(email.body, email.bodyHtml)
+            : null,
         leadId: recordId,
         captureRunId: runId,
         contentHash,
@@ -624,8 +692,8 @@ export function createAttachmentCapture(options: {
     }
   }
   async function capture(input: unknown) {
-    const scope = scopeSchema.parse(input)
-    await authorize(scope.leadId)
+    const scope = parseCaptureScope(input, options.automaticTimeline)
+    await authorize(scope.leadId, scope.notes.length > 0)
     const client = await pool.connect()
     const database = drizzle(client)
     let runId: string | undefined
@@ -648,6 +716,7 @@ export function createAttachmentCapture(options: {
         .select()
         .from(leadRecords)
         .where(eq(leadRecords.nutshellLeadId, scope.leadId))
+      await retainReviewedRejections(client, record.id, scope.emails)
       const [run] = await database
         .insert(leadCaptureRuns)
         .values({ leadId: record.id, scope: [...scope.emails, ...scope.notes] })
@@ -713,7 +782,9 @@ export function createAttachmentCapture(options: {
         await save()
         let files: File[]
         try {
-          files = filesForEmail(detail, source.emailId)
+          const listing = filesForEmail(detail, source.emailId)
+          files = listing.linked
+          entry.ignoredFileCount = listing.ignoredFileCount
         } catch {
           entry.state = 'attachment_listing_failed'
           await save()
@@ -899,6 +970,8 @@ export function createAttachmentCapture(options: {
         contentHash: leadEmailVersions.contentHash,
         versionHash: leadEmailVersions.versionHash,
         contentState: leadEmailVersions.contentState,
+        communicationKind: leadEmailVersions.communicationKind,
+        pricingSignals: leadEmailVersions.pricingSignals,
         sourceCreatedAt: leadEmailVersions.sourceCreatedAt,
         sourceModifiedAt: leadEmailVersions.sourceModifiedAt,
         sourceSentAt: leadEmailVersions.sourceSentAt,
@@ -986,7 +1059,7 @@ export function createAttachmentCapture(options: {
     ])
   }
   async function noteOriginal(id: number, noteVersionId: string) {
-    const record = await lead(id)
+    const record = await lead(id, true)
     if (!record) throw new Error('Note unavailable')
     const [note] = await db
       .select()

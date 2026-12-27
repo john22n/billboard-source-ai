@@ -70,6 +70,7 @@ it('hydrates joined initial assignment and first linked company, never owner or 
   })
   expect(result).toMatchObject({
     status: 'eligible',
+    sourceIds: [35],
     companyName: 'First',
     assigneeId: '301-users',
     assigneeEmail: 'rep@example.test',
@@ -125,11 +126,6 @@ it.each([
     { ...lead.leads[0], createdTime: { timestamp: 1700000000 } },
     'excluded',
   ],
-  [
-    'foreign browser URL',
-    { ...lead.leads[0], htmlUrl: 'https://evil.test/leads/101' },
-    'pending',
-  ],
   ['mismatched entity', { ...lead.leads[0], id: '102-leads' }, 'pending'],
 ])('does not notify for %s', async (_label, entity, status) => {
   const fetcher = vi
@@ -145,6 +141,33 @@ it.each([
   ).toMatchObject({ status })
   expect(fetcher).toHaveBeenCalledOnce()
 })
+
+it.each([
+  undefined,
+  'https://evil.test/leads/101',
+  'https://app.nutshell.com/leads/999',
+])(
+  'keeps a verified lead pending without a safe matching URL: %s',
+  async (htmlUrl) => {
+    const result = await hydrateLead('101-leads', {
+      cutoff: new Date('2026-01-01Z'),
+      email: 'rep@example.test',
+      apiKey: 'key',
+      fetcher: async (url) =>
+        Response.json(
+          String(url).includes('/events?')
+            ? history
+            : { ...lead, leads: [{ ...lead.leads[0], htmlUrl }] },
+        ),
+    })
+    expect(result).toMatchObject({
+      status: 'pending',
+      reason: 'unsafe_lead_url',
+      verifiedLead: { assigneeId: '301-users' },
+    })
+    expect(result).not.toHaveProperty('leadUrl')
+  },
+)
 
 it('includes Free Estimtes Form (115-sources) leads alongside Contact Us Page', async () => {
   const fetcher = vi
@@ -173,6 +196,7 @@ it('includes Free Estimtes Form (115-sources) leads alongside Contact Us Page', 
     }),
   ).toEqual({
     status: 'eligible',
+    sourceIds: [115],
     companyName: 'First',
     leadUrl: 'https://app.nutshell.com/lead/101',
     leadCreatedAt: new Date(1800000000000),
@@ -374,7 +398,15 @@ it.each(['events', 'payloads', 'assigneeEntity'] as const)(
         apiKey: 'key',
         fetcher,
       }),
-    ).toMatchObject({ status: 'pending', reason: 'history_id_conflict' })
+    ).toMatchObject(
+      collection === 'assigneeEntity'
+        ? {
+            status: 'pending',
+            reason: 'assignee_email_ambiguous',
+            verifiedLead: { assigneeId: '301-users', sourceIds: [35] },
+          }
+        : { status: 'pending', reason: 'history_id_conflict' },
+    )
   },
 )
 
