@@ -30,7 +30,11 @@ pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "
 
 Interrupt with Ctrl+C. Reuse the same files and approval to reconcile committed jobs and resume unfinished items within 24 hours of preview. After expiry, preview unfinished work again and obtain fresh approval. After completion the same invocation reports retained results without enrolling more leads.
 
-Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A changed candidate stays held on replay. Inspect `reason` in the restricted `.audit` results to distinguish scope or evidence changes from retryable failures. The audit does not retain raw provider or database errors.
+Preview and apply reject a database containing evidence for another Nutshell account, even on unrelated leads. An empty evidence table cannot establish the database identity, so verify the connection independently. Apply repeats the account check inside each enrollment transaction.
+
+Apply checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
+
+Inspect `results` for per-lead reasons and `failures` for failed attempts, including preflight failures, in the restricted `.audit` file. A 429 or 503 pauses that run until `retryAt`, which honors `Retry-After` with a one-minute minimum. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
 
 ## Reconcile before expanding
 

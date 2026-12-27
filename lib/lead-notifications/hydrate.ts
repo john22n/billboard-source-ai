@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
+import { NutshellHttpError } from '../nutshell'
 import { isLeadId } from './store'
 
 export type HydrationExclusionReason = 'source_or_cutoff'
@@ -23,6 +24,14 @@ export type HydrationPendingReason =
   | 'assignee_email_ambiguous'
   | 'assignee_email_missing'
   | 'rest_unavailable_or_invalid'
+
+export const assignmentGaps: ReadonlySet<HydrationPendingReason> = new Set([
+  'creation_anchor_missing',
+  'assignment_unsupported',
+  'assignment_join_missing',
+  'assignment_chain_invalid',
+  'assignment_ambiguous_or_missing',
+])
 
 function parseNumericPrefix(entityId: string) {
   return BigInt(entityId.split('-')[0])
@@ -168,6 +177,10 @@ function leadBrowserUrl(htmlUrl: string | null, leadId: string) {
 }
 
 const eligibleWebSources = new Set(['35-sources', '115-sources'])
+
+export function isEligibleWebSource(sourceId: number) {
+  return eligibleWebSources.has(`${sourceId}-sources`)
+}
 
 function resolveWebLead(raw: unknown, leadId: string, cutoff: Date) {
   const data = leadResponse.parse(raw)
@@ -329,12 +342,12 @@ async function retrieveHistory(
     const parsed = historyResponse.safeParse(await read(path))
     if (!parsed.success) throw new PendingEvidence('history_incomplete')
     oldest = mergeHistoryPage(history, parsed.data, oldest)
-    if (creationAnchors(history, leadId).length) break
+    if (creationAnchors(history, leadId).length) return history
     if (!parsed.data.meta.previous)
       throw new PendingEvidence('creation_anchor_missing')
     path = olderHistoryPath(parsed.data.meta.previous, leadId, oldest)
   }
-  return history
+  throw new PendingEvidence('history_incomplete')
 }
 
 const assignmentPayload = z.object({
@@ -479,6 +492,7 @@ export async function hydrateLead(
       ...assigneeEmailResult,
     }
   } catch (error) {
+    if (error instanceof NutshellHttpError) throw error
     return {
       status: 'pending',
       reason:

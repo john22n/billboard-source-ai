@@ -7,6 +7,7 @@ import {
   createAttachmentCapture,
   timelineReviewer,
 } from './lead-attachment-capture'
+import { historicalJobPrefix } from './lead-tracking-jobs'
 import { nutshellRequest } from './nutshell'
 
 const origin = 'https://app.nutshell.com'
@@ -280,8 +281,9 @@ const dueCaptureCandidates = `
         OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
         OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
       ORDER BY request_id IS NULL,
-        ($1 IS NULL AND request_id IS NULL AND checkpoint->>'lastSyncedAt' IS NULL
-          AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE key LIKE 'backfill:%')),
+        ($1 IS NULL AND request_id IS NULL
+          AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint ? 'scan')
+          AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4))),
         checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
     )`
 
@@ -303,7 +305,7 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
     `${dueCaptureCandidates}
      SELECT channel, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
             checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due`,
-    [leadId, now, 1],
+    [leadId, now, 1, historicalJobPrefix],
   )
   if (!lead) return { status: 'idle' as const }
   const previous = lead.emailCapture
@@ -678,7 +680,7 @@ export async function processEmailCaptureBatch() {
   const pool = await getPgPool()
   const { rows: due } = await pool.query<{ lead_id: number }>(
     `${dueCaptureCandidates} SELECT lead_id FROM due`,
-    [null, new Date(), batchSize + 1],
+    [null, new Date(), batchSize + 1, historicalJobPrefix],
   )
   if (!due.length) return { state: 'idle' }
   let processed = 0

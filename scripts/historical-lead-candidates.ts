@@ -1,12 +1,16 @@
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
-import { hydrateLead } from '../lib/lead-notifications/hydrate'
+import {
+  assignmentGaps,
+  hydrateLead,
+  isEligibleWebSource,
+} from '../lib/lead-notifications/hydrate'
 import {
   clearedEventId,
   parseNumericLeadId,
 } from '../lib/lead-notifications/store'
-import { nutshellRequest } from '../lib/nutshell'
+import { NutshellHttpError, nutshellRequest } from '../lib/nutshell'
 
 const id = z.int().positive().max(2147483647)
 const label = z.string().regex(/^[a-zA-Z0-9._@:-]{1,100}$/)
@@ -134,7 +138,7 @@ async function sourcePage(
     cache: 'no-store',
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
   })
-  if (!response.ok) throw new Error('enumeration_unavailable')
+  if (!response.ok) throw new NutshellHttpError(response)
   const { meta, leads } = pageSchema.parse(await response.json())
   if (meta.instanceId !== scope.accountId) throw new Error('source_mismatch')
   return { meta, leads }
@@ -149,7 +153,11 @@ function reconcileTotal(
   return total.parse(expected ?? reported)
 }
 
-async function enumerate(db: PoolClient, scope: Scope, signal: AbortSignal) {
+export async function enumerateHistoricalLeads(
+  db: PoolClient,
+  scope: Scope,
+  signal: AbortSignal,
+) {
   const ids = new Set<number>()
   let expected = scope.expectedSourceCount
   for (let page = 0; page <= 100; page++) {
@@ -219,10 +227,8 @@ async function verifyWeb(
     fetcher: async (input, init) => {
       await checkCooldown(db)
       const response = await fetch(input, init)
-      if (
-        !response.ok ||
-        (await response.clone().json()).meta?.instanceId !== scope.accountId
-      )
+      if (!response.ok) throw new NutshellHttpError(response)
+      if ((await response.clone().json()).meta?.instanceId !== scope.accountId)
         throw new Error('source_mismatch')
       return response
     },
@@ -230,28 +236,14 @@ async function verifyWeb(
   if (result.status === 'excluded') throw new Error('source_mismatch')
   const web = result.status === 'eligible' ? result : result.verifiedLead
   if (!web) {
-    if (
-      result.status !== 'pending' ||
-      [
-        'rest_unavailable_or_invalid',
-        'lead_join_missing',
-        'history_incomplete',
-        'history_no_progress',
-        'history_cursor_loop',
-        'unsafe_history_cursor',
-        'history_id_conflict',
-      ].includes(result.reason)
-    )
+    if (result.status !== 'pending' || !assignmentGaps.has(result.reason))
       throw new Error('verification_incomplete')
     return { ...candidate, reason: result.reason }
   }
   if (
     web.leadCreatedAt.toISOString() !== candidate.createdAt ||
     web.sourceIds.sort().join() !==
-      candidate.sourceIds
-        .filter((s) => s === 35 || s === 115)
-        .sort()
-        .join()
+      candidate.sourceIds.filter(isEligibleWebSource).sort().join()
   )
     throw new Error('identity_mismatch')
   const verified = {
@@ -334,7 +326,7 @@ export async function classifyHistoricalLead(
   if (!lead) return null
   const { created, sourceIds } = lead
   const local = await readLocal(db, leadId)
-  const web = sourceIds.some((s) => s === 35 || s === 115)
+  const web = sourceIds.some(isEligibleWebSource)
   const candidate: Candidate = {
     leadId,
     createdAt: created.toISOString(),
@@ -357,13 +349,7 @@ export async function classifyHistoricalLead(
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
 
-export async function historicalCandidates(
-  db: PoolClient,
-  scope: Scope,
-  receipts: Receipt[],
-  signal: AbortSignal,
-  selected?: number[],
-) {
+export function verifiedReceipts(scope: Scope, receipts: Receipt[]) {
   const proof = new Map(receipts.map((r) => [r.leadId, r]))
   if (
     proof.size !== receipts.length ||
@@ -371,13 +357,21 @@ export async function historicalCandidates(
     receipts.some((r) => r.accountId !== scope.accountId)
   )
     throw new Error('receipt_conflict')
+  return proof
+}
+
+export async function historicalCandidates(
+  db: PoolClient,
+  scope: Scope,
+  proof: Map<number, Receipt>,
+  signal: AbortSignal,
+) {
   const ids = scope.inventory
     ? await cachedInventory(db, scope)
-    : await enumerate(db, scope, signal)
+    : await enumerateHistoricalLeads(db, scope, signal)
   if (scope.inventory) await sourcePage(db, scope, signal, 0)
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {
-    if (selected && !selected.includes(id)) continue
     signal.throwIfAborted()
     const decision = await classifyHistoricalLead(
       db,

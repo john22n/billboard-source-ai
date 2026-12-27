@@ -12,6 +12,7 @@ import {
 } from '@/db/schema'
 import { serverConfig } from './config'
 import { money } from './lead-money'
+import { historicalJobPrefix } from './lead-tracking-jobs'
 import { nutshellRequest } from './nutshell'
 
 const id = z.coerce.number().int().positive().max(2147483647)
@@ -349,7 +350,7 @@ export async function processLeadTracking() {
         next_attempt_at = now() + interval '60 seconds', attempts = attempts + 1
       WHERE key = (SELECT key FROM lead_tracking_inbox
         WHERE processed_at IS NULL AND next_attempt_at <= ${cutoff}::timestamptz
-        ORDER BY key LIKE 'backfill:%', next_attempt_at, key FOR UPDATE SKIP LOCKED LIMIT 1)
+        ORDER BY starts_with(key, ${historicalJobPrefix}), next_attempt_at, key FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING key, lead_id, event_id, event_at, received_at, attempts
     `)
     const job = claimed.rows[0]

@@ -3,16 +3,20 @@ import { lstat, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
-import type { PoolClient } from 'pg'
+import { DatabaseError, type PoolClient } from 'pg'
 import { z } from 'zod'
 import { closeDb, getPgPool } from '../db'
 import { serverConfig } from '../lib/config'
+import { historicalJobPrefix } from '../lib/lead-tracking-jobs'
+import { NutshellHttpError } from '../lib/nutshell'
 import {
   checkCooldown,
   classifyHistoricalLead,
+  enumerateHistoricalLeads,
   historicalCandidates,
   receiptSchema,
   scopeSchema,
+  verifiedReceipts,
   type Candidate,
   type VerifiedCandidate,
 } from './historical-lead-candidates'
@@ -38,6 +42,7 @@ type Audit = {
   operator: string
   approval: string | null
   approvedAt: string | null
+  failures: { at: string; reason: string; retryAt?: string }[]
   results: Result[]
 }
 const privateWrite = { mode: 0o600, flag: 'wx', flush: true }
@@ -97,10 +102,12 @@ async function options(args: string[]) {
   const dir = await lstat(dirname(path))
   if (!dir.isDirectory() || dir.mode & 0o077)
     throw new Error('restricted_directory_required')
+  const { receipts, receiptsDigest } = await readReceipts(values.receipts)
   return {
     path,
     scope,
-    ...(await readReceipts(values.receipts)),
+    receipts: verifiedReceipts(scope, receipts),
+    receiptsDigest,
     approval: values.approve,
   }
 }
@@ -114,8 +121,17 @@ function selected(m: Pick<Manifest, 'scope' | 'candidates'>) {
     .slice(0, m.scope.limit)
 }
 
+async function checkDatabaseAccount(db: PoolClient, accountId: string) {
+  const other = await db.query(
+    'SELECT FROM lead_records WHERE account_id <> $1 LIMIT 1',
+    [accountId],
+  )
+  if (other.rowCount) throw new Error('database_account_mismatch')
+}
+
 async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
   const { scope, receipts, receiptsDigest, path } = opts
+  await checkDatabaseAccount(db, scope.accountId)
   const decisions = await historicalCandidates(db, scope, receipts, signal)
   const manifest: Manifest = {
     scope,
@@ -137,6 +153,7 @@ async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
       operator: scope.operator,
       approval: null,
       approvedAt: null,
+      failures: [],
       results: [],
     }),
     privateWrite,
@@ -152,7 +169,7 @@ async function saveAudit(path: string, audit: Audit) {
 
 function trackingJob(c: VerifiedCandidate, runId: string) {
   return {
-    key: `backfill:${runId}:${c.leadId}`,
+    key: `${historicalJobPrefix}${runId}:${c.leadId}`,
     eventId: c.decision === 'verifiedCall' ? c.receipt : c.assignmentEventId,
   }
 }
@@ -160,14 +177,15 @@ function trackingJob(c: VerifiedCandidate, runId: string) {
 async function enroll(
   db: PoolClient,
   c: VerifiedCandidate,
-  runId: string,
+  manifest: Manifest,
   signal: AbortSignal,
 ) {
-  const { key, eventId } = trackingJob(c, runId)
+  const { key, eventId } = trackingJob(c, manifest.runId)
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
   try {
-    await checkCooldown(db)
     await db.query(`SET LOCAL lock_timeout='1s'`)
+    await checkDatabaseAccount(db, manifest.scope.accountId)
+    await checkCooldown(db)
     const previous = await db.query(
       'SELECT FROM tracking_candidates WHERE lead_id=$1',
       [c.leadId],
@@ -284,9 +302,13 @@ async function approvedRun(db: PoolClient, opts: Options) {
   if (
     audit.runId !== runId ||
     audit.operator !== scope.operator ||
-    (audit.approval !== null && audit.approval !== digest)
+    ![null, digest].includes(audit.approval)
   )
     throw new Error('audit_mismatch')
+  audit.failures ??= []
+  const retryAt = audit.failures.at(-1)?.retryAt
+  if (retryAt && Date.parse(retryAt) > Date.now())
+    throw new Error('api_cooldown')
   return { audit, manifest, path, digest }
 }
 
@@ -296,7 +318,7 @@ function requireFreshPreview(manifest: Manifest) {
     throw new Error('approval_expired')
 }
 
-function databaseFailure(code: string) {
+function databaseFailure(code = '') {
   if (code.startsWith('23')) return 'constraint_violation'
   if (code === '40001') return 'serialization_failure'
   if (code === '55P03') return 'lock_timeout'
@@ -307,12 +329,19 @@ function failureReason(error: unknown) {
   if (!(error instanceof Error)) return 'operation_failed'
   if (error.name === 'AbortError') return 'cancelled'
   if (error.name === 'TimeoutError') return 'provider_timeout'
-  if ('code' in error && typeof error.code === 'string')
-    return databaseFailure(error.code)
-  if (error.message === 'Nutshell request failed (HTTP 429).')
-    return 'provider_throttled'
+  if (error instanceof DatabaseError) return databaseFailure(error.code)
+  if (error instanceof NutshellHttpError)
+    return error.status === 429 ? 'provider_throttled' : 'provider_unavailable'
+  if (error instanceof z.ZodError) return 'invalid_source_data'
   return [
     'api_cooldown',
+    'database_account_mismatch',
+    'incomplete_enumeration',
+    'page_mismatch',
+    'page_limit',
+    'committed_identity_mismatch',
+    'committed_job_missing',
+    'unexpected_commit',
     'approval_expired',
     'identity_mismatch',
     'source_mismatch',
@@ -339,47 +368,81 @@ async function revalidate(
   db: PoolClient,
   opts: Options,
   c: VerifiedCandidate,
-  preflight: Candidate[],
   signal: AbortSignal,
 ) {
-  const changed = changeReason(
-    c,
-    preflight.find((row) => row.leadId === c.leadId),
-  )
-  if (changed) return changed
-  const receipt = opts.receipts.find((r) => r.leadId === c.leadId)
   const fresh = await classifyHistoricalLead(
     db,
     opts.scope,
     c.leadId,
-    receipt,
+    opts.receipts.get(c.leadId),
     signal,
   )
   return changeReason(c, fresh)
 }
 
+function recordFailure(audit: Audit, error: unknown) {
+  const failure = {
+    reason: failureReason(error),
+    at: new Date().toISOString(),
+    retryAt: error instanceof NutshellHttpError ? error.retryAt : undefined,
+  }
+  audit.failures.push(failure)
+  return failure
+}
+
+async function preflight(
+  db: PoolClient,
+  opts: Options,
+  run: Awaited<ReturnType<typeof approvedRun>>,
+  signal: AbortSignal,
+) {
+  const { manifest, audit, digest, path } = run
+  try {
+    if (audit.approval === null) {
+      requireFreshPreview(manifest)
+      audit.approval = digest
+      audit.approvedAt = new Date().toISOString()
+      await saveAudit(path, audit)
+    }
+    await checkDatabaseAccount(db, opts.scope.accountId)
+    const unfinished = await reconcile(db, manifest, audit, path)
+    if (!unfinished.length) return []
+    requireFreshPreview(manifest)
+    const ids = await enumerateHistoricalLeads(db, opts.scope, signal)
+    const ready: VerifiedCandidate[] = []
+    for (const c of unfinished) {
+      signal.throwIfAborted()
+      const reason = ids.has(c.leadId)
+        ? await revalidate(db, opts, c, signal)
+        : 'outside_scope'
+      if (reason) {
+        audit.results.push({
+          leadId: c.leadId,
+          status: 'changed',
+          reason,
+          at: new Date().toISOString(),
+        })
+        await saveAudit(path, audit)
+      } else ready.push(c)
+    }
+    return ready
+  } catch (error) {
+    recordFailure(audit, error)
+    await saveAudit(path, audit)
+    throw error
+  }
+}
+
 async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
-  const { audit, manifest, path, digest } = await approvedRun(db, opts)
-  const { scope, runId } = manifest
-  const unfinished = await reconcile(db, manifest, audit, path)
-  if (!unfinished.length) return { manifest, digest, results: audit.results }
-  requireFreshPreview(manifest)
-  const current = await historicalCandidates(
-    db,
-    scope,
-    opts.receipts,
-    signal,
-    unfinished.map((c) => c.leadId),
-  )
-  audit.approval = digest
-  audit.approvedAt ??= new Date().toISOString()
-  await saveAudit(path, audit)
-  for (const c of unfinished) {
+  const run = await approvedRun(db, opts)
+  const { audit, manifest, path, digest } = run
+  const ready = await preflight(db, opts, run, signal)
+  for (const c of ready) {
     if (signal.aborted) break
     try {
-      const reason = await revalidate(db, opts, c, current.candidates, signal)
+      const reason = await revalidate(db, opts, c, signal)
       requireFreshPreview(manifest)
-      if (!reason) await enroll(db, c, runId, signal)
+      if (!reason) await enroll(db, c, manifest, signal)
       audit.results.push({
         leadId: c.leadId,
         status: reason ? 'changed' : 'enrolled',
@@ -390,8 +453,7 @@ async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
       audit.results.push({
         leadId: c.leadId,
         status: 'failed',
-        reason: failureReason(error),
-        at: new Date().toISOString(),
+        ...recordFailure(audit, error),
       })
       break
     } finally {
