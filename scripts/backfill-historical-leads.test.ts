@@ -11,10 +11,10 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import { Pool } from 'pg'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { backfillHistoricalLeads } from './backfill-historical-leads'
 
 const enabled = process.env.BILLBOARD_TRACKING_TEST === '1'
 const test = it.skipIf(!enabled)
-const entry = './backfill-historical-leads'
 const scope = {
   environment: 'test',
   accountId: 'synthetic',
@@ -114,7 +114,7 @@ function syntheticCrm(
           status: 10,
           milestone: { id: 19, name: 'Complete' },
           stageset: { id: 7, name: 'Sales' },
-          createdTime: id === 4 ? scope.end : scope.start,
+          createdTime: id === 4 ? scope.end : '2026-01-01T00:00:00+0000',
           assignee: { entityType: 'Users', id: id === 3 ? 22 : 21 },
           sources: [{ id: 35 }],
         },
@@ -182,7 +182,6 @@ beforeEach(async () => {
 })
 
 test('preview reconciles the whole window but selects only the current rep, start inclusive and end exclusive', async () => {
-  const { backfillHistoricalLeads } = await import(entry)
   const preview = await backfillHistoricalLeads(args)
   expect(preview.report).toMatchObject({
     previewed: 2,
@@ -191,6 +190,9 @@ test('preview reconciles the whole window but selects only the current rep, star
     newlyEnrolled: 0,
   })
   expect(statSync(manifest).mode & 0o777).toBe(0o600)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    1,
+  ])
   expect(readFileSync(manifest, 'utf8')).not.toContain('Sensitive customer')
   expect(
     (
@@ -202,7 +204,6 @@ test('preview reconciles the whole window but selects only the current rep, star
 })
 
 test('apply binds the approved batch, holds changes and never substitutes a different lead', async () => {
-  const { backfillHistoricalLeads } = await import(entry)
   const { digest } = await backfillHistoricalLeads(args)
   const apply = [...args, '--apply', '--approve', digest]
   await expect(
@@ -226,7 +227,6 @@ test('apply binds the approved batch, holds changes and never substitutes a diff
 })
 
 test('enrolls once without notifying, preserves first assignment and reconciles pending work on replay', async () => {
-  const { backfillHistoricalLeads } = await import(entry)
   await pool.query(
     `INSERT INTO nutshell_webhook_inbox (event_id,lead_id,origin,status) VALUES ('cleared:v1','1-leads','cleanup','processed')`,
   )
@@ -283,7 +283,6 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
 })
 
 test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
-  const { backfillHistoricalLeads } = await import(entry)
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at,platform_created_at) VALUES
     (1,'2026-01-01',null),(2,'2026-01-01',null),(5,'2026-01-01','2026-01-01')`)
   syntheticCrm([1, 2, 5])
@@ -327,7 +326,6 @@ test('only independently evidenced platform creation can promote a cached call, 
 })
 
 test('retained notices do not replace assignment verification, and cooldown blocks preview', async () => {
-  const { backfillHistoricalLeads } = await import(entry)
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
     VALUES ('1-leads','9-users','rep@example.test','22-events','Private','https://example.test','2026-01-01')`)
   const { report } = await backfillHistoricalLeads(args)
@@ -337,5 +335,99 @@ test('retained notices do not replace assignment verification, and cooldown bloc
   )
   await expect(
     backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.new`]),
+  ).rejects.toThrow()
+})
+
+test('resumes after a failed queue write without undoing the committed lead or taking a live lease', async () => {
+  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  await pool.query(
+    `INSERT INTO lead_tracking_inbox(key,lead_id,lease_token,next_attempt_at) VALUES('live',999,'active',now()+interval '1 hour')`,
+  )
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = [...args, '--apply', '--approve', digest]
+  await pool.query(
+    'ALTER TABLE lead_tracking_inbox ADD CONSTRAINT disposable_failure CHECK (lead_id <> 2)',
+  )
+  try {
+    expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+      newlyEnrolled: 1,
+      failed: 1,
+    })
+    expect((await pool.query('SELECT lead_id FROM web_leads')).rows).toEqual([
+      { lead_id: 1 },
+    ])
+  } finally {
+    await pool.query(
+      'ALTER TABLE lead_tracking_inbox DROP CONSTRAINT disposable_failure',
+    )
+  }
+  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    newlyEnrolled: 2,
+    failed: 0,
+  })
+  expect(
+    (
+      await pool.query(
+        'SELECT lead_id, lease_token FROM lead_tracking_inbox ORDER BY 1',
+      )
+    ).rows,
+  ).toEqual([
+    { lead_id: 1, lease_token: null },
+    { lead_id: 2, lease_token: null },
+    { lead_id: 999, lease_token: 'active' },
+  ])
+})
+
+test('requires the private source count if the provider omits its total and refuses a stale approval', async () => {
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+    new URL(input).pathname === '/rest/leads'
+      ? Response.json({
+          meta: { instanceId: 'synthetic' },
+          leads: [{ id: '3-leads' }],
+        })
+      : provider(input, init),
+  )
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow()
+  writeFileSync(
+    args[1],
+    JSON.stringify({
+      ...scope,
+      assigneeId: 'Users:22',
+      expectedSourceCount: 1,
+    }),
+  )
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report.verifiedWeb).toBe(1)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86400001)
+  try {
+    await expect(
+      backfillHistoricalLeads([...args, '--apply', '--approve', digest]),
+    ).rejects.toThrow('approval_expired')
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+test('cached inventory resolves the rep only in the configured account and cannot authorize enrollment', async () => {
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at) VALUES (1,'2026-01-01'),(3,'2026-01-01')`,
+  )
+  writeFileSync(
+    args[1],
+    JSON.stringify({ ...scope, inventory: 'withoutCreator' }),
+  )
+  syntheticCrm([1, 3], 'other')
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow()
+  syntheticCrm([1, 3])
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({
+    sourceCount: 2,
+    previewed: 1,
+    held: 1,
+    selected: 0,
+  })
+  await expect(
+    backfillHistoricalLeads([...args, '--apply', '--approve', digest]),
   ).rejects.toThrow()
 })

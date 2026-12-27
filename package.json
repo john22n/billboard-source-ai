@@ -25,6 +25,7 @@
     "db:migrate:dev": "tsx scripts/migrate-dev.ts",
     "db:migrate:production": "node scripts/migrate-production.mjs",
     "db:migrate:production-schema": "node scripts/migrate-production-schema.mjs",
+    "leads:historical": "tsx scripts/backfill-historical-leads.ts",
     "test": "vitest",
     "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts lib/dal.test.ts",
     "test:db": "BILLBOARD_MIGRATION_TEST=1 vitest run scripts/migrate-dev.test.ts",

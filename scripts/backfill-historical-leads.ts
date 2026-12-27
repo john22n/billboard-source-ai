@@ -1,0 +1,449 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
+import type { PoolClient } from 'pg'
+import { z } from 'zod'
+import { closeDb, getPgPool } from '../db'
+import { serverConfig } from '../lib/config'
+import {
+  checkCooldown,
+  historicalCandidates,
+  receiptSchema,
+  scopeSchema,
+  type Candidate,
+} from './historical-lead-candidates'
+
+type Scope = z.infer<typeof scopeSchema>
+type Manifest = {
+  scope: Scope
+  runId: string
+  previewedAt: string
+  sourceCount: number
+  candidates: Candidate[]
+  selectedLeadIds: number[]
+  receiptsDigest: string | null
+}
+type Result = {
+  leadId: number
+  at: string
+  status: 'enrolled' | 'changed' | 'failed'
+}
+type Audit = {
+  runId: string
+  operator: string
+  approval: string | null
+  approvedAt: string | null
+  results: Result[]
+}
+const privateWrite = { mode: 0o600, flag: 'wx', flush: true }
+const digestOf = (value: string) =>
+  createHash('sha256').update(value).digest('hex')
+
+async function restrictedFile(path: string) {
+  const stat = await lstat(path)
+  if (!stat.isFile() || stat.mode & 0o077)
+    throw new Error('restricted_file_required')
+  return readFile(path, 'utf8')
+}
+
+async function readScope(file: string, apply: boolean) {
+  const scope = scopeSchema.parse(JSON.parse(await readFile(file, 'utf8')))
+  if (
+    scope.environment !== process.env.HISTORICAL_LEADS_ENVIRONMENT ||
+    (process.env.VERCEL_ENV && process.env.VERCEL_ENV !== scope.environment) ||
+    scope.accountId !== serverConfig.emailCapture.accountId ||
+    (scope.inventory && apply)
+  )
+    throw new Error('invalid_scope')
+  return scope
+}
+
+async function readReceipts(file?: string) {
+  if (!file) return { receipts: [], receiptsDigest: null }
+  const text = await restrictedFile(file)
+  const receiptsDigest = digestOf(text)
+  if (receiptsDigest !== process.env.HISTORICAL_LEADS_RECEIPTS_SHA256)
+    throw new Error('receipt_mismatch')
+  return {
+    receipts: z.array(receiptSchema).parse(JSON.parse(text)),
+    receiptsDigest,
+  }
+}
+
+async function options(args: string[]) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      scope: { type: 'string' },
+      manifest: { type: 'string' },
+      receipts: { type: 'string' },
+      apply: { type: 'boolean' },
+      approve: { type: 'string' },
+    },
+  })
+  if (
+    !values.scope ||
+    !values.manifest ||
+    Boolean(values.apply) !== (values.approve !== undefined)
+  )
+    throw new Error('invalid_options')
+  const scope = await readScope(values.scope, Boolean(values.apply))
+  const path = resolve(values.manifest)
+  const dir = await lstat(dirname(path))
+  if (!dir.isDirectory() || dir.mode & 0o077)
+    throw new Error('restricted_directory_required')
+  return {
+    path,
+    scope,
+    ...(await readReceipts(values.receipts)),
+    approval: values.approve,
+  }
+}
+
+type Options = Awaited<ReturnType<typeof options>>
+function selected(m: Pick<Manifest, 'scope' | 'candidates'>) {
+  return m.candidates
+    .filter(
+      (c) => c.decision === 'verifiedWeb' || c.decision === 'verifiedCall',
+    )
+    .slice(0, m.scope.limit)
+}
+
+async function preview(db: PoolClient, opts: Options, signal: AbortSignal) {
+  const { scope, receipts, receiptsDigest, path } = opts
+  const decisions = await historicalCandidates(db, scope, receipts, signal)
+  const manifest: Manifest = {
+    scope,
+    runId: randomUUID(),
+    previewedAt: new Date().toISOString(),
+    receiptsDigest,
+    selectedLeadIds: selected({ scope, candidates: decisions.candidates }).map(
+      (c) => c.leadId,
+    ),
+    ...decisions,
+  }
+  const text = JSON.stringify(manifest)
+  const digest = digestOf(text)
+  await writeFile(path, text, privateWrite)
+  await writeFile(
+    `${path}.audit`,
+    JSON.stringify({
+      runId: manifest.runId,
+      operator: scope.operator,
+      approval: null,
+      approvedAt: null,
+      results: [],
+    }),
+    privateWrite,
+  )
+  return { manifest, digest, results: [] as Result[] }
+}
+
+async function saveAudit(path: string, audit: Audit) {
+  const temp = `${path}.${randomUUID()}`
+  await writeFile(temp, JSON.stringify(audit), privateWrite)
+  await rename(temp, path)
+}
+
+async function enroll(
+  db: PoolClient,
+  c: Candidate,
+  runId: string,
+  signal: AbortSignal,
+) {
+  const key = `backfill:${runId}:${c.leadId}`
+  await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
+  try {
+    await checkCooldown(db)
+    await db.query(`SET LOCAL lock_timeout='1s'`)
+    const previous = await db.query(
+      'SELECT FROM tracking_candidates WHERE lead_id=$1',
+      [c.leadId],
+    )
+    if (previous.rowCount) throw new Error('concurrent_enrollment')
+    signal.throwIfAborted()
+    const saved =
+      c.decision === 'verifiedCall'
+        ? await db.query(
+            `UPDATE nutshell_leads SET platform_created_at=$2
+      WHERE nutshell_lead_id=$1 AND platform_created_at IS NULL AND (nutshell_created_at IS NULL OR nutshell_created_at AT TIME ZONE 'UTC'=$2::timestamptz)`,
+            [c.leadId, c.createdAt],
+          )
+        : await db.query(
+            `INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
+        VALUES ($1,$2,$3,$4,$5,$6)`,
+            [
+              c.leadId,
+              c.createdAt,
+              key,
+              c.sourceIds,
+              c.initialAssignee,
+              c.assignmentEventId,
+            ],
+          )
+    if (saved.rowCount !== 1) throw new Error('unexpected_enrollment')
+    const job = await db.query(
+      `INSERT INTO lead_tracking_inbox(key,lead_id,event_id) VALUES($1,$2,$3)`,
+      [key, c.leadId, c.receipt ?? c.assignmentEventId],
+    )
+    if (job.rowCount !== 1) throw new Error('unexpected_queue_write')
+    signal.throwIfAborted()
+    await db.query('COMMIT')
+  } catch (error) {
+    await db.query('ROLLBACK')
+    throw error
+  }
+}
+
+async function committed(db: PoolClient, c: Candidate, runId: string) {
+  const key = `backfill:${runId}:${c.leadId}`
+  const job = (
+    await db.query(
+      `SELECT i.lead_id,t.channel,t.created_at,i.event_id FROM lead_tracking_inbox i
+      LEFT JOIN tracking_candidates t USING(lead_id) WHERE i.key=$1`,
+      [key],
+    )
+  ).rows[0]
+  if (!job) return false
+  if (
+    job.lead_id !== c.leadId ||
+    job.channel !== c.channel ||
+    job.created_at.toISOString() !== c.createdAt ||
+    job.event_id !== (c.receipt ?? c.assignmentEventId)
+  )
+    throw new Error('committed_identity_mismatch')
+  return true
+}
+
+async function reconcile(db: PoolClient, m: Manifest, audit: Audit) {
+  const unfinished: Candidate[] = []
+  for (const c of selected(m)) {
+    const status = audit.results.findLast((r) => r.leadId === c.leadId)?.status
+    if (await committed(db, c, m.runId)) {
+      if (status === 'changed') throw new Error('unexpected_commit')
+      if (status !== 'enrolled')
+        audit.results.push({
+          leadId: c.leadId,
+          status: 'enrolled',
+          at: new Date().toISOString(),
+        })
+    } else if (status === 'enrolled') throw new Error('committed_job_missing')
+    else if (status !== 'changed') unfinished.push(c)
+  }
+  return unfinished
+}
+
+async function approvedManifest(opts: Options) {
+  const text = await restrictedFile(opts.path)
+  const digest = digestOf(text)
+  const manifest: Manifest = JSON.parse(text)
+  if (
+    digest !== opts.approval ||
+    !isDeepStrictEqual(opts.scope, manifest.scope) ||
+    !isDeepStrictEqual(
+      manifest.selectedLeadIds,
+      selected(manifest).map((c) => c.leadId),
+    ) ||
+    opts.receiptsDigest !== manifest.receiptsDigest
+  )
+    throw new Error('approval_mismatch')
+  z.uuid().parse(manifest.runId)
+  return { manifest, digest }
+}
+
+async function approvedRun(db: PoolClient, opts: Options) {
+  const { manifest, digest } = await approvedManifest(opts)
+  const { runId, scope } = manifest
+  const locked = await db.query(
+    `SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS locked`,
+    [runId],
+  )
+  if (!locked.rows[0].locked) throw new Error('run_busy')
+  const path = `${opts.path}.audit`
+  const audit: Audit = JSON.parse(await restrictedFile(path))
+  if (
+    audit.runId !== runId ||
+    audit.operator !== scope.operator ||
+    (audit.approval !== null && audit.approval !== digest)
+  )
+    throw new Error('audit_mismatch')
+  return { audit, manifest, path, digest }
+}
+
+function requireFreshPreview(manifest: Manifest) {
+  const age = Date.now() - Date.parse(manifest.previewedAt)
+  if (!Number.isFinite(age) || age < 0 || age > 86400000)
+    throw new Error('approval_expired')
+}
+
+async function apply(db: PoolClient, opts: Options, signal: AbortSignal) {
+  const { audit, manifest, path, digest } = await approvedRun(db, opts)
+  const { scope, runId } = manifest
+  const prior = audit.results.length
+  const unfinished = await reconcile(db, manifest, audit)
+  if (prior !== audit.results.length) await saveAudit(path, audit)
+  if (!unfinished.length) return { manifest, digest, results: audit.results }
+  requireFreshPreview(manifest)
+  const current = await historicalCandidates(
+    db,
+    scope,
+    opts.receipts,
+    signal,
+    unfinished.map((c) => c.leadId),
+  )
+  audit.approval = digest
+  audit.approvedAt ??= new Date().toISOString()
+  await saveAudit(path, audit)
+  for (const c of unfinished) {
+    if (signal.aborted) break
+    requireFreshPreview(manifest)
+    const match = isDeepStrictEqual(
+      c,
+      current.candidates.find((row) => row.leadId === c.leadId),
+    )
+    try {
+      if (match) await enroll(db, c, runId, signal)
+      audit.results.push({
+        leadId: c.leadId,
+        status: match ? 'enrolled' : 'changed',
+        at: new Date().toISOString(),
+      })
+    } catch {
+      audit.results.push({
+        leadId: c.leadId,
+        status: 'failed',
+        at: new Date().toISOString(),
+      })
+      break
+    } finally {
+      await saveAudit(path, audit)
+    }
+  }
+  return { manifest, digest, results: audit.results }
+}
+
+async function evidence(db: PoolClient, accountId: string, ids: number[]) {
+  const result = await db.query(
+    `WITH cohort AS (
+    SELECT t.lead_id,r.id AS record_id,
+      EXISTS(SELECT FROM lead_tracking_history h WHERE h.lead_id=t.lead_id AND kind='baseline') AS observed,
+      CASE WHEN t.channel='call' THEN l.email_capture ELSE w.email_capture END AS scan
+    FROM tracking_candidates t LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=t.lead_id
+    LEFT JOIN web_leads w USING(lead_id)
+    LEFT JOIN lead_records r ON r.nutshell_lead_id=t.lead_id AND r.account_id=$1
+    WHERE t.lead_id=ANY($2::int[])
+  ), coverage AS (
+    SELECT *, scan->>'paginationComplete'='true' AND scan->>'lastSyncedAt' IS NOT NULL AS scanned FROM cohort
+  ), latest AS (
+    SELECT DISTINCT ON(lead_id,email_id) lead_id,email_id,state,item FROM email_manifest_observations
+    WHERE account_id=$1 AND lead_id=ANY($2::int[]) ORDER BY lead_id,email_id,started_at DESC,run_id DESC
+  ), versions AS (
+    SELECT e.email_id,e.content_state FROM lead_email_versions e JOIN cohort c ON c.record_id=e.lead_id
+  ), files AS (
+    SELECT a.state FROM lead_document_attachments a JOIN cohort c ON c.record_id=a.lead_id
+  ) SELECT count(*) FILTER(WHERE observed)::int AS observed,count(*) FILTER(WHERE scanned)::int AS scanned,
+    count(*) FILTER(WHERE (observed AND scanned) IS NOT TRUE)::int AS pending,
+    (SELECT count(DISTINCT email_id)::int FROM versions) AS messages,
+    (SELECT count(*)::int FROM versions) AS "sourceVersions",
+    (SELECT count(*)::int FROM versions WHERE content_state='captured') AS "capturedBodies",
+    (SELECT count(*)::int FROM files) AS attachments,
+    (SELECT count(*)::int FROM files WHERE state='unsupported') AS "unsupportedFiles",
+    (SELECT count(*)::int FROM latest WHERE state IN ('uncertain','rejected','association_conflict')) AS disputed,
+    (SELECT count(*)::int FROM latest WHERE state IS DISTINCT FROM 'completed' OR item->>'contentState' IS DISTINCT FROM 'captured'
+      OR EXISTS (SELECT FROM jsonb_array_elements(item->'files') f WHERE f->>'state' IS DISTINCT FROM 'captured'))
+       + count(*) FILTER(WHERE scan->>'lastError' IS NOT NULL)::int AS "captureGaps"
+    FROM coverage`,
+    [accountId, ids],
+  )
+  return result.rows[0]
+}
+
+function counts(candidates: Candidate[], latest: Map<number, Result>) {
+  const totals = {
+    alreadyEnrolled: 0,
+    verifiedCall: 0,
+    verifiedWeb: 0,
+    excluded: 0,
+    held: 0,
+    newlyEnrolled: 0,
+    failed: 0,
+  }
+  const reasons: Record<string, number> = {}
+  for (const c of candidates) {
+    const status = latest.get(c.leadId)?.status
+    const reason = status ?? c.reason
+    reasons[reason] = (reasons[reason] ?? 0) + 1
+    if (status === 'enrolled') totals.newlyEnrolled++
+    else if (status === 'changed') totals.held++
+    else if (status === 'failed') totals.failed++
+    else totals[c.decision]++
+  }
+  return { ...totals, reasons }
+}
+
+export async function backfillHistoricalLeads(
+  args = process.argv.slice(2),
+  signal = new AbortController().signal,
+) {
+  const opts = await options(args)
+  const db = await (await getPgPool()).connect()
+  try {
+    const { manifest, digest, results } = await (
+      opts.approval !== undefined ? apply : preview
+    )(db, opts, signal)
+    const { runId, candidates, sourceCount } = manifest
+    const latest = new Map(results.map((r) => [r.leadId, r]))
+    const batch = selected(manifest)
+    const enrolledLeadIds = batch
+      .filter((c) => latest.get(c.leadId)?.status === 'enrolled')
+      .map((c) => c.leadId)
+    const retained = await evidence(db, opts.scope.accountId, enrolledLeadIds)
+    const controls = candidates
+      .filter((c) => c.decision === 'alreadyEnrolled')
+      .map((c) => c.leadId)
+    const report = {
+      sourceCount,
+      previewed: candidates.length,
+      selected: batch.length,
+      ...counts(candidates, latest),
+      channels: Object.fromEntries(
+        ['web', 'call', 'other'].map((channel) => [
+          channel,
+          counts(
+            candidates.filter((c) => c.channel === channel),
+            latest,
+          ),
+        ]),
+      ),
+      controls: await evidence(db, opts.scope.accountId, controls),
+      ...retained,
+      unfinished: batch.filter((c) => !latest.has(c.leadId)).length,
+    }
+    return { runId, digest, enrolledLeadIds, report }
+  } finally {
+    db.release(true)
+  }
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  const controller = new AbortController()
+  process.once('SIGINT', () => controller.abort())
+  process.once('SIGTERM', () => controller.abort())
+  backfillHistoricalLeads(process.argv.slice(2), controller.signal)
+    .then(({ report, digest }) => {
+      console.log(JSON.stringify({ digest, report }))
+      if (controller.signal.aborted || report.failed) process.exitCode = 1
+    })
+    .finally(closeDb)
+    .catch(() => {
+      console.error(
+        'Historical lead operation stopped. Verify private scope, approval, audit and provider availability.',
+      )
+      process.exitCode = 1
+    })
+}
