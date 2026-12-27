@@ -6,6 +6,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import * as files from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { drizzle } from 'drizzle-orm/node-postgres'
@@ -30,6 +31,9 @@ let pool: Pool
 let started = false
 let args: string[]
 let manifest: string
+vi.mock(import('node:fs/promises'), async (original) => ({
+  ...(await original()),
+}))
 vi.mock('@/db', () => ({
   getPgPool: async () => pool,
   getDb: async () => drizzle(pool),
@@ -663,9 +667,8 @@ const pdf = Buffer.from(
   '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n',
 )
 
-function emailProvider() {
+function emailProvider(throttled = true) {
   const provider = fetch
-  let throttled = true
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const url = String(input)
     if (
@@ -728,6 +731,65 @@ function emailProvider() {
     })
   })
 }
+
+test('reconciles a cancellation between commit and audit while live work competes', async () => {
+  const { processLeadTracking } = await import('../lib/lead-tracking')
+  const { processEmailCapture } = await import('../lib/lead-email-capture')
+  writeFileSync(args[1], JSON.stringify({ ...scope, limit: 2 }))
+  const { digest } = await backfillHistoricalLeads(args)
+  const apply = approvedArgs(digest)
+  const controller = new AbortController()
+  const rename = files.rename
+  const interrupted = vi
+    .spyOn(files, 'rename')
+    .mockImplementation(async (from, to) => {
+      if (
+        to === `${manifest}.audit` &&
+        JSON.parse(readFileSync(from, 'utf8')).results.length
+      ) {
+        controller.abort()
+        return
+      }
+      await rename(from, to)
+    })
+  try {
+    await backfillHistoricalLeads(apply, controller.signal)
+  } finally {
+    interrupted.mockRestore()
+  }
+  expect(controller.signal.aborted).toBe(true)
+  expect(JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results).toEqual(
+    [],
+  )
+  expect(
+    (await pool.query('SELECT lead_id FROM tracking_candidates')).rows,
+  ).toEqual([{ lead_id: 1 }])
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+    INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
+  expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
+  emailProvider(false)
+  await processEmailCapture(1)
+  for (let pass = 0; pass < 2; pass++) {
+    const result = await backfillHistoricalLeads(apply)
+    expect(result.enrolledLeadIds).toEqual([1, 2])
+    expect(result.report).toMatchObject({
+      sourceVersions: 1,
+      observed: pass + 1,
+    })
+    expect(await processLeadTracking()).toMatchObject({
+      processed: 1 - pass,
+      failed: 0,
+    })
+  }
+  expect(
+    (
+      await pool.query(
+        `SELECT lead_id FROM lead_tracking_history WHERE kind='baseline' ORDER BY lead_id`,
+      )
+    ).rows,
+  ).toEqual([{ lead_id: 1 }, { lead_id: 2 }, { lead_id: 5 }])
+  expect((await pool.query('SELECT FROM lead_notifications')).rowCount).toBe(0)
+})
 
 test('replays a throttled historical scan and distinguishes retained originals from account-wide attribution', async () => {
   const { processLeadTracking } = await import('../lib/lead-tracking')
