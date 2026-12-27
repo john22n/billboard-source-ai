@@ -230,31 +230,34 @@ test('refuses checkout storage through an ancestor symlink', async () => {
   ).rejects.toThrow('outside_checkout_required')
 })
 
-test('holds a web candidate when a nonqualifying source is added', async () => {
-  const { digest } = await backfillHistoricalLeads(args)
-  const provider = fetch
-  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-    const response = await provider(input, init)
-    if (input.endsWith('/json')) {
-      const data = await response.json()
-      data.result.sources.push({ id: 99 })
-      return Response.json(data)
-    }
-    if (input.endsWith('/1-leads')) {
-      const data = await response.json()
-      data.leads[0].links.sources.push('99-sources')
-      return Response.json(data)
-    }
-    return response
-  })
-  expect(
-    (await backfillHistoricalLeads(approvedArgs(digest))).report,
-  ).toMatchObject({
-    held: 1,
-    newlyEnrolled: 0,
-    reasons: { evidence_changed: 1 },
-  })
-})
+test.each(['both', 'REST only'] as const)(
+  'holds a web candidate when a nonqualifying source is added (%s)',
+  async (origin) => {
+    const { digest } = await backfillHistoricalLeads(args)
+    const provider = fetch
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+      const response = await provider(input, init)
+      if (origin === 'both' && input.endsWith('/json')) {
+        const data = await response.json()
+        data.result.sources.push({ id: 99 })
+        return Response.json(data)
+      }
+      if (input.endsWith('/1-leads')) {
+        const data = await response.json()
+        data.leads[0].links.sources.push('99-sources')
+        return Response.json(data)
+      }
+      return response
+    })
+    expect(
+      (await backfillHistoricalLeads(approvedArgs(digest))).report,
+    ).toMatchObject({
+      held: 1,
+      newlyEnrolled: 0,
+      reasons: { evidence_changed: 1 },
+    })
+  },
+)
 
 test('refuses preview and apply when unrelated evidence belongs to another account', async () => {
   const { digest } = await backfillHistoricalLeads(args)
@@ -651,9 +654,35 @@ test('only independently evidenced platform creation can promote a cached call, 
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
 })
 
-test('retained notices do not replace assignment verification, and cooldown blocks preview', async () => {
+async function insertConflictingNotice() {
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
     VALUES ('1-leads','9-users','rep@example.test','22-events','Private','https://example.test','2026-01-01')`)
+}
+
+test('holds a web lead when a conflicting notice arrives during final assignment hydration', async () => {
+  const { digest } = await backfillHistoricalLeads(args)
+  const provider = fetch
+  let histories = 0
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    if (new URL(input).pathname === '/rest/events' && ++histories === 2)
+      await insertConflictingNotice()
+    return provider(input, init)
+  })
+  const result = await backfillHistoricalLeads(approvedArgs(digest))
+  expect(result.report).toMatchObject({
+    held: 1,
+    newlyEnrolled: 0,
+    reasons: { notice_conflict: 1 },
+  })
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
+  expect(
+    (await pool.query('SELECT assignee_id FROM lead_notifications')).rows,
+  ).toEqual([{ assignee_id: '9-users' }])
+})
+
+test('retained notices do not replace assignment verification, and cooldown blocks preview', async () => {
+  await insertConflictingNotice()
   const { report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({ held: 1, verifiedWeb: 1 })
   await pool.query(
@@ -966,20 +995,28 @@ test('publishes an apply pause even if private cooldown storage fails', async ()
   }
 })
 
-test.each(['outcome', 'email'])(
+const workerStages = ['outcome', 'contact', 'timeline', 'email', 'pdf'] as const
+type WorkerStage = (typeof workerStages)[number]
+
+async function expectWorkerFailure(stage: WorkerStage) {
+  const { processLeadTracking } = await import('../lib/lead-tracking')
+  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
+  const worker =
+    stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
+  expect(await worker()).toMatchObject({ failed: 1 })
+  return { processLeadTracking, processEmailCaptureBatch }
+}
+
+test.each(['outcome', 'email'] as const)(
   'a live %s throttle defers historical jobs but allows a fresh webhook on a backfilled lead',
   async (stage) => {
-    const { processLeadTracking } = await import('../lib/lead-tracking')
-    const { processEmailCaptureBatch } =
-      await import('../lib/lead-email-capture')
     const { digest } = await backfillHistoricalLeads(args)
     await backfillHistoricalLeads(approvedArgs(digest))
     await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
       INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
     vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
-    const worker =
-      stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
-    expect(await worker()).toMatchObject({ failed: 1 })
+    const { processLeadTracking, processEmailCaptureBatch } =
+      await expectWorkerFailure(stage)
     syntheticCrm([1, 5])
     await pool.query(
       `UPDATE web_leads SET email_capture_request_id='fresh' WHERE lead_id=1`,
@@ -1009,12 +1046,9 @@ async function enrollWorkerPair() {
   return fetch
 }
 
-async function expectHistoricalPause(stage: string) {
-  const { processLeadTracking } = await import('../lib/lead-tracking')
-  const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
-  const worker =
-    stage === 'outcome' ? processLeadTracking : processEmailCaptureBatch
-  expect(await worker()).toMatchObject({ failed: 1 })
+async function expectHistoricalPause(stage: WorkerStage) {
+  const { processLeadTracking, processEmailCaptureBatch } =
+    await expectWorkerFailure(stage)
   syntheticCrm([1, 2])
   expect(await processLeadTracking()).toMatchObject({
     processed: 0,
@@ -1117,7 +1151,52 @@ test('retains two PDF versions for one attachment occurrence', async () => {
   })
 })
 
-test.each(['outcome', 'contact', 'email'])(
+test('pauses on a historical file parent mismatch without losing the captured body', async () => {
+  const provider = await enrollWorkerPair()
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (!input.endsWith('/301-emails')) return response
+    const detail = await response.json()
+    detail.files[0].links.parent.id = '999-emails'
+    return Response.json(detail)
+  })
+  await expectHistoricalPause('pdf')
+  expect(
+    (await pool.query('SELECT email_id,content_state FROM lead_email_versions'))
+      .rows,
+  ).toEqual([{ email_id: '301-emails', content_state: 'captured' }])
+  expect(
+    (await pool.query('SELECT FROM lead_document_attachments')).rowCount,
+  ).toBe(0)
+})
+
+test('publishes the historical pause even when the failed listing cannot be recorded', async () => {
+  const provider = await enrollWorkerPair()
+  await pool.query(
+    `ALTER TABLE lead_capture_runs ADD CONSTRAINT disposable_manifest_failure CHECK (NOT manifest @> '[{"state":"listing_failed"}]')`,
+  )
+  try {
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+      input.endsWith('/301-emails')
+        ? new Response(null, { status: 429 })
+        : provider(input, init),
+    )
+    await expectHistoricalPause('email')
+    expect(
+      (
+        await pool.query(
+          'SELECT FROM web_leads WHERE lead_id=2 AND email_capture IS NULL',
+        )
+      ).rowCount,
+    ).toBe(1)
+  } finally {
+    await pool.query(
+      'ALTER TABLE lead_capture_runs DROP CONSTRAINT disposable_manifest_failure',
+    )
+  }
+})
+
+test.each(['outcome', 'contact', 'email'] as const)(
   'a mismatched historical %s identity pauses both workers before the next lead',
   async (stage) => {
     const provider = await enrollWorkerPair()
@@ -1138,7 +1217,7 @@ test.each(['outcome', 'contact', 'email'])(
   },
 )
 
-test.each(['outcome', 'contact', 'timeline', 'email', 'pdf'])(
+test.each(workerStages)(
   'a throttled %s request pauses both historical workers across batches',
   async (stage) => {
     const provider = await enrollWorkerPair()
@@ -1302,6 +1381,7 @@ test('replays a throttled historical scan and distinguishes retained originals f
     observed: 1,
     scanned: 1,
     pending: 0,
+    discoveredMessages: 2,
     messages: 1,
     sourceVersions: 2,
     emailVersions: 1,
