@@ -28,18 +28,35 @@ Only after explicit approval of that exact digest and target, set `$APPROVED_DIG
 
 ## Approve the frozen daily list once
 
-Within 24 hours of preview, record the approval on the operator host. This writes only the private audit, enrolls nobody and does not install or start the timer. Include the same receipts argument as the preview when applicable.
+Vercel Cron calls `/api/cron/backfill-historical-leads` daily at **05:30 UTC**, ahead of tracking at 05:45 and email capture at 05:55. Deploy migration `0033_historical_lead_runs` before the route. Verify the production Cloud SQL connection, `CRON_SECRET`, the Nutshell settings above and `HISTORICAL_LEADS_ENVIRONMENT=production` in Vercel. The cron requires a session-capable connection, like the capture worker. It needs no operator files. Without a matching approval it does no enrollment.
+
+If a systemd timer was previously installed, disable it and stop its service before switching. Reconcile any existing results first. File approvals are not imported. Wait until the next UTC day if the old timer ran today.
+
+Within 24 hours of preview, run the following command **once** against the same database after obtaining activation approval. Include the same receipts argument as the preview when applicable. This stores the exact manifest, optional receipt file and approval in `historical_lead_runs`. It enrolls nobody immediately. Only one schedule per account can be active. If the command loses its connection, check the database before retrying.
 
 ```sh
 pnpm exec tsx scripts/backfill-historical-leads.ts --scope "$SCOPE" --manifest "$MANIFEST" --schedule --approve "$APPROVED_DIGEST"
 ```
 
-The timer runs `--daily` at 05:30 UTC, ahead of the 05:45 tracking and 05:55 email jobs. It requires a persistent Linux operator host with a running systemd user manager, a trusted clock, Node 26, installed dependencies and the same private state and database connection as preview. Vercel does not host this timer. Enabling it and running against production require separate authorization.
+## Check progress privately
 
-1. Check out the reviewed release at `~/billboard-source-ai` or adjust the service working directory. Under `~/.config/historical-leads` (0700), create `environment` (0600) in systemd EnvironmentFile format. Configure the database, Nutshell and historical environment settings above, an absolute `PATH` that includes Node, and absolute `SCOPE`, `MANIFEST` and optional `RECEIPTS` paths. Set `RECEIPTS=` for web only. Do not put the approval digest or credentials in the unit files.
-2. Copy `scripts/systemd/historical-leads.service` and `scripts/systemd/historical-leads.timer` into `~/.config/systemd/user/`. Run `systemctl --user daemon-reload`. After activation approval, run `systemctl --user enable --now historical-leads.timer` and verify `systemctl --user list-timers historical-leads.timer`. The user manager must remain active after logout. To stop early, run `systemctl --user disable --now historical-leads.timer` and `systemctl --user stop historical-leads.service`.
-3. Keep the private `.audit`, `.cooldown` and dated `.daily` files on durable storage. A reservation consumes the account's UTC day before processing starts, even on interruption. A missed date never creates a catch-up batch. Each run checks up to 25 unfinished leads in manifest order. Changed or missing candidates count toward the limit and remain held. Throttled work waits for the next eligible day. An identity conflict, incomplete history or unexpected write pauses automatic enrollment for investigation.
-4. Review `$MANIFEST.progress` and `$MANIFEST.audit`. Enrollment stops when every candidate is enrolled or held, after 30 daily reservations, or 30 days after approval, whichever comes first. At most 750 leads can be enrolled. `$MANIFEST.stopped` holds the terminal report and prevents the timer from launching the command again. A failed preflight can record the pause in the audit before the next invocation writes the report. Check the service status after failures. Disable the timer when finished. Paused, expired or remaining work requires a new preview and approval. Never delete state to restart a run.
+The cron returns only a status or a generic error. Use a restricted database session to check progress. Match `run_id` to the approved manifest. The private `audit` column holds the approval digest, reservation dates, per-lead results and failure reasons. Keep the manifest, receipts and audit out of logs and public reports.
+
+```sql
+SELECT run_id, status, approved_at, last_day,
+       jsonb_array_length(audit->'days') AS reserved_days,
+       jsonb_array_length(manifest::jsonb->'selectedLeadIds') AS selected,
+       (SELECT count(*) FROM jsonb_array_elements(audit->'results') r
+        WHERE r->>'status' = 'enrolled') AS enrolled,
+       (SELECT count(*) FROM jsonb_array_elements(audit->'results') r
+        WHERE r->>'status' = 'changed') AS held,
+       audit->'failures'->-1->>'reason' AS last_failure
+FROM historical_lead_runs ORDER BY approved_at DESC;
+```
+
+Each reservation consumes the account's UTC day before any CRM request, even if interrupted. Missed dates never create catch-up batches. The cron checks up to 25 unfinished leads in manifest order. Missing or changed candidates count toward the limit and stay held. Throttled work waits until the next eligible day. An identity conflict, incomplete history or unexpected write pauses enrollment for investigation.
+
+Enrollment stops when every selected lead is enrolled or held, after 30 reservations, or 30 days after approval, whichever comes first. At most 750 leads can enroll. The recurring cron stays idle for terminal runs. To stop early, have an authorized operator set `status` to `paused` for the exact scheduled `run_id` after checking the target. Previously committed jobs remain queued. Paused or expired work requires a fresh preview and approval. Never delete state or reset a run to restart it.
 
 ## Approve one manual batch instead
 
@@ -57,7 +74,7 @@ Apply checks the whole unfinished batch before enrollment, then checks each cand
 
 Preview and apply stop if the same initial assignment event identifies two different leads. Investigate the conflicting histories before retrying.
 
-Inspect `results` for per-lead reasons and `failures` for failed attempts in the restricted `.audit` file. A failed candidate check records the lead ID and remains retryable. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. Keep the same manifest and audit when resuming. The audit does not retain raw provider or database errors.
+Inspect `results` for per-lead reasons and `failures` for failed attempts in the database audit for daily runs or the restricted `.audit` file for manual batches. A failed candidate check records the lead ID. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.
 
 A 429 or 503 during a historical request pauses historical work until `retryAt`, honoring `Retry-After` with a one-minute minimum. Preview writes only private files, so a preview throttle pauses other operator commands but cannot signal remote workers. Approved apply and both workers share a deadline in the database's `rate_limit_buckets`. A live worker's 429 or 503 with an explicit retry deadline also pauses historical work. A live 429 without a deadline pauses it for one minute, as does a historical worker identity mismatch.
 

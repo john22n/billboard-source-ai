@@ -14,6 +14,7 @@ import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import { Pool } from 'pg'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { GET } from '../app/api/cron/backfill-historical-leads/route'
 import { backfillHistoricalLeads } from './backfill-historical-leads'
 
 const enabled = process.env.BILLBOARD_TRACKING_TEST === '1'
@@ -226,13 +227,11 @@ async function scheduleDaily(ids: number[]) {
 
 async function cron(secret = 'test-secret') {
   vi.stubEnv('CRON_SECRET', 'test-secret')
-  const route = '../app/api/cron/backfill-historical-leads/route'
-  const { GET } = await import(route)
   return GET(
     new Request('https://example.test/api/cron/backfill-historical-leads', {
       headers: { authorization: `Bearer ${secret}` },
     }),
-  ) as Promise<Response>
+  )
 }
 
 async function tick() {

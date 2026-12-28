@@ -21,6 +21,31 @@ import {
   check,
 } from 'drizzle-orm/pg-core'
 
+export const historicalLeadRuns = pgTable(
+  'historical_lead_runs',
+  {
+    runId: uuid('run_id').primaryKey(),
+    accountId: text('account_id').notNull(),
+    environment: text('environment').notNull(),
+    approvedAt: timestamp('approved_at', { withTimezone: true }).notNull(),
+    status: text('status').notNull(),
+    lastDay: text('last_day'),
+    manifest: text('manifest').notNull(),
+    receipts: text('receipts'),
+    audit: jsonb('audit').notNull(),
+  },
+  (table) => [
+    uniqueIndex('historical_lead_active_account')
+      .on(table.accountId)
+      .where(sql`${table.status} = 'scheduled'`),
+    unique('historical_lead_account_day').on(table.accountId, table.lastDay),
+    check(
+      'historical_lead_status',
+      sql`${table.status} IN ('scheduled','completed','expired','paused')`,
+    ),
+  ],
+)
+
 export const user = pgTable(
   'User',
   {
