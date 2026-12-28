@@ -6,7 +6,7 @@ Preview one rep’s missing web leads created **September 1 through December 28,
 
 Verify the target database, current Nutshell assignee and integration access first. Use the application’s PostgreSQL connection, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_API_KEY`, `NUTSHELL_CAPTURE_ACCOUNT_ID` and `HISTORICAL_LEADS_ENVIRONMENT`. Keep files outside the checkout in a private directory (0700), with file permissions 0600. Use the same scope directory for the account so previews respect any `.cooldown` deadline.
 
-Set `$SCOPE` to the path of a JSON file with `environment`, `accountId`, `operator` and `assigneeId` (`Users:` plus the current CRM user ID). Set `$MANIFEST` to a new private file path. If Nutshell omits its total, supply `expectedSourceCount` in the scope from an independent count of the same creation filter before rep selection. The command refuses incomplete results and windows above 10,000 records.
+Set `$SCOPE` to the path of a JSON file with `environment`, `accountId`, `operator` and `assigneeId` (`Users:` plus the current CRM user ID). Set `$MANIFEST` to a new private file path. Nutshell reports the filtered window in `meta.count` and the whole account in `meta.total`. If `meta.count` is absent, supply `expectedSourceCount` in the scope from an independent count of the same creation filter before rep selection. The command refuses incomplete results and windows above 10,000 records.
 
 ```sh
 pnpm leads:historical --scope "$SCOPE" --manifest "$MANIFEST"
