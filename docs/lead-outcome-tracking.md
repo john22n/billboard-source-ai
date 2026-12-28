@@ -4,6 +4,8 @@ This feature tracks Nutshell's **pipeline stage** independently from its **sales
 
 `tracking_candidates` combines calls created by Billboard Source AI with newly verified web leads. A cached lead or a source label alone never enrolls a lead. If both records exist, the call takes precedence and the report counts the opportunity once. Migration 0029 does not import historical CRM records or backfill old notifications.
 
+For a fixed historical window, follow the [single-rep backfill runbook](historical-lead-backfill.md). Do not trigger global reconciliation or replay webhooks to fill this gap.
+
 With tracking and notification processing enabled, the notification worker verifies Contact Us Page (35) or Free Estimtes Form (115), the launch cutoff and the initial assignment. It records the matching sources, creation time, initial assignee, assignment event and webhook or discovery reference in `web_leads` and queues the first observation atomically. This happens before local recipient matching. Clearing or expiring the notice does not delete the trace. IDs outside the positive PostgreSQL integer range remain notification-only.
 
 ## Data contract

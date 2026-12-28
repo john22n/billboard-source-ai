@@ -10,6 +10,10 @@
       "schedule": "55 5 * * *"
     },
     {
+      "path": "/api/cron/backfill-historical-leads",
+      "schedule": "30 5 * * *"
+    },
+    {
       "path": "/api/cron/process-lead-tracking",
       "schedule": "45 5 * * *"
     },

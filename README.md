@@ -92,14 +92,13 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 
 ## Cloud SQL on Vercel
 
-Cloud SQL is an explicit **staging or preview** opt-in. `DATABASE_DRIVER` accepts `neon`,
+Production uses [Cloud SQL](docs/cloud-sql-production-cutover.md). `DATABASE_DRIVER` accepts `neon`,
 `postgres`, or `cloudsql`. When absent, Vercel keeps Neon HTTP and local execution
 keeps PostgreSQL, both using `DATABASE_URL`. Old `CLOUD_SQL_*` variables alone no
 longer switch databases. Unknown modes and incomplete opt-in settings fail closed.
-Production rejects any explicit driver other than Neon, even if Cloud SQL settings
-were accidentally inherited. **No production cutover is implemented or authorized.**
+Production rejects the direct `postgres` driver. The [historical web lead backfill](docs/historical-lead-backfill.md) uses the Cloud SQL connection for transactional progress.
 
-The connector accepts `VERCEL_TARGET_ENV=staging` or `preview`. Its verified OIDC
+The connector accepts `VERCEL_TARGET_ENV=staging`, `preview` or `production`. Its verified OIDC
 token must match the configured stable owner, project, and deployment environment.
 Staging also requires its exact custom-environment ID; preview tokens must have no
 custom-environment ID. Use separate service accounts and WIF pools for the two.
@@ -179,8 +178,7 @@ Local tests use disposable PostgreSQL with `DATABASE_DRIVER=postgres`. Local/orb
 traffic can use a separately approved app-identity Auth Proxy bound to loopback and
 an explicit dev `DATABASE_URL`, without Vercel tokens or migration credentials.
 Drizzle CLI and standalone maintenance tools keep their existing `DATABASE_URL`
-and migration identity; this change performs no schema migration. Preserve all
-production Neon settings and credentials. IAM/WIF changes, environment creation,
+and migration identity. IAM/WIF changes, environment creation,
 database grants, data seeding, and deployment each require separate approval.
 
 `pnpm test:db:runtime` runs the cached initialization/identity tests and a disposable

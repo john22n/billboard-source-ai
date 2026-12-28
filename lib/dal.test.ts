@@ -38,6 +38,7 @@ it('propagates database lookup failures from getUserByEmail instead of returning
 it('runs tracking and email nightly, notifications every 5 minutes and no transcript sweep', () => {
   expect(deployment.crons).toEqual([
     { path: '/api/cron/capture-emails', schedule: '55 5 * * *' },
+    { path: '/api/cron/backfill-historical-leads', schedule: '30 5 * * *' },
     { path: '/api/cron/process-lead-tracking', schedule: '45 5 * * *' },
     { path: '/api/cron/process-lead-notifications', schedule: '*/5 * * * *' },
     { path: '/api/cron/clear-openai-logs', schedule: '0 0 * * *' },

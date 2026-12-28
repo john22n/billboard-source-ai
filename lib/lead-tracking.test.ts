@@ -410,6 +410,47 @@ async function report(cutoff: string, days = 1) {
 }
 
 it.skipIf(!enabled)(
+  'observes live work before older backfill jobs and keeps late wins out of conversions',
+  async () => {
+    await pool.query(`INSERT INTO web_leads (lead_id, created_at, event_id, source_ids, initial_assignee, assignment_event_id)
+      VALUES (710, '${created}', '50-events', '{35}', '2-users', '51-events');
+      INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (711, now());
+      INSERT INTO lead_tracking_inbox (key, lead_id, next_attempt_at) VALUES
+        ('backfill:pilot:710', 710, now() - interval '1 hour'), ('live', 711, now())`)
+    vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+      const { leadId } = JSON.parse(String(options.body)).params
+      return Response.json({
+        result: {
+          id: leadId,
+          rev: 'first',
+          status: 10,
+          milestone: { id: 19, name: 'Complete' },
+          stageset: { id: 7, name: 'Sales' },
+          assignee: null,
+          sources: [{ id: 35 }],
+        },
+      })
+    })
+    expect(await processLeadTracking()).toMatchObject({
+      processed: 2,
+      failed: 0,
+    })
+    const live = await readTrackedLead(711)
+    const historical = await readTrackedLead(710)
+    expect(live.history[0].id).toBeLessThan(historical.history[0].id)
+    expect(await report(new Date().toISOString())).toMatchObject([
+      {
+        lead_id: 710,
+        created_at: new Date(created),
+        target: 'baseline_qualified',
+        first_conversion_at: null,
+        denominator: 0,
+      },
+    ])
+  },
+)
+
+it.skipIf(!enabled)(
   'includes a late web lead only from its exact enrollment cutoff',
   async () => {
     await pool.query(
