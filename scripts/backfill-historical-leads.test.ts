@@ -23,12 +23,11 @@ const scope = {
   environment: 'test',
   accountId: 'synthetic',
   assigneeId: 'Users:21',
-  limit: 1,
-  start: '2026-01-01T00:00:00Z',
-  end: '2026-01-02T00:00:00Z',
   operator: 'tester',
 }
-const created = Date.parse(scope.start) / 1000
+const start = '2026-09-01T00:00:00Z'
+const end = '2026-12-29T00:00:00Z'
+const created = Date.parse(start) / 1000
 let root: string
 let pool: Pool
 let started = false
@@ -134,7 +133,7 @@ function syntheticCrm(
           status: 10,
           milestone: { id: 19, name: 'Complete' },
           stageset: { id: 7, name: 'Sales' },
-          createdTime: id === 4 ? scope.end : '2026-01-01T00:00:00+0000',
+          createdTime: id === 4 ? end : '2026-09-01T00:00:00+0000',
           assignee: { entityType: 'Users', id: id === 3 ? 22 : 21 },
           sources: [{ id: 35 }],
         },
@@ -202,11 +201,10 @@ beforeEach(async () => {
     'TRUNCATE historical_lead_runs, web_leads, nutshell_leads, lead_records, lead_tracking_history, lead_tracking_inbox, lead_tracking_state, lead_notifications, nutshell_webhook_inbox, lead_discovery_state, rate_limit_buckets CASCADE',
   )
   const directory = mkdtempSync(`${root}/run-`)
-  vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', directory)
   manifest = `${directory}/manifest`
   args = ['--scope', `${directory}/scope`, '--manifest', manifest]
   writeScope()
-  syntheticCrm([1, 2, 3, 4])
+  syntheticCrm([1])
 })
 
 test('one web preview freezes September 1 through December 28 UTC without batch settings or a file audit', async () => {
@@ -279,19 +277,19 @@ test('web preview distinguishes existing calls from unproven cached leads withou
 })
 
 function approvedArgs(digest: string, options = args) {
-  return [...options, '--apply', '--approve', digest]
+  return [...options, '--approve', digest]
 }
 
 async function scheduleDaily(ids: number[]) {
   syntheticCrm(ids)
-  writeScope({ daily: true, limit: 25 })
-  const { digest, report } = await backfillHistoricalLeads(args)
+  writeScope()
+  const { digest, report, runId } = await backfillHistoricalLeads(args)
   expect(report.selected).toBe(ids.length)
-  const approve = [...args, '--schedule', '--approve', digest]
+  const approve = approvedArgs(digest)
   expect(await backfillHistoricalLeads(approve)).toMatchObject({
     report: { newlyEnrolled: 0, schedule: 'scheduled' },
   })
-  return { approve }
+  return { approve, digest, runId }
 }
 
 async function cron(secret = 'test-secret') {
@@ -306,35 +304,29 @@ async function cron(secret = 'test-secret') {
 async function tick() {
   const response = await cron()
   if (!response.ok) throw new Error('cron failed')
-  const { rows } = await pool.query(
-    'SELECT status, audit, manifest FROM historical_lead_runs',
-  )
-  const { status, audit, manifest } = rows[0]
-  const latest = new Map<number, string>()
-  for (const result of audit.results) latest.set(result.leadId, result.status)
-  const ids = (state: string) =>
-    [...latest].filter(([, value]) => value === state).map(([id]) => id)
-  const enrolledLeadIds = ids('enrolled')
-  return {
-    enrolledLeadIds,
-    report: {
-      schedule: status,
-      newlyEnrolled: enrolledLeadIds.length,
-      held: ids('changed').length,
-      failed: ids('failed').length,
-      unfinished:
-        JSON.parse(manifest).selectedLeadIds.length -
-        enrolledLeadIds.length -
-        ids('changed').length,
-    },
-  }
+  const { rows } = await pool.query('SELECT run_id FROM historical_lead_runs')
+  return backfillHistoricalLeads(['--report', rows[0].run_id])
+}
+
+async function enrollOrReport(options: string[]) {
+  const { rows } = await pool.query('SELECT run_id FROM historical_lead_runs')
+  if (rows.length) return backfillHistoricalLeads(['--report', rows[0].run_id])
+  await backfillHistoricalLeads(options)
+  return tick()
+}
+
+async function readAudit() {
+  return (await pool.query('SELECT audit FROM historical_lead_runs')).rows[0]
+    .audit
 }
 
 test('only an authenticated tick can claim a database approval, once across concurrent invocations without operator files', async () => {
   expect(await (await cron()).json()).toEqual({ status: 'idle' })
-  await scheduleDaily([1, 2])
+  const { runId, digest } = await scheduleDaily([1, 2])
+  await expect(files.stat(`${manifest}.audit`)).rejects.toMatchObject({
+    code: 'ENOENT',
+  })
   await files.unlink(manifest)
-  await files.unlink(`${manifest}.audit`)
   await files.unlink(args[1])
   vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', undefined)
   expect((await cron('wrong')).status).toBe(401)
@@ -344,6 +336,25 @@ test('only an authenticated tick can claim a database approval, once across conc
     expect.arrayContaining([{ status: 'idle' }, { status: 'completed' }]),
   )
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(2)
+  const provider = vi
+    .fn()
+    .mockRejectedValue(new Error('report must not contact the provider'))
+  vi.stubGlobal('fetch', provider)
+  const report = await backfillHistoricalLeads(['--report', runId])
+  expect(report).toMatchObject({
+    runId,
+    digest,
+    enrolledLeadIds: [1, 2],
+    report: {
+      schedule: 'completed',
+      newlyEnrolled: 2,
+      pending: 2,
+      observed: 0,
+      sourceVersions: 0,
+    },
+  })
+  expect(await backfillHistoricalLeads(['--report', runId])).toEqual(report)
+  expect(provider).not.toHaveBeenCalled()
 })
 
 test('a database pause during provider checks prevents the pending enrollment and job from committing', async () => {
@@ -419,19 +430,14 @@ test('daily enrollment stops at the exclusive 30-day cutoff even with untouched 
 })
 
 test('daily runs require a fresh explicit schedule approval and reject manual mode, changed scope and manifest edits', async () => {
-  writeScope({ daily: true, limit: 25 })
   const { digest } = await backfillHistoricalLeads(args)
-  const tick = [...args, '--daily']
-  const approve = [...args, '--schedule', '--approve', digest]
-  await expect(backfillHistoricalLeads(tick)).rejects.toThrow()
-  await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow()
+  const approve = approvedArgs(digest)
+  for (const option of ['--daily', '--schedule', '--apply'])
+    await expect(
+      backfillHistoricalLeads([...approve, option]),
+    ).rejects.toThrow()
   await expect(
-    backfillHistoricalLeads([
-      ...args,
-      '--schedule',
-      '--approve',
-      '0'.repeat(64),
-    ]),
+    backfillHistoricalLeads(approvedArgs('0'.repeat(64))),
   ).rejects.toThrow()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86400001)
   try {
@@ -441,11 +447,11 @@ test('daily runs require a fresh explicit schedule approval and reject manual mo
   } finally {
     clock.mockRestore()
   }
-  writeScope({ daily: true, limit: 25, assigneeId: 'Users:22' })
+  writeScope({ assigneeId: 'Users:22' })
   await expect(backfillHistoricalLeads(approve)).rejects.toThrow(
     'approval_mismatch',
   )
-  writeScope({ daily: true, limit: 25 })
+  writeScope()
   writeFileSync(manifest, readFileSync(manifest, 'utf8') + ' ')
   await expect(backfillHistoricalLeads(approve)).rejects.toThrow(
     'approval_mismatch',
@@ -533,9 +539,7 @@ test.each(['both', 'REST only'] as const)(
       }
       return response
     })
-    expect(
-      (await backfillHistoricalLeads(approvedArgs(digest))).report,
-    ).toMatchObject({
+    expect((await enrollOrReport(approvedArgs(digest))).report).toMatchObject({
       held: 1,
       newlyEnrolled: 0,
       reasons: { evidence_changed: 1 },
@@ -577,7 +581,7 @@ async function withFailedQueueWrite(leadId: 1 | 2, run: () => Promise<void>) {
 }
 
 test('holds every missing ID before revalidating the first present lead', async () => {
-  writeScope({ limit: 2 })
+  syntheticCrm([1, 2])
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   syntheticCrm([1])
@@ -587,12 +591,16 @@ test('holds every missing ID before revalidating the first present lead', async 
       ? new Response(null, { status: 500 })
       : provider(input, init),
   )
-  await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
-  expect(
-    JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).failures,
-  ).toMatchObject([{ leadId: 1, reason: 'provider_unavailable' }])
+  await expect(enrollOrReport(apply)).rejects.toThrow('cron failed')
+  expect((await readAudit()).failures).toMatchObject([
+    { leadId: 1, reason: 'provider_unavailable' },
+  ])
+  expect((await readAudit()).results).toContainEqual(
+    expect.objectContaining({ leadId: 2, status: 'changed' }),
+  )
   syntheticCrm([1, 2])
-  expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([1])
+  expect((await tick()).report.schedule).toBe('paused')
+  expect((await enrollOrReport(apply)).enrolledLeadIds).toEqual([])
 })
 
 test.each([429, 503])(
@@ -612,7 +620,7 @@ test.each([429, 503])(
     expect((await pool.query('SELECT FROM rate_limit_buckets')).rowCount).toBe(
       0,
     )
-    syntheticCrm([1, 2])
+    syntheticCrm([1])
     await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
       'api_cooldown',
     )
@@ -625,22 +633,23 @@ test.each([429, 503])(
   },
 )
 
-test('keeps preflight holds when an earlier enrollment fails and the missing lead returns before resume', async () => {
-  writeScope({ limit: 2 })
+test('keeps preflight holds when an earlier enrollment fails and the missing lead returns after the pause', async () => {
+  syntheticCrm([1, 2])
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   syntheticCrm([1, 3])
   await withFailedQueueWrite(1, async () => {
-    expect((await backfillHistoricalLeads(apply)).report.failed).toBe(1)
+    expect((await enrollOrReport(apply)).report.failed).toBe(1)
   })
   syntheticCrm([1, 2])
-  const resumed = await backfillHistoricalLeads(apply)
-  expect(resumed.enrolledLeadIds).toEqual([1])
+  const resumed = await tick()
+  expect(resumed.enrolledLeadIds).toEqual([])
+  expect(resumed.report.schedule).toBe('paused')
   expect(resumed.report.held).toBe(1)
 })
 
 test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
-  'records a sanitized preflight throttle at %s and honors Retry-After on resume',
+  'records a sanitized preflight throttle at %s and honors Retry-After on the next day',
   async (path) => {
     const { digest } = await backfillHistoricalLeads(args)
     const apply = approvedArgs(digest)
@@ -654,8 +663,8 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
           })
         : provider(input, init),
     )
-    await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
-    const text = readFileSync(`${manifest}.audit`, 'utf8')
+    await expect(enrollOrReport(apply)).rejects.toThrow('cron failed')
+    const text = JSON.stringify(await readAudit())
     expect(text).not.toContain('private provider message')
     const audit = JSON.parse(text)
     expect(audit).toMatchObject({
@@ -667,7 +676,7 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
       before + 120000,
     )
     syntheticCrm([1, 2])
-    await expect(backfillHistoricalLeads(apply)).rejects.toThrow('api_cooldown')
+    expect((await tick()).enrolledLeadIds).toEqual([])
     await expect(
       backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.other`]),
     ).rejects.toThrow('api_cooldown')
@@ -680,11 +689,9 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
     await pool.query(
       `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
     )
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(before + 121000)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(before + 86400000)
     try {
-      expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([
-        1,
-      ])
+      expect((await tick()).enrolledLeadIds).toEqual([1])
     } finally {
       clock.mockRestore()
     }
@@ -692,16 +699,17 @@ test.each(['/rest/leads', '/api/v1/json', '/rest/events'])(
 )
 
 test('preview reconciles the whole window but selects only the current rep, start inclusive and end exclusive', async () => {
+  syntheticCrm([1, 2, 3, 4])
   const preview = await backfillHistoricalLeads(args)
   expect(preview.report).toMatchObject({
     previewed: 2,
     verifiedWeb: 2,
-    selected: 1,
+    selected: 2,
     newlyEnrolled: 0,
   })
   expect(statSync(manifest).mode & 0o777).toBe(0o600)
   expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
-    1,
+    1, 2,
   ])
   expect(readFileSync(manifest, 'utf8')).not.toContain('Sensitive customer')
   expect(
@@ -713,33 +721,54 @@ test('preview reconciles the whole window but selects only the current rep, star
   ).toBe(0)
 })
 
-test('apply binds the approved batch, holds changes and never substitutes a different lead', async () => {
+test('approval binds the batch and cron holds missing leads without substitution', async () => {
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   await expect(
     backfillHistoricalLeads(approvedArgs('0'.repeat(64))),
   ).rejects.toThrow()
-  writeScope({ limit: 2 })
+  writeScope({ assigneeId: 'Users:22' })
   await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
   writeScope()
-  syntheticCrm([1, 2], 'wrong')
-  await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
-  syntheticCrm([1, 1], 'synthetic', 2)
-  await expect(backfillHistoricalLeads(apply)).rejects.toThrow()
   syntheticCrm([2])
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     held: 1,
     newlyEnrolled: 0,
   })
   syntheticCrm([1, 2])
-  expect((await backfillHistoricalLeads(apply)).report.held).toBe(1)
+  expect((await tick()).report.held).toBe(1)
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
 })
+
+test.each([
+  ['wrong account', 'source_mismatch'],
+  ['duplicate IDs', 'incomplete_enumeration'],
+])(
+  'cron pauses on %s without enrolling the approved batch',
+  async (scenario, reason) => {
+    await scheduleDaily([1, 2])
+    if (scenario === 'wrong account') syntheticCrm([1, 2], 'wrong')
+    else syntheticCrm([1, 1], 'synthetic', 2)
+    const response = await cron()
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({
+      error: 'Historical enrollment unavailable',
+    })
+    expect((await readAudit()).failures.at(-1)).toMatchObject({ reason })
+    expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
+      0,
+    )
+    expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(
+      0,
+    )
+    expect((await tick()).report.schedule).toBe('paused')
+  },
+)
 
 test.each(['stalled', 'exhausted'])(
   '%s assignment paging on the last candidate blocks the entire approved batch',
   async (scenario) => {
-    writeScope({ limit: 2 })
+    syntheticCrm([1, 2])
     const { digest } = await backfillHistoricalLeads(args)
     const provider = fetch
     let page = 0
@@ -765,9 +794,12 @@ test.each(['stalled', 'exhausted'])(
               ],
       })
     })
-    await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
-      'verification_incomplete',
+    await expect(enrollOrReport(approvedArgs(digest))).rejects.toThrow(
+      'cron failed',
     )
+    expect((await readAudit()).failures.at(-1)).toMatchObject({
+      reason: 'verification_incomplete',
+    })
     expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
       0,
     )
@@ -775,8 +807,7 @@ test.each(['stalled', 'exhausted'])(
 )
 
 test('holds a lead reassigned while preflighting another candidate without promoting a substitute', async () => {
-  syntheticCrm([1, 2, 5])
-  writeScope({ limit: 2 })
+  syntheticCrm([1, 2])
   const { digest } = await backfillHistoricalLeads(args)
   const provider = fetch
   let reassigned = false
@@ -790,27 +821,29 @@ test('holds a lead reassigned while preflighting another candidate without promo
     return Response.json(data)
   })
   const apply = approvedArgs(digest)
-  expect((await backfillHistoricalLeads(apply)).enrolledLeadIds).toEqual([2])
-  expect(
-    JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results[0],
-  ).toMatchObject({ leadId: 1, status: 'changed', reason: 'outside_scope' })
+  expect((await enrollOrReport(apply)).enrolledLeadIds).toEqual([2])
+  expect((await readAudit()).results[0]).toMatchObject({
+    leadId: 1,
+    status: 'changed',
+    reason: 'outside_scope',
+  })
   syntheticCrm([1, 2, 5])
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await tick()).report).toMatchObject({
     held: 1,
-    reasons: { outside_scope: 1, initial_assignment: 2 },
-    channels: { web: { reasons: { outside_scope: 1, initial_assignment: 2 } } },
+    reasons: { outside_scope: 1, initial_assignment: 1 },
+    channels: { web: { reasons: { outside_scope: 1, initial_assignment: 1 } } },
   })
   expect(
     (await pool.query('SELECT lead_id FROM tracking_candidates')).rows,
   ).toEqual([{ lead_id: 2 }])
 })
 
-test.each(['preview', 'apply'])(
+test.each(['preview', 'cron'])(
   'rejects a shared assignment event during %s before enrollment',
   async (phase) => {
-    writeScope({ limit: 2 })
+    syntheticCrm([1, 2])
     const command =
-      phase === 'apply'
+      phase === 'cron'
         ? approvedArgs((await backfillHistoricalLeads(args)).digest)
         : args
     const provider = fetch
@@ -822,42 +855,27 @@ test.each(['preview', 'apply'])(
       history.events[1].id = '11-events'
       return Response.json(history)
     })
-    await expect(backfillHistoricalLeads(command)).rejects.toThrow(
-      'identity_mismatch',
-    )
+    await expect(
+      phase === 'cron'
+        ? enrollOrReport(command)
+        : backfillHistoricalLeads(command),
+    ).rejects.toThrow(phase === 'cron' ? 'cron failed' : 'identity_mismatch')
+    if (phase === 'cron')
+      expect((await readAudit()).failures.at(-1)).toMatchObject({
+        reason: 'identity_mismatch',
+      })
     expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(
       0,
     )
   },
 )
 
-test('repeated reconciliation failures name the affected lead without replacing its committed result', async () => {
-  const apply = approvedArgs((await backfillHistoricalLeads(args)).digest)
-  await backfillHistoricalLeads(apply)
-  await pool.query('DELETE FROM lead_tracking_inbox WHERE lead_id=1')
-  for (let pass = 0; pass < 2; pass++) {
-    await expect(backfillHistoricalLeads(apply)).rejects.toThrow(
-      'committed_job_missing',
-    )
-    const audit = JSON.parse(readFileSync(`${manifest}.audit`, 'utf8'))
-    expect(audit.failures.at(-1)).toMatchObject({
-      leadId: 1,
-      reason: 'committed_job_missing',
-    })
-    expect(audit.results.at(-1)).toMatchObject({
-      leadId: 1,
-      status: 'enrolled',
-    })
-  }
-})
-
-test('apply and replay preserve matching active and cleared notices and an enrolled control', async () => {
+test('cron and reports preserve matching active and cleared notices and an enrolled control', async () => {
   syntheticCrm([1, 2, 5])
-  writeScope({ limit: 2 })
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at,cleared_at)
-    VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-01-01',null),
-           ('2-leads','13-users','rep@example.test','21-events','Private','https://example.test','2026-01-01',now());
-    INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,email_capture) VALUES (5,'2026-01-01','{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z"}');
+    VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-09-01',null),
+           ('2-leads','13-users','rep@example.test','21-events','Private','https://example.test','2026-09-01',now());
+    INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at,email_capture) VALUES (5,'2026-09-01','{"state":"idle","attempts":0,"nextAttemptAt":"2099-01-01T00:00:00Z"}');
     INSERT INTO lead_records(nutshell_lead_id,account_id) VALUES (5,'synthetic')`)
   const controls = async () =>
     (
@@ -868,20 +886,20 @@ test('apply and replay preserve matching active and cleared notices and an enrol
   const { digest } = await backfillHistoricalLeads(args)
   for (let pass = 0; pass < 2; pass++) {
     expect(
-      (await backfillHistoricalLeads(approvedArgs(digest))).enrolledLeadIds,
+      (await enrollOrReport(approvedArgs(digest))).enrolledLeadIds,
     ).toEqual([1, 2])
     expect(await controls()).toEqual(before)
   }
 })
 
-test('enrolls once without notifying, preserves first assignment and reconciles pending work on replay', async () => {
+test('enrolls once without notifying, preserves first assignment and reports pending work from the database', async () => {
   await pool.query(
     `INSERT INTO nutshell_webhook_inbox (event_id,lead_id,origin,status) VALUES ('cleared:v1','1-leads','cleanup','processed')`,
   )
   const { digest, runId } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await backfillHistoricalLeads(apply)
+    const result = await enrollOrReport(apply)
     expect(result.enrolledLeadIds).toEqual([1])
     expect(result.report).toMatchObject({
       newlyEnrolled: 1,
@@ -906,7 +924,7 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   ).toEqual([
     {
       lead_id: 1,
-      created_at: new Date(scope.start),
+      created_at: new Date(start),
       initial_assignee: '13-users',
       assignment_event_id: '11-events',
     },
@@ -919,7 +937,7 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   const { processEmailCapture } = await import('../lib/lead-email-capture')
   expect(await processLeadTracking()).toMatchObject({ processed: 1, failed: 0 })
   expect(await processEmailCapture(1)).toMatchObject({ capturedEmails: 0 })
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     observed: 1,
     scanned: 1,
     pending: 0,
@@ -933,7 +951,7 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
   )
   vi.stubGlobal('fetch', async () => new Response(null, { status: 500 }))
   await expect(processEmailCapture(1)).rejects.toThrow()
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     scanned: 1,
     pending: 0,
     captureGaps: 1,
@@ -942,14 +960,21 @@ test('enrolls once without notifying, preserves first assignment and reconciles 
 
 async function previewVerifiedCall() {
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at,platform_created_at) VALUES
-    (1,'2026-01-01',null),(2,'2026-01-01',null),(5,'2026-01-01','2026-01-01')`)
+    (1,'2026-09-01',null),(2,'2026-09-01',null),(5,'2026-09-01','2026-09-01')`)
   syntheticCrm([1, 2, 5])
   const evidence = JSON.stringify([
     {
       accountId: scope.accountId,
       leadId: 1,
-      createdAt: scope.start,
+      createdAt: start,
       eventId: 'receipt-a',
+      event: 'BillboardSourceAI.createLead.success',
+    },
+    {
+      accountId: scope.accountId,
+      leadId: 2,
+      createdAt: '2026-09-01T00:00:01Z',
+      eventId: 'receipt-b',
       event: 'BillboardSourceAI.createLead.success',
     },
   ])
@@ -969,27 +994,38 @@ async function previewVerifiedCall() {
   return approvedArgs(digest, options)
 }
 
-test('holds a call if the reviewed cached creation time disappears', async () => {
-  const apply = await previewVerifiedCall()
-  await pool.query(
-    'UPDATE nutshell_leads SET nutshell_created_at=NULL WHERE nutshell_lead_id=1',
-  )
-  expect(await backfillHistoricalLeads(apply)).toMatchObject({
-    enrolledLeadIds: [],
-    report: { held: 1, reasons: { evidence_changed: 1 } },
-  })
-  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
-})
+test.each([null, '2026-09-02'])(
+  'holds a call if its reviewed creation time changes to %s before cron',
+  async (timestamp) => {
+    const apply = await previewVerifiedCall()
+    await pool.query(
+      'UPDATE nutshell_leads SET nutshell_created_at=$1 WHERE nutshell_lead_id=1',
+      [timestamp],
+    )
+    expect(await enrollOrReport(apply)).toMatchObject({
+      enrolledLeadIds: [2],
+      report: { held: 1, reasons: { evidence_changed: 1 } },
+    })
+    expect(
+      (await pool.query('SELECT lead_id FROM lead_tracking_inbox')).rows,
+    ).toEqual([{ lead_id: 2 }])
+  },
+)
 
-test.each([null, '2026-01-01 00:00:00.000001'])(
+test.each([null, '2026-09-01 00:00:00.000001'])(
   'a cached timestamp changed to %s at transaction entry stays held after restoration',
   async (timestamp) => {
     const apply = await previewVerifiedCall()
+    await backfillHistoricalLeads(apply)
+    let transactions = 0
     pool.once('acquire', (client) => {
       const query = client.query
       client.query = new Proxy(query, {
         apply(target, receiver, params) {
-          if (params[0] === 'BEGIN ISOLATION LEVEL SERIALIZABLE') {
+          if (
+            params[0] === 'BEGIN ISOLATION LEVEL SERIALIZABLE' &&
+            ++transactions === 2
+          ) {
             client.query = query
             return client
               .query(
@@ -1003,7 +1039,7 @@ test.each([null, '2026-01-01 00:00:00.000001'])(
       })
     })
     const held = {
-      enrolledLeadIds: [],
+      enrolledLeadIds: [2],
       report: {
         held: 1,
         failed: 0,
@@ -1011,20 +1047,26 @@ test.each([null, '2026-01-01 00:00:00.000001'])(
         reasons: { evidence_changed: 1 },
       },
     }
-    expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+    expect(await tick()).toMatchObject(held)
+    expect(transactions).toBe(2)
     await pool.query(
-      "UPDATE nutshell_leads SET nutshell_created_at='2026-01-01' WHERE nutshell_lead_id=1",
+      "UPDATE nutshell_leads SET nutshell_created_at='2026-09-01' WHERE nutshell_lead_id=1",
     )
-    expect(await backfillHistoricalLeads(apply)).toMatchObject(held)
+    expect(await tick()).toMatchObject(held)
     expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(
-      0,
+      1,
     )
   },
 )
 
-test('only independently evidenced platform creation can promote a cached call, ahead of web', async () => {
-  const result = await backfillHistoricalLeads(await previewVerifiedCall())
-  expect(result.enrolledLeadIds).toEqual([1])
+test('a mismatched call receipt leaves web eligibility intact while a valid call receipt takes precedence over its web source', async () => {
+  const result = await enrollOrReport(await previewVerifiedCall())
+  expect(result.enrolledLeadIds).toEqual([2, 1])
+  expect(
+    (await readAudit()).results.map(
+      (result: { leadId: number }) => result.leadId,
+    ),
+  ).toEqual([2, 1])
   expect(
     (
       await pool.query(
@@ -1032,12 +1074,14 @@ test('only independently evidenced platform creation can promote a cached call, 
       )
     ).rows,
   ).toEqual([{ nutshell_lead_id: 1 }, { nutshell_lead_id: 5 }])
-  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  expect((await pool.query('SELECT lead_id FROM web_leads')).rows).toEqual([
+    { lead_id: 2 },
+  ])
 })
 
 async function insertConflictingNotice() {
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
-    VALUES ('1-leads','9-users','rep@example.test','22-events','Private','https://example.test','2026-01-01')`)
+    VALUES ('1-leads','9-users','rep@example.test','22-events','Private','https://example.test','2026-09-01')`)
 }
 
 test('holds a web lead when a conflicting notice arrives during final assignment hydration', async () => {
@@ -1049,7 +1093,7 @@ test('holds a web lead when a conflicting notice arrives during final assignment
       await insertConflictingNotice()
     return provider(input, init)
   })
-  const result = await backfillHistoricalLeads(approvedArgs(digest))
+  const result = await enrollOrReport(approvedArgs(digest))
   expect(result.report).toMatchObject({
     held: 1,
     newlyEnrolled: 0,
@@ -1063,6 +1107,7 @@ test('holds a web lead when a conflicting notice arrives during final assignment
 })
 
 test('retained notices do not replace assignment verification, and cooldown blocks preview', async () => {
+  syntheticCrm([1, 2])
   await insertConflictingNotice()
   const { report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({ held: 1, verifiedWeb: 1 })
@@ -1074,21 +1119,21 @@ test('retained notices do not replace assignment verification, and cooldown bloc
   ).rejects.toThrow()
 })
 
-test('resumes after a failed queue write without undoing the committed lead or taking a live lease', async () => {
-  writeScope({ limit: 2 })
+test('pauses after a failed queue write without undoing the committed lead or taking a live lease', async () => {
+  syntheticCrm([1, 2])
   await pool.query(
     `INSERT INTO lead_tracking_inbox(key,lead_id,lease_token,next_attempt_at) VALUES('live',999,'active',now()+interval '1 hour')`,
   )
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
   await withFailedQueueWrite(2, async () => {
-    expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+    expect((await enrollOrReport(apply)).report).toMatchObject({
       newlyEnrolled: 1,
       failed: 1,
       unfinished: 1,
       reasons: { constraint_violation: 1 },
     })
-    const audit = readFileSync(`${manifest}.audit`, 'utf8')
+    const audit = JSON.stringify(await readAudit())
     expect(JSON.parse(audit).results[1]).toMatchObject({
       leadId: 2,
       status: 'failed',
@@ -1099,10 +1144,11 @@ test('resumes after a failed queue write without undoing the committed lead or t
       { lead_id: 1 },
     ])
   })
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
-    newlyEnrolled: 2,
-    failed: 0,
-    unfinished: 0,
+  expect((await tick()).report).toMatchObject({
+    schedule: 'paused',
+    newlyEnrolled: 1,
+    failed: 1,
+    unfinished: 1,
   })
   expect(
     (
@@ -1112,7 +1158,6 @@ test('resumes after a failed queue write without undoing the committed lead or t
     ).rows,
   ).toEqual([
     { lead_id: 1, lease_token: null },
-    { lead_id: 2, lease_token: null },
     { lead_id: 999, lease_token: 'active' },
   ])
 })
@@ -1139,24 +1184,6 @@ test('requires the private source count if the provider omits its total and refu
   } finally {
     clock.mockRestore()
   }
-})
-
-test('cached inventory resolves the rep only in the configured account and cannot authorize enrollment', async () => {
-  await pool.query(
-    `INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at) VALUES (1,'2026-01-01'),(3,'2026-01-01')`,
-  )
-  writeScope({ inventory: 'withoutCreator' })
-  syntheticCrm([1, 3], 'other')
-  await expect(backfillHistoricalLeads(args)).rejects.toThrow()
-  syntheticCrm([1, 3])
-  const { digest, report } = await backfillHistoricalLeads(args)
-  expect(report).toMatchObject({
-    sourceCount: 2,
-    previewed: 1,
-    held: 1,
-    selected: 0,
-  })
-  await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow()
 })
 
 const pdf = Buffer.from(
@@ -1236,14 +1263,14 @@ function emailProvider(throttled = true) {
   })
 }
 
-test('reconciles a cancellation between commit and audit while live work competes', async () => {
+test('database reports preserve historical and live worker evidence without replaying terminal enrollment', async () => {
   const { processLeadTracking } = await import('../lib/lead-tracking')
   const { processEmailCaptureBatch } = await import('../lib/lead-email-capture')
-  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (99,'2026-01-01');
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (99,'2026-09-01');
     INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
-    VALUES (98,'2026-01-01','control','{35}','13-users','981-events');
+    VALUES (98,'2026-09-01','control','{35}','13-users','981-events');
     INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
-    VALUES ('98-leads','13-users','rep@example.test','981-events','Private','https://example.test','2026-01-01')`)
+    VALUES ('98-leads','13-users','rep@example.test','981-events','Private','https://example.test','2026-09-01')`)
   syntheticCrm([1, 2, 98, 99])
   emailProvider(false)
   expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
@@ -1276,45 +1303,22 @@ test('reconciles a cancellation between commit and audit while live work compete
       versions: [{ content_state: 'captured' }],
     })),
   )
-  writeScope({ limit: 2 })
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
-  const controller = new AbortController()
-  const rename = files.rename
-  const interrupted = vi
-    .spyOn(files, 'rename')
-    .mockImplementation(async (from, to) => {
-      if (
-        to === `${manifest}.audit` &&
-        JSON.parse(readFileSync(from, 'utf8')).results.length
-      ) {
-        controller.abort()
-        return
-      }
-      await rename(from, to)
-    })
-  try {
-    await backfillHistoricalLeads(apply, controller.signal)
-  } finally {
-    interrupted.mockRestore()
-  }
-  expect(controller.signal.aborted).toBe(true)
+  expect((await enrollOrReport(apply)).enrolledLeadIds).toEqual([1, 2])
   expect(await readEvidenceSnapshot([98, 99])).toEqual(before)
-  expect(JSON.parse(readFileSync(`${manifest}.audit`, 'utf8')).results).toEqual(
-    [],
-  )
   expect(
     (
       await pool.query(
         'SELECT lead_id FROM tracking_candidates ORDER BY lead_id',
       )
     ).rows,
-  ).toEqual([{ lead_id: 1 }, { lead_id: 98 }, { lead_id: 99 }])
-  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+  ).toEqual([1, 2, 98, 99].map((lead_id) => ({ lead_id })))
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-09-01');
     INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
-  expect(await processLeadTracking()).toMatchObject({ processed: 2, failed: 0 })
+  expect(await processLeadTracking()).toMatchObject({ processed: 3, failed: 0 })
   expect(await processEmailCaptureBatch()).toMatchObject({
-    processed: 2,
+    processed: 3,
     failed: 0,
   })
   const processedLive = await readEvidenceSnapshot([5])
@@ -1325,18 +1329,18 @@ test('reconciles a cancellation between commit and audit while live work compete
     },
   ])
   for (let pass = 0; pass < 2; pass++) {
-    const result = await backfillHistoricalLeads(apply)
+    const result = await enrollOrReport(apply)
     expect(await readEvidenceSnapshot([98, 99])).toEqual(before)
     expect(await readEvidenceSnapshot([5])).toEqual(processedLive)
     expect(result.enrolledLeadIds).toEqual([1, 2])
     expect(result.report).toMatchObject({
-      sourceVersions: 2,
-      emailVersions: 1,
+      sourceVersions: 3,
+      emailVersions: 2,
       attachmentVersions: 1,
-      observed: pass + 1,
+      observed: 2,
     })
     expect(await processLeadTracking()).toMatchObject({
-      processed: 1 - pass,
+      processed: 0,
       failed: 0,
     })
   }
@@ -1352,7 +1356,7 @@ test('reconciles a cancellation between commit and audit while live work compete
   ])
 })
 
-test('publishes an apply pause even if private cooldown storage fails', async () => {
+test('cron publishes a database cooldown without using private file storage', async () => {
   const { digest } = await backfillHistoricalLeads(args)
   const rename = files.rename
   const storage = vi
@@ -1363,9 +1367,13 @@ test('publishes an apply pause even if private cooldown storage fails', async ()
     })
   vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
   try {
-    await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
-      'disk_full',
+    await expect(enrollOrReport(approvedArgs(digest))).rejects.toThrow(
+      'cron failed',
     )
+    expect(storage).not.toHaveBeenCalled()
+    expect((await readAudit()).failures.at(-1)).toMatchObject({
+      reason: 'provider_throttled',
+    })
     expect(
       (
         await pool.query(
@@ -1394,8 +1402,8 @@ test.each(['outcome', 'email'] as const)(
   'a live %s throttle defers historical jobs but allows a fresh webhook on a backfilled lead',
   async (stage) => {
     const { digest } = await backfillHistoricalLeads(args)
-    await backfillHistoricalLeads(approvedArgs(digest))
-    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+    await enrollOrReport(approvedArgs(digest))
+    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-09-01');
       INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
     vi.stubGlobal('fetch', async () => new Response(null, { status: 429 }))
     const { processLeadTracking, processEmailCaptureBatch } =
@@ -1422,9 +1430,9 @@ test.each(['outcome', 'email'] as const)(
 )
 
 async function enrollWorkerPair() {
-  writeScope({ limit: 2 })
+  syntheticCrm([1, 2])
   const { digest } = await backfillHistoricalLeads(args)
-  await backfillHistoricalLeads(approvedArgs(digest))
+  await enrollOrReport(approvedArgs(digest))
   emailProvider(false)
   return fetch
 }
@@ -1549,7 +1557,7 @@ test('retains two PDF versions for one attachment occurrence', async () => {
   const { processEmailCapture } = await import('../lib/lead-email-capture')
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
-  await backfillHistoricalLeads(apply)
+  await enrollOrReport(apply)
   emailProvider(false)
   await processEmailCapture(1)
   const provider = fetch
@@ -1564,7 +1572,7 @@ test('retains two PDF versions for one attachment occurrence', async () => {
     `UPDATE web_leads SET email_capture=jsonb_set(email_capture,'{nextAttemptAt}','"2020-01-01T00:00:00Z"')`,
   )
   await processEmailCapture(1)
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     attachmentVersions: 2,
     attachments: 1,
     sourceVersions: 3,
@@ -1719,7 +1727,7 @@ test.each(workerStages)(
       await pool.query('SELECT reset_at FROM rate_limit_buckets')
     ).rows[0].reset_at
     expect(deadline.getTime()).toBeGreaterThanOrEqual(before + 300000)
-    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-01-01');
+    await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (5,'2026-09-01');
       INSERT INTO lead_tracking_inbox(key,lead_id) VALUES ('live',5)`)
     expect(await processLeadTracking()).toMatchObject({
       processed: 1,
@@ -1741,14 +1749,14 @@ test('an unfinished capture with a completed item remains a gap until finalized'
   syntheticCrm([2])
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
-  await backfillHistoricalLeads(apply)
+  await enrollOrReport(apply)
   emailProvider(false)
   await processEmailCapture(2)
-  expect((await backfillHistoricalLeads(apply)).report.captureGaps).toBe(0)
+  expect((await enrollOrReport(apply)).report.captureGaps).toBe(0)
   await pool.query(
     `INSERT INTO lead_capture_runs(lead_id,scope,manifest,started_at) SELECT lead_id,scope,manifest,clock_timestamp() FROM lead_capture_runs`,
   )
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     captureGaps: 1,
     verifiedBodies: 1,
   })
@@ -1761,11 +1769,11 @@ test('replays a throttled historical scan and distinguishes retained originals f
     await import('../lib/lead-attachment-capture')
   const { digest } = await backfillHistoricalLeads(args)
   const apply = approvedArgs(digest)
-  await backfillHistoricalLeads(apply)
+  await enrollOrReport(apply)
   expect(await processLeadTracking()).toMatchObject({ processed: 1, failed: 0 })
   emailProvider()
   await expect(processEmailCapture(1)).rejects.toThrow()
-  expect((await backfillHistoricalLeads(apply)).report).toMatchObject({
+  expect((await enrollOrReport(apply)).report).toMatchObject({
     pending: 1,
     scanned: 0,
     captureGaps: 1,
@@ -1793,7 +1801,7 @@ test('replays a throttled historical scan and distinguishes retained originals f
       trace.attachments.find((a) => a.documentId)!.documentId!,
     ),
   ).toEqual(pdf)
-  const window = [scope.start, scope.end]
+  const window = [start, end]
   expect(
     (
       await pool.query(
@@ -1817,13 +1825,13 @@ test('replays a throttled historical scan and distinguishes retained originals f
     ).rows,
   ).toMatchObject([
     {
-      created_at: new Date(scope.start),
+      created_at: new Date(start),
       first_conversion_at: null,
       target: 'baseline_qualified',
       denominator: 0,
     },
   ])
-  const before = (await backfillHistoricalLeads(apply)).report
+  const before = (await enrollOrReport(apply)).report
   await pool.query(
     `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES(9,'2025-03-01')`,
   )
@@ -1839,8 +1847,8 @@ test('replays a throttled historical scan and distinguishes retained originals f
       },
     ],
   })
-  const after = (await backfillHistoricalLeads(apply)).report
-  expect((await backfillHistoricalLeads(apply)).report).toEqual(after)
+  const after = (await enrollOrReport(apply)).report
+  expect((await enrollOrReport(apply)).report).toEqual(after)
   expect.soft(before).toMatchObject({
     observed: 1,
     scanned: 1,
