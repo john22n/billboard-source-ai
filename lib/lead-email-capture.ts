@@ -6,8 +6,20 @@ import { serverConfig } from './config'
 import {
   createAttachmentCapture,
   timelineReviewer,
+  type TimelineCapture,
 } from './lead-attachment-capture'
-import { nutshellRequest } from './nutshell'
+import {
+  historicalCooldown,
+  historicalJobPrefix,
+  pauseHistoricalJobs,
+} from './lead-tracking-jobs'
+import {
+  NutshellHttpError,
+  NutshellIdentityError,
+  NutshellPagingError,
+  nutshellRequest,
+  workerRetryAt,
+} from './nutshell'
 
 const origin = 'https://app.nutshell.com'
 const SCAN_VERSION = 2
@@ -91,8 +103,7 @@ async function loadVerifiedLeadContactEmails(
     cache: 'no-store',
     redirect: 'error',
   })
-  if (!response.ok)
-    throw new Error(`Lead identity check failed (HTTP ${response.status})`)
+  if (!response.ok) throw new NutshellHttpError(response)
   const parsed = z
     .object({
       meta: z.object({ instanceId: z.string() }),
@@ -114,7 +125,7 @@ async function loadVerifiedLeadContactEmails(
     parsed.meta.instanceId !== accountId ||
     parsed.leads[0].id !== `${crmLeadId}-leads`
   )
-    throw new Error('Lead account mismatch')
+    throw new NutshellIdentityError('Lead account mismatch')
   return linkedContactEmails(
     parsed.leads[0].links?.contacts ?? [],
     parsed.contacts,
@@ -123,12 +134,16 @@ async function loadVerifiedLeadContactEmails(
 
 function classifyTimelineRow(
   row: unknown,
-  crmLeadId: number,
+  { crmLeadId, mode }: EmailCaptureInput,
 ): DiscoveredEmail | null {
-  if (!z.object({ entityType: z.literal('Emails') }).safeParse(row).success)
-    return null
+  const entity = z.object({ entityType: z.string().min(1) }).safeParse(row)
+  if (!entity.success) {
+    if (mode.kind === 'live') return null
+    throw new NutshellPagingError('Malformed timeline row')
+  }
+  if (entity.data.entityType !== 'Emails') return null
   const parsed = timelineEmailIdentity.safeParse(row)
-  if (!parsed.success) throw new Error('Malformed timeline email')
+  if (!parsed.success) throw new NutshellPagingError('Malformed timeline email')
   const associations = timelineAssociations.safeParse(row)
   const uniqueLeads = [
     ...new Set(associations.success ? associations.data.leads : []),
@@ -146,26 +161,25 @@ function classifyTimelineRow(
 function mergeTimelinePage(
   seen: Map<string, DiscoveredEmail>,
   rows: unknown[],
-  crmLeadId: number,
+  input: EmailCaptureInput,
 ) {
   for (const row of rows) {
-    const classified = classifyTimelineRow(row, crmLeadId)
+    const classified = classifyTimelineRow(row, input)
     if (classified && seen.get(classified.emailId)?.decision !== 'uncertain')
       seen.set(classified.emailId, classified)
   }
 }
 
 async function listTimelineEmails(
-  crmLeadId: number,
-  credentials: string,
+  input: EmailCaptureInput,
   scan: NonNullable<EmailCaptureState['scan']>,
-  signal: AbortSignal,
   checkpoint: (page: {
     emails: DiscoveredEmail[]
     paginationComplete: boolean
     nextPage: number
   }) => Promise<void>,
 ) {
+  const { crmLeadId, credentials, signal } = input
   const startPage = scan.nextPage
   const seen = new Map(scan.pending.map((entry) => [entry.emailId, entry]))
   const startedAt = Date.now()
@@ -183,10 +197,15 @@ async function listTimelineEmails(
       },
       credentials,
       signal,
-    )
-    if (response.error || !Array.isArray(response.result))
-      throw new Error('Timeline lookup unavailable')
-    mergeTimelinePage(seen, response.result, crmLeadId)
+    ).catch((error: unknown) => {
+      if (error instanceof NutshellHttpError && error.retryAt) throw error
+      throw new NutshellPagingError('Timeline lookup unavailable', {
+        cause: error,
+      })
+    })
+    if (response?.error || !Array.isArray(response?.result))
+      throw new NutshellPagingError('Timeline lookup unavailable')
+    mergeTimelinePage(seen, response.result, input)
     const progress = {
       emails: [...seen.values()],
       paginationComplete: response.result.length < PAGE_SIZE,
@@ -247,15 +266,14 @@ function buildLeaseClaim(
     attempts: (previous?.attempts ?? 0) + 1,
     nextAttemptAt: new Date(now.getTime() + LEASE_MS).toISOString(),
   }
-  if (previous?.lastSyncedAt) claim.lastSyncedAt = previous.lastSyncedAt
-  if (previous?.knownEmailCount !== undefined)
-    claim.knownEmailCount = previous.knownEmailCount
-  if (previous?.runId) claim.runId = previous.runId
+  if (previous?.paginationComplete && previous.lastSyncedAt)
+    claim.initialScanComplete = true
   return claim
 }
 
 type CaptureLead = {
   channel: 'call' | 'web'
+  historical: boolean
   nutshellLeadId: number
   closedAt: Date | null
   emailCapture: EmailCaptureState | null
@@ -263,8 +281,9 @@ type CaptureLead = {
 }
 
 const dueCaptureCandidates = `
-    WITH candidates AS (
-      SELECT t.channel, t.lead_id, coalesce(l.closed_at,
+    WITH enrolled AS (
+      SELECT t.channel, t.lead_id,
+        coalesce(l.closed_at,
         CASE WHEN pg_input_is_valid(s.snapshot->>'closedAt', 'timestamp with time zone')
           THEN (s.snapshot->>'closedAt')::timestamptz END) AS closed_at,
         coalesce(l.email_capture, w.email_capture) AS checkpoint,
@@ -274,12 +293,19 @@ const dueCaptureCandidates = `
       LEFT JOIN web_leads w ON t.channel = 'web' AND w.lead_id = t.lead_id
       LEFT JOIN lead_tracking_state s ON s.lead_id = w.lead_id
       WHERE $1::integer IS NULL OR t.lead_id = $1
+    ), candidates AS (
+      SELECT *, request_id IS NULL AND checkpoint->>'initialScanComplete' IS DISTINCT FROM 'true'
+        AND (checkpoint->>'lastSyncedAt' IS NULL OR checkpoint->>'paginationComplete' IS DISTINCT FROM 'true')
+        AND lead_id IN (SELECT lead_id FROM lead_tracking_inbox WHERE starts_with(key, $4)) AS historical
+      FROM enrolled
     ), due AS (
       SELECT * FROM candidates
-      WHERE $1 IS NOT NULL OR checkpoint IS NULL
+      WHERE NOT (historical AND ${historicalCooldown})
+        AND ($1 IS NOT NULL OR checkpoint IS NULL
         OR (checkpoint->>'nextAttemptAt')::timestamptz <= $2::timestamptz
-        OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL)
-      ORDER BY request_id IS NULL, checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
+        OR (checkpoint->>'state' = 'idle' AND request_id IS NOT NULL))
+      ORDER BY request_id IS NULL, historical,
+        checkpoint->>'nextAttemptAt' NULLS FIRST, lead_id LIMIT $3
     )`
 
 function captureTarget(lead: CaptureLead) {
@@ -291,18 +317,26 @@ function captureTarget(lead: CaptureLead) {
       }
 }
 
-async function claimDueLead(leadId: number | undefined, now: Date) {
-  const db = await getDb()
+async function readDueLead(
+  leadId: number | undefined,
+  now: Date,
+  historicalPaused: boolean,
+) {
   const pool = await getPgPool()
   const {
     rows: [lead],
   } = await pool.query<CaptureLead>(
     `${dueCaptureCandidates}
-     SELECT channel, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
-            checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due`,
-    [leadId, now, 1],
+     SELECT channel, historical, lead_id AS "nutshellLeadId", closed_at AS "closedAt",
+            checkpoint AS "emailCapture", request_id AS "emailCaptureRequestId" FROM due
+     WHERE NOT ($5::boolean AND historical)`,
+    [leadId, now, 1, historicalJobPrefix, historicalPaused],
   )
-  if (!lead) return { status: 'idle' as const }
+  return lead
+}
+
+async function claimDueLead(lead: CaptureLead, now: Date) {
+  const db = await getDb()
   const previous = lead.emailCapture
   if (
     previous &&
@@ -322,9 +356,15 @@ async function claimDueLead(leadId: number | undefined, now: Date) {
   const claimed = await db
     .update(table)
     .set({ emailCapture: claim })
-    .where(and(match, expectedMatch))
+    .where(
+      and(
+        match,
+        expectedMatch,
+        lead.historical ? isNull(table.emailCaptureRequestId) : undefined,
+      ),
+    )
   if (claimed.rowCount !== 1) return { status: 'busy' as const }
-  return { status: 'claimed' as const, lead, previous, claim }
+  return { status: 'claimed' as const, previous, claim }
 }
 
 function nextSchedule(options: {
@@ -404,6 +444,10 @@ function buildOutcomeState(options: {
     attempts: options.failed ? options.claim.attempts : 0,
     nextAttemptAt: next.nextAttemptAt,
     paginationComplete: options.paginationComplete,
+    initialScanComplete:
+      options.claim.initialScanComplete ||
+      options.paginationComplete ||
+      undefined,
     scan: options.scan,
     ...optionalFields({
       lastSyncedAt,
@@ -455,20 +499,26 @@ async function checkpointEmailScan(
   Object.assign(claim, nextClaim)
 }
 
-async function executeEmailSync(options: {
+type EmailCaptureInput = {
   crmLeadId: number
-  requestId: string | null
-  previousCount: number
-  previousScan: EmailCaptureState['scan']
+  mode: TimelineCapture
   accountId: string
   encryptionKey: Buffer
   credentials: string
   signal: AbortSignal
-  checkpoint: (
-    scan: NonNullable<EmailCaptureState['scan']>,
-    count: number,
-  ) => Promise<void>
-}) {
+}
+
+async function executeEmailSync(
+  options: EmailCaptureInput & {
+    requestId: string | null
+    previousCount: number
+    previousScan: EmailCaptureState['scan']
+    checkpoint: (
+      scan: NonNullable<EmailCaptureState['scan']>,
+      count: number,
+    ) => Promise<void>
+  },
+) {
   const contactEmails = await loadVerifiedLeadContactEmails(
     options.crmLeadId,
     options.accountId,
@@ -485,23 +535,17 @@ async function executeEmailSync(options: {
   }
   let knownEmailCount = options.previousCount
   if (!scan.paginationComplete) {
-    const timeline = await listTimelineEmails(
-      options.crmLeadId,
-      options.credentials,
-      scan,
-      options.signal,
-      async (page) => {
-        await options.checkpoint(
-          {
-            ...scan,
-            nextPage: page.nextPage,
-            pending: page.emails,
-            paginationComplete: page.paginationComplete,
-          },
-          page.emails.length,
-        )
-      },
-    )
+    const timeline = await listTimelineEmails(options, scan, async (page) => {
+      await options.checkpoint(
+        {
+          ...scan,
+          nextPage: page.nextPage,
+          pending: page.emails,
+          paginationComplete: page.paginationComplete,
+        },
+        page.emails.length,
+      )
+    })
     knownEmailCount = timeline.emails.length
     scan.nextPage = timeline.nextPage
     scan.paginationComplete = timeline.paginationComplete
@@ -525,20 +569,14 @@ async function executeEmailSync(options: {
 }
 
 async function captureEmailBatch(
-  options: {
-    crmLeadId: number
-    accountId: string
-    encryptionKey: Buffer
-    credentials: string
-    signal: AbortSignal
-  },
+  options: EmailCaptureInput,
   batch: DiscoveredEmail[],
   contactEmails: ReturnType<typeof linkedContactEmails>,
 ) {
   const db = await getDb()
   const users = await db.select({ email: user.email }).from(user)
   const capture = createAttachmentCapture({
-    automaticTimeline: true,
+    mode: options.mode,
     participants: {
       ...contactEmails,
       repEmails: new Set(users.map((u) => u.email.trim().toLowerCase())),
@@ -617,14 +655,18 @@ function captureSummary(result: Awaited<ReturnType<typeof executeEmailSync>>) {
 export async function processEmailCapture(
   leadId?: number,
   signal = AbortSignal.timeout(45_000),
+  batch = { historicalPaused: false },
 ) {
   signal.throwIfAborted()
   const config = readCaptureConfig()
   if (!config) return { state: 'disabled' }
 
-  const claimed = await claimDueLead(leadId, new Date())
+  const now = new Date()
+  const lead = await readDueLead(leadId, now, batch.historicalPaused)
+  if (!lead) return { state: batch.historicalPaused ? 'paused' : 'idle' }
+  const claimed = await claimDueLead(lead, now)
   if (claimed.status !== 'claimed') return { state: claimed.status }
-  const { lead, previous, claim } = claimed
+  const { previous, claim } = claimed
 
   let result: Awaited<ReturnType<typeof executeEmailSync>> = {
     knownEmailCount: previous?.knownEmailCount ?? 0,
@@ -637,9 +679,21 @@ export async function processEmailCapture(
   }
   let failed = false
   let lastError: string | undefined
+  let pauseFailure: unknown
+  async function pause(retryAt: string) {
+    batch.historicalPaused = true
+    try {
+      await pauseHistoricalJobs(await getPgPool(), retryAt)
+    } catch (error) {
+      pauseFailure = error
+    }
+  }
   try {
     result = await executeEmailSync({
       crmLeadId: lead.nutshellLeadId,
+      mode: lead.historical
+        ? { kind: 'historical' }
+        : { kind: 'live', onThrottle: pause },
       requestId: lead.emailCaptureRequestId,
       ...resumeEmailScan(previous),
       checkpoint: (scan, count) =>
@@ -652,6 +706,8 @@ export async function processEmailCapture(
     result.scan = claim.scan
     result.knownEmailCount = claim.knownEmailCount ?? result.knownEmailCount
     lastError = 'Email capture failed; inspect capture-run evidence'
+    const retryAt = workerRetryAt(error, lead.historical)
+    if (retryAt) await pause(retryAt)
     throw error
   } finally {
     await saveEmailCaptureOutcome({
@@ -665,6 +721,7 @@ export async function processEmailCapture(
     })
   }
 
+  if (pauseFailure) throw pauseFailure
   return captureSummary(result)
 }
 
@@ -673,21 +730,28 @@ export async function processEmailCaptureBatch() {
   const signal = AbortSignal.timeout(270_000)
   const batchSize = 1000
   const pool = await getPgPool()
-  const { rows: due } = await pool.query<{ lead_id: number }>(
-    `${dueCaptureCandidates} SELECT lead_id FROM due`,
-    [null, new Date(), batchSize + 1],
-  )
+  const { rows: due } = await pool.query<{
+    lead_id: number
+  }>(`${dueCaptureCandidates} SELECT lead_id FROM due`, [
+    null,
+    new Date(),
+    batchSize + 1,
+    historicalJobPrefix,
+  ])
   if (!due.length) return { state: 'idle' }
   let processed = 0
   let failed = 0
   let partial = 0
+  const batch = { historicalPaused: false }
   for (const { lead_id: id } of due.slice(0, batchSize)) {
     if (signal.aborted) break
     try {
       const result = await processEmailCapture(
         id,
         AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+        batch,
       )
+      if (result.state === 'paused') continue
       if (['partial', 'busy'].includes(result.state)) partial++
     } catch {
       failed++

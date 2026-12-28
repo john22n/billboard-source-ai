@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { and, asc, eq, isNull, or, lte, sql } from 'drizzle-orm'
-import { getDb } from '@/db'
+import { getDb, getPgPool } from '@/db'
 import {
   leadTrackingHistory,
   leadTrackingInbox,
@@ -12,7 +12,16 @@ import {
 } from '@/db/schema'
 import { serverConfig } from './config'
 import { money } from './lead-money'
-import { nutshellRequest } from './nutshell'
+import {
+  historicalCooldown,
+  historicalJobPrefix,
+  pauseHistoricalJobs,
+} from './lead-tracking-jobs'
+import {
+  NutshellIdentityError,
+  nutshellRequest,
+  workerRetryAt,
+} from './nutshell'
 
 const id = z.coerce.number().int().positive().max(2147483647)
 const entity = z.object({ id, name: z.string() })
@@ -224,7 +233,8 @@ async function fetchLeadSnapshot(leadId: number) {
   const response = await nutshellRequest('getLead', { leadId }, credentials())
   if (response.error) throw new Error('Lead tracking fetch failed')
   const lead = rpcLead.parse(response.result)
-  if (lead.id !== leadId) throw new Error('Lead tracking identity mismatch')
+  if (lead.id !== leadId)
+    throw new NutshellIdentityError('Lead tracking identity mismatch')
   return snapshotLead(lead)
 }
 
@@ -349,7 +359,8 @@ export async function processLeadTracking() {
         next_attempt_at = now() + interval '60 seconds', attempts = attempts + 1
       WHERE key = (SELECT key FROM lead_tracking_inbox
         WHERE processed_at IS NULL AND next_attempt_at <= ${cutoff}::timestamptz
-        ORDER BY next_attempt_at, key FOR UPDATE SKIP LOCKED LIMIT 1)
+          AND NOT (starts_with(key, ${historicalJobPrefix}) AND ${sql.raw(historicalCooldown)})
+        ORDER BY starts_with(key, ${historicalJobPrefix}), next_attempt_at, key FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING key, lead_id, event_id, event_at, received_at, attempts
     `)
     const job = claimed.rows[0]
@@ -370,7 +381,9 @@ export async function processLeadTracking() {
         .set({ processedAt: new Date(), leaseToken: null })
         .where(fence)
       processed++
-    } catch {
+    } catch (error) {
+      const retryAt = workerRetryAt(error, key.startsWith(historicalJobPrefix))
+      if (retryAt) await pauseHistoricalJobs(await getPgPool(), retryAt)
       await db
         .update(leadTrackingInbox)
         .set({

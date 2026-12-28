@@ -126,7 +126,7 @@ beforeEach(async () => {
   state.tasks.length = 0
   if (!enabled) return
   await pool.query(
-    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads; DELETE FROM lead_tracking_state',
+    'DELETE FROM lead_records; DELETE FROM nutshell_leads; DELETE FROM web_leads; DELETE FROM lead_tracking_state; DELETE FROM lead_tracking_inbox',
   )
 })
 
@@ -1381,10 +1381,11 @@ test('retains malformed email associations as uncertain and refuses an unidentif
   ).toBe('partial')
 })
 
-test('cron drains multiple due leads and continues past an upstream failure', async () => {
+test('cron prioritizes live scans over historical enrollment and continues past an upstream failure', async () => {
   const { GET } = await import(cronEntry)
   await pool.query(
-    'INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (901, now()), (902, now()), (903, now())',
+    `INSERT INTO nutshell_leads (nutshell_lead_id, platform_created_at) VALUES (901, now()), (902, now()), (903, now());
+     INSERT INTO lead_tracking_inbox (key, lead_id, processed_at) VALUES ('backfill:pilot:901', 901, now())`,
   )
   const seen: string[] = []
   vi.stubGlobal(
@@ -1409,8 +1410,28 @@ test('cron drains multiple due leads and continues past an upstream failure', as
     }),
   )
   expect(response.status).toBe(200)
+  expect(seen.at(-1)).toBe('901')
   expect(seen.sort()).toEqual(['901', '902', '903'])
   expect(await response.json()).toMatchObject({ processed: 3, failed: 1 })
+  seen.length = 0
+  await pool.query(`UPDATE nutshell_leads SET email_capture =
+      '{"state":"partial","attempts":0,"paginationComplete":false,"nextAttemptAt":"2020-01-01T00:00:00Z","scan":{"version":2,"nextPage":2,"pending":[],"paginationComplete":false,"hasGaps":false}}'
+      WHERE nutshell_lead_id = 901;
+    UPDATE nutshell_leads SET email_capture = email_capture || '{"nextAttemptAt":"2020-01-02T00:00:00Z"}' WHERE nutshell_lead_id = 903`)
+  const { processEmailCaptureBatch } = await import(workerEntry)
+  await processEmailCaptureBatch()
+  expect(seen).toEqual(['903', '901'])
+  seen.length = 0
+  await pool.query(`UPDATE nutshell_leads SET email_capture = email_capture ||
+      '{"state":"partial","paginationComplete":false,"nextAttemptAt":"2020-01-01T00:00:00Z","scan":{"version":2,"nextPage":3,"pending":[],"paginationComplete":false,"hasGaps":false}}'
+      WHERE nutshell_lead_id = 901;
+    INSERT INTO lead_discovery_state(cutoff,upper_bound,window_start,api_cooldown_until) VALUES(now(),now(),now(),now()+interval '5 minutes')`)
+  try {
+    await processEmailCaptureBatch()
+    expect(seen).toEqual(['901'])
+  } finally {
+    await pool.query('DELETE FROM lead_discovery_state')
+  }
 })
 
 test('backs off on upstream failure and refuses mismatched Nutshell account', async () => {

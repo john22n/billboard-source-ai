@@ -3,6 +3,7 @@ import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { leadDiscoveryState as state } from '@/db/schema'
 import type { ServerConfig } from '@/lib/config'
+import { retryAt } from '../nutshell'
 import { leadIdPattern } from './store'
 
 type Database = Awaited<ReturnType<typeof import('@/db').getDb>>
@@ -33,20 +34,6 @@ function status(row: State, reason: string | null = row.lastReason) {
     apiCooldownUntil: row.apiCooldownUntil?.toISOString() ?? null,
     failures: row.failures,
   }
-}
-
-function retryAt(value: string | null, fallback: number) {
-  if (!value) return fallback
-  const text = value.trim()
-  const httpDate =
-    /^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/
-  if (!/^\d+$/.test(text) && !httpDate.test(text)) return fallback
-  const millis = /^\d+$/.test(text)
-    ? Date.now() + Number(text) * 1000
-    : Date.parse(text)
-  return Number.isFinite(millis) && millis <= 8.64e15
-    ? Math.max(fallback, millis)
-    : fallback
 }
 
 async function claimDiscovery(db: Database, cutoff: Date) {

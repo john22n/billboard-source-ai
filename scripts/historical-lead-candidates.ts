@@ -1,0 +1,441 @@
+import type { PoolClient } from 'pg'
+import { z } from 'zod'
+import { serverConfig } from '../lib/config'
+import { historicalCooldown } from '../lib/lead-tracking-jobs'
+import {
+  assignmentGaps,
+  hydrateLead,
+  isEligibleWebSource,
+  type HydrationPendingReason,
+} from '../lib/lead-notifications/hydrate'
+import {
+  clearedEventId,
+  parseNumericLeadId,
+} from '../lib/lead-notifications/store'
+import { NutshellHttpError, nutshellRequest } from '../lib/nutshell'
+
+const id = z.int().positive().max(2147483647)
+const label = z.string().regex(/^[a-zA-Z0-9._@:-]{1,100}$/)
+const sourceCountSchema = z.int().nonnegative().max(10000)
+const start = '2026-09-01T00:00:00Z'
+const end = '2026-12-29T00:00:00Z'
+export const scopeSchema = z.strictObject({
+  environment: label,
+  accountId: label,
+  assigneeId: z.string().regex(/^Users:[1-9]\d{0,9}$/),
+  operator: label,
+  start: z.literal(start).default(start),
+  end: z.literal(end).default(end),
+  expectedSourceCount: sourceCountSchema.optional(),
+})
+type Scope = z.infer<typeof scopeSchema>
+export type RunContext = {
+  db: PoolClient
+  scope: Scope
+  signal: AbortSignal
+  assignmentOwners: Map<string, number>
+}
+
+export const receiptSchema = z.strictObject({
+  event: z.literal('BillboardSourceAI.createLead.success'),
+  eventId: label,
+  accountId: label,
+  leadId: id,
+  createdAt: z.iso.datetime(),
+})
+type Receipt = z.infer<typeof receiptSchema>
+const rpcLead = z.object({
+  id,
+  createdTime: z
+    .string()
+    .transform((value) => value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
+    .pipe(z.iso.datetime({ offset: true })),
+  assignee: z.object({ entityType: z.enum(['Users', 'Teams']), id }).nullish(),
+  sources: z.array(z.object({ id })),
+})
+const pageSchema = z.object({
+  meta: z.object({
+    instanceId: z.string(),
+    total: sourceCountSchema.optional(),
+  }),
+  leads: z.array(z.object({ id: z.string() })).max(100),
+})
+
+type LeadEvidence = {
+  leadId: number
+  createdAt: string
+  reason:
+    | HydrationPendingReason
+    | 'notice_conflict'
+    | 'initial_assignment'
+    | 'creation_conflict'
+    | 'creation_receipt'
+    | 'creation_unverified'
+    | 'existing_enrollment'
+    | 'unsupported_source'
+  notice: 'active' | 'cleared' | 'expired' | 'none'
+  sourceIds: number[]
+}
+
+type Unverified = LeadEvidence & {
+  channel: 'call' | 'web' | 'other'
+  decision: 'alreadyEnrolled' | 'held' | 'excluded'
+}
+export type VerifiedCandidate = LeadEvidence &
+  (
+    | {
+        decision: 'verifiedWeb'
+        channel: 'web'
+        allSourceIds: number[]
+        initialAssignee: string
+        assignmentEventId: string
+      }
+    | {
+        decision: 'verifiedCall'
+        channel: 'call'
+        receipt: string
+        cachedCreatedAt: string | null
+      }
+  )
+export type Candidate = Unverified | VerifiedCandidate
+
+export class HistoricalLeadError extends Error {
+  constructor(
+    readonly reason:
+      | 'api_cooldown'
+      | 'receipt_conflict'
+      | 'database_account_mismatch'
+      | 'incomplete_enumeration'
+      | 'page_mismatch'
+      | 'page_limit'
+      | 'committed_identity_mismatch'
+      | 'committed_job_missing'
+      | 'unexpected_commit'
+      | 'approval_expired'
+      | 'identity_mismatch'
+      | 'source_mismatch'
+      | 'verification_incomplete'
+      | 'concurrent_enrollment'
+      | 'unexpected_enrollment'
+      | 'unexpected_queue_write',
+  ) {
+    super(reason)
+  }
+}
+
+export async function checkCooldown(db: PoolClient) {
+  if ((await db.query(`SELECT WHERE ${historicalCooldown}`)).rowCount)
+    throw new HistoricalLeadError('api_cooldown')
+}
+
+function credentials() {
+  const email = z.email().parse(process.env.NUTSHELL_INTEGRATION_EMAIL)
+  const apiKey = serverConfig.nutshell.requireApiKey()
+  return {
+    email,
+    apiKey,
+    encoded: Buffer.from(`${email}:${apiKey}`).toString('base64'),
+  }
+}
+
+async function sourcePage({ db, scope, signal }: RunContext, page: number) {
+  await checkCooldown(db)
+  const query = new URLSearchParams({
+    'filter[createdTime]': `${scope.start} TO ${scope.end}`,
+    'page[page]': String(page),
+    'page[limit]': '100',
+    sort: 'age',
+  })
+  const response = await fetch(`https://app.nutshell.com/rest/leads?${query}`, {
+    headers: { Authorization: `Basic ${credentials().encoded}` },
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+  })
+  if (!response.ok) throw new NutshellHttpError(response)
+  const { meta, leads } = pageSchema.parse(await response.json())
+  if (meta.instanceId !== scope.accountId)
+    throw new HistoricalLeadError('source_mismatch')
+  return { meta, leads }
+}
+
+function reconcileTotal(
+  expected: number | undefined,
+  reported: number | undefined,
+) {
+  if (expected !== undefined && reported !== undefined && expected !== reported)
+    throw new HistoricalLeadError('source_mismatch')
+  return sourceCountSchema.parse(expected ?? reported)
+}
+
+export async function enumerateHistoricalLeads(context: RunContext) {
+  const ids = new Set<number>()
+  let expected = context.scope.expectedSourceCount
+  for (let page = 0; page <= 100; page++) {
+    const { meta, leads } = await sourcePage(context, page)
+    expected = reconcileTotal(expected, meta.total)
+    const before = ids.size
+    for (const lead of leads) ids.add(id.parse(parseNumericLeadId(lead.id)))
+    if (leads.length < 100) {
+      if (ids.size !== expected)
+        throw new HistoricalLeadError('incomplete_enumeration')
+      return ids
+    }
+    if (ids.size === before || ids.size > expected)
+      throw new HistoricalLeadError('page_mismatch')
+  }
+  throw new HistoricalLeadError('page_limit')
+}
+
+type LocalEvidence = {
+  channel: 'web' | 'call' | null
+  cached: number | null
+  cachedCreationMatches: boolean | null
+  notice: Candidate['notice']
+  assignee_id: string | null
+  assignment_event_id: string | null
+  lead_created_at: Date | null
+}
+
+async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
+  const { rows } = await db.query<LocalEvidence>(
+    `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' = $4::timestamptz AS "cachedCreationMatches",
+    n.assignee_id, n.assignment_event_id, n.lead_created_at,
+    CASE WHEN n.id IS NOT NULL THEN CASE WHEN n.cleared_at IS NULL THEN 'active' ELSE 'cleared' END
+      WHEN EXISTS (SELECT FROM nutshell_webhook_inbox WHERE lead_id = $2 AND event_id = $3 AND origin='cleanup') THEN 'expired'
+      ELSE 'none' END AS notice
+    FROM (VALUES ($1::int)) AS requested(id)
+    LEFT JOIN tracking_candidates c ON c.lead_id=requested.id
+    LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=requested.id
+    LEFT JOIN lead_notifications n ON n.id=$2`,
+    [leadId, `${leadId}-leads`, clearedEventId, createdAt],
+  )
+  return rows[0]
+}
+
+function noticeConflicts(
+  local: LocalEvidence,
+  web: { assigneeId: string; assignmentEventId: string; leadCreatedAt: Date },
+) {
+  return (
+    local.assignee_id &&
+    (local.assignee_id !== web.assigneeId ||
+      local.assignment_event_id !== web.assignmentEventId ||
+      local.lead_created_at?.getTime() !== web.leadCreatedAt.getTime())
+  )
+}
+
+async function checkStoredAssignment(
+  db: PoolClient,
+  eventId: string,
+  leadId: number,
+) {
+  const conflict = await db.query(
+    `SELECT FROM web_leads WHERE assignment_event_id=$1 AND lead_id<>$2
+     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=$1 AND id<>$3 LIMIT 1`,
+    [eventId, leadId, `${leadId}-leads`],
+  )
+  if (conflict.rowCount) throw new HistoricalLeadError('identity_mismatch')
+}
+
+export async function checkEnrollmentEvidence(
+  db: PoolClient,
+  candidate: VerifiedCandidate,
+) {
+  const local = await readLocal(db, candidate.leadId, candidate.createdAt)
+  if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
+  if (
+    candidate.decision === 'verifiedCall' &&
+    (!local.cached ||
+      local.cachedCreationMatches !==
+        (candidate.cachedCreatedAt === null ? null : true))
+  )
+    return 'evidence_changed' as const
+  if (candidate.decision === 'verifiedWeb') {
+    await checkStoredAssignment(
+      db,
+      candidate.assignmentEventId,
+      candidate.leadId,
+    )
+    if (
+      noticeConflicts(local, {
+        assigneeId: candidate.initialAssignee,
+        assignmentEventId: candidate.assignmentEventId,
+        leadCreatedAt: new Date(candidate.createdAt),
+      })
+    )
+      return 'notice_conflict' as const
+  }
+  if (local.notice !== candidate.notice) return 'evidence_changed' as const
+  return null
+}
+
+export function registerAssignment(
+  { assignmentOwners }: RunContext,
+  eventId: string,
+  leadId: number,
+) {
+  const owner = assignmentOwners.get(eventId)
+  if (owner !== undefined && owner !== leadId)
+    throw new HistoricalLeadError('identity_mismatch')
+  assignmentOwners.set(eventId, leadId)
+}
+
+async function verifyWeb(
+  context: RunContext,
+  candidate: Unverified,
+  local: LocalEvidence,
+): Promise<Candidate> {
+  const { db, scope, signal } = context
+  const result = await hydrateLead(`${candidate.leadId}-leads`, {
+    ...credentials(),
+    cutoff: new Date(scope.start),
+    expectedSourceIds: candidate.sourceIds,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+    fetcher: async (input, init) => {
+      await checkCooldown(db)
+      const response = await fetch(input, init)
+      if (!response.ok) throw new NutshellHttpError(response)
+      if ((await response.clone().json()).meta?.instanceId !== scope.accountId)
+        throw new HistoricalLeadError('source_mismatch')
+      return response
+    },
+  })
+  if (result.status === 'excluded')
+    throw new HistoricalLeadError('source_mismatch')
+  const web = result.status === 'eligible' ? result : result.verifiedLead
+  if (!web) {
+    if (
+      result.status !== 'pending' ||
+      (result.reason !== 'evidence_changed' &&
+        !assignmentGaps.has(result.reason))
+    )
+      throw new HistoricalLeadError('verification_incomplete')
+    return { ...candidate, reason: result.reason }
+  }
+  if (web.leadCreatedAt.toISOString() !== candidate.createdAt)
+    throw new HistoricalLeadError('identity_mismatch')
+  registerAssignment(context, web.assignmentEventId, candidate.leadId)
+  await checkStoredAssignment(db, web.assignmentEventId, candidate.leadId)
+  const verified = {
+    ...candidate,
+    allSourceIds: candidate.sourceIds,
+    sourceIds: web.sourceIds.sort(),
+    initialAssignee: web.assigneeId,
+    assignmentEventId: web.assignmentEventId,
+  }
+  if (noticeConflicts(local, web))
+    return { ...verified, reason: 'notice_conflict' }
+  return {
+    ...verified,
+    channel: 'web',
+    decision: 'verifiedWeb',
+    reason: 'initial_assignment',
+  }
+}
+
+async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
+  await checkCooldown(db)
+  const response = await nutshellRequest(
+    'getLead',
+    { leadId },
+    credentials().encoded,
+    signal,
+  )
+  const lead = rpcLead.parse(response.result)
+  if (response.error || lead.id !== leadId)
+    throw new HistoricalLeadError('identity_mismatch')
+  const created = new Date(lead.createdTime)
+  if (
+    `${lead.assignee?.entityType}:${lead.assignee?.id}` !== scope.assigneeId ||
+    created < new Date(scope.start) ||
+    created >= new Date(scope.end)
+  )
+    return null
+  return { created, sourceIds: lead.sources.map((s) => s.id).sort() }
+}
+
+function verifyCall(
+  candidate: Unverified,
+  local: LocalEvidence,
+  receipt: Receipt,
+): Candidate {
+  const original = Date.parse(candidate.createdAt)
+  if (
+    !local.cached ||
+    Date.parse(receipt.createdAt) !== original ||
+    local.cachedCreationMatches === false
+  )
+    return { ...candidate, reason: 'creation_conflict' }
+  return {
+    ...candidate,
+    channel: 'call',
+    decision: 'verifiedCall',
+    reason: 'creation_receipt',
+    receipt: receipt.eventId,
+    cachedCreatedAt: local.cachedCreationMatches ? candidate.createdAt : null,
+  }
+}
+
+export async function classifyHistoricalLead(
+  context: RunContext,
+  leadId: number,
+  receipt: Receipt | undefined,
+): Promise<Candidate | null> {
+  const lead = await scopedLead(context, leadId)
+  if (!lead) return null
+  const { created, sourceIds } = lead
+  const local = await readLocal(context.db, leadId, created.toISOString())
+  const candidate: Unverified = {
+    leadId,
+    createdAt: created.toISOString(),
+    sourceIds,
+    notice: local.notice,
+    channel: local.cached ? 'call' : 'other',
+    decision: 'held',
+    reason: 'creation_unverified',
+  }
+  if (local.channel)
+    return {
+      ...candidate,
+      channel: local.channel,
+      decision: 'alreadyEnrolled',
+      reason: 'existing_enrollment',
+    }
+  const call = receipt
+    ? verifyCall({ ...candidate, channel: 'call' }, local, receipt)
+    : null
+  if (call?.decision === 'verifiedCall') return call
+  if (sourceIds.some(isEligibleWebSource)) {
+    return verifyWeb(context, { ...candidate, channel: 'web' }, local)
+  }
+  if (call) return call
+  if (local.cached || local.notice !== 'none') return candidate
+  return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
+}
+
+export function verifiedReceipts(scope: Scope, receipts: Receipt[]) {
+  const proof = new Map(receipts.map((r) => [r.leadId, r]))
+  if (
+    proof.size !== receipts.length ||
+    new Set(receipts.map((r) => r.eventId)).size !== receipts.length ||
+    receipts.some((r) => r.accountId !== scope.accountId)
+  )
+    throw new HistoricalLeadError('receipt_conflict')
+  return proof
+}
+
+export async function historicalCandidates(
+  context: RunContext,
+  proof: Map<number, Receipt>,
+) {
+  const { signal } = context
+  const ids = await enumerateHistoricalLeads(context)
+  const candidates: Candidate[] = []
+  for (const id of [...ids].sort((a, b) => a - b)) {
+    signal.throwIfAborted()
+    const decision = await classifyHistoricalLead(context, id, proof.get(id))
+    if (decision) candidates.push(decision)
+  }
+  return { sourceCount: ids.size, candidates }
+}

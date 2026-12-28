@@ -1,0 +1,67 @@
+# Historical web lead backfill
+
+Preview one rep’s missing web leads created **September 1 through December 28, 2026, inclusive (UTC)**. The end is fixed at December 29, 00:00 UTC, even if you run the command later. Only leads present in the approved preview can enroll. Existing web and call enrollments stay untouched. No historical notifications are sent.
+
+## Preview without making changes
+
+Verify the target database, current Nutshell assignee and integration access first. Use the application’s PostgreSQL connection, `NUTSHELL_INTEGRATION_EMAIL`, `NUTSHELL_API_KEY`, `NUTSHELL_CAPTURE_ACCOUNT_ID` and `HISTORICAL_LEADS_ENVIRONMENT`. Keep files outside the checkout in a private directory (0700), with file permissions 0600. Use the same scope directory for the account so previews respect any `.cooldown` deadline.
+
+Set `$SCOPE` to the path of a JSON file with `environment`, `accountId`, `operator` and `assigneeId` (`Users:` plus the current CRM user ID). Set `$MANIFEST` to a new private file path. If Nutshell omits its total, supply `expectedSourceCount` in the scope from an independent count of the same creation filter before rep selection. The command refuses incomplete results and windows above 10,000 records.
+
+```sh
+pnpm leads:historical --scope "$SCOPE" --manifest "$MANIFEST"
+```
+
+Review `selectedLeadIds`, reasons and existing controls privately. The default selects only verified web leads. `channels.call.alreadyEnrolled` counts existing calls. `channels.call.held` flags possible gaps, not proof that a call is missing. If there are no verified gaps, skip the next step.
+
+**Only for missing calls:** repeat the preview with a new manifest and `--receipts "$RECEIPTS"`. Pin the reviewed file’s SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. Each item in its JSON array needs `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Only independent proof matching a cached lead and its original creation time qualifies. Verified calls take precedence for duplicate IDs. A conflicting receipt cannot authorize a call or prevent independent web verification. The list puts web leads first.
+
+## Approve once
+
+Deploy migration `0033_historical_lead_runs` and the protected Vercel Cron route first. Verify `CRON_SECRET`, the production Cloud SQL connection, the Nutshell settings and `HISTORICAL_LEADS_ENVIRONMENT=production` in Vercel. Stop any old systemd timer and reconcile previous runs before switching. Deployment does not approve enrollment.
+
+Within 24 hours of preview, after explicit approval for that exact target and digest, run this once. Include the same `--receipts` argument if used. Never pipe preview output into approval.
+
+```sh
+pnpm leads:historical --scope "$SCOPE" --manifest "$MANIFEST" --approve "$APPROVED_DIGEST"
+```
+
+Approval stores the frozen list in Cloud SQL and returns a `runId`. Vercel Cron checks for approved work at **05:30 UTC daily**, before tracking at 05:45 and email capture at 05:55. No host or files are needed after approval. Each UTC day allows one batch of up to 25 unfinished leads per account. Held leads use a slot. Missed days do not create catch-up batches. Enrollment ends when the list is exhausted, after 30 reservations, or 30 days after approval, whichever comes first (750 leads maximum).
+
+## Check progress
+
+```sh
+pnpm leads:historical --report "$RUN_ID"
+```
+
+This reads the saved run and retained evidence without calling Nutshell or starting work. Check `schedule`, `reservedDays`, `newlyEnrolled`, `unfinished`, `held` and `lastFailure`. Keep the output private. To stop early, have an authorized operator set `status` to `paused` for the exact scheduled `run_id` in `historical_lead_runs`. Existing jobs stay queued. Investigate paused runs before a fresh preview and approval. Never reset or delete progress to retry.
+
+## Enrollment safeguards
+
+Preview and approval reject a database containing evidence for another Nutshell account, even on unrelated leads. An empty evidence table cannot establish the database identity, so verify the connection independently. Cron repeats the account check inside each enrollment transaction.
+
+Cron checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A change to any CRM source ID holds a web candidate, including a disagreement between the RPC and REST responses about a nonqualifying source. The enrollment transaction rechecks local notice evidence after the CRM requests finish. Adding, changing or removing a cached creation time holds a call candidate. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
+
+Preview and cron stop if the same initial assignment event identifies two different leads. Investigate the conflicting histories before retrying.
+
+Inspect `audit.results` and `audit.failures` in the restricted database record for per-lead reasons and failed attempts. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.
+
+A 429 or 503 during a historical request pauses historical work until `retryAt`, honoring `Retry-After` with a one-minute minimum. Preview writes only private files, so a preview throttle pauses other operator commands but cannot signal remote workers. Cron and both workers share a deadline in the database's `rate_limit_buckets`. A live worker's 429 or 503 with an explicit retry deadline also pauses historical work. A live 429 without a deadline pauses it for one minute, as does a historical worker identity mismatch.
+
+Both workers check this deadline and the discovery cooldown before claiming more historical work. The email worker also pauses historical work in the current batch if saving the deadline fails. Fresh webhook requests keep their live priority even for backfilled leads. Once the initial scan finishes, ordinary scheduled scans and their checkpoints follow the live retry policy. A throttled live download records a gap and allows capture of the remaining messages.
+
+## Reconcile before expanding
+
+The cron queues work. Allow the existing workers to process it on their normal schedule. Live outcome jobs and webhook email requests take priority. Do not run a global cron to accelerate a pilot. A pending job is not a tracked lead, and a completed scan does not imply that every attachment was captured.
+
+`scanned` counts leads with a completed scan even if a later refresh fails. The refresh failure counts toward `captureGaps` without putting the initial scan back into `pending`.
+
+`discoveredMessages` counts distinct email IDs in capture manifests and pending scan checkpoints, including uncertain associations and failed listings. `messages` counts distinct emails with a retained version. A file linked to the wrong parent email pauses historical work and leaves the captured email body intact.
+
+`sourceVersions` sums `emailVersions`, captured `attachmentVersions` and `noteVersions` retained for the cohort, including disputed originals. `capturedBodies` counts retained body versions. `verifiedBodies` counts only the currently attributed version of each undisputed message. `attachments` counts distinct captured lead, email and file ID combinations on undisputed messages. Two revisions of one PDF count as one attachment and two attachment versions. `unsupportedFiles` counts distinct unsupported occurrences separately. Conflicting claims elsewhere in the account can increase `disputed` and reduce verified counts without removing retained originals. `captureGaps` counts affected lead-message pairs once plus scan errors. An unfinished run counts as a gap even if its email item says completed. Earlier finalized evidence remains visible.
+
+Compare the restricted results to the approved manifest and the controls. Check `scripts/lead-trace-completeness.sql` for incomplete scans and gaps, and `scripts/lead-insights.sql` for original creation times, baseline dates and conversions. These reports cover the whole window, so isolate the approved IDs privately before attributing changes to a run. A first observation already showing Won and Complete is a baseline. A late observation cannot establish an earlier transition. Missing evidence does not establish no contact or a loss.
+
+Stop on an unexpected write, identity conflict, incomplete enumeration or throttling. Preserve committed work and valid evidence. Investigate any change to notifications, controls or unrelated leads against concurrent live activity. Correct mistaken enrollment only through a separate reviewed operation. Never delete history to undo a batch.
+
+Before expanding, reconcile every approved lead to one result. Require a retained baseline and a completed scan for each new enrollment or document the specific exception. Review disputed associations, unsupported files and missing bodies separately. Require no unexplained failures, duplicates, notice changes or out-of-scope writes, and verify unchanged replay adds nothing. Obtain separate approval to expand, then a fresh preview and approval per rep and batch. Revisit held web leads only with verifiable first-assignment evidence and a newly approved scope.
