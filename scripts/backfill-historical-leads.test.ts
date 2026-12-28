@@ -209,6 +209,75 @@ beforeEach(async () => {
   syntheticCrm([1, 2, 3, 4])
 })
 
+test('one web preview freezes September 1 through December 28 UTC without batch settings or a file audit', async () => {
+  writeScope({ start: undefined, end: undefined, limit: undefined })
+  vi.stubEnv('HISTORICAL_LEADS_STATE_DIR', undefined)
+  const times = [
+    '2026-08-31T23:59:59Z',
+    '2026-09-01T00:00:00Z',
+    '2026-12-28T23:59:59Z',
+    '2026-12-29T00:00:00Z',
+  ]
+  syntheticCrm([10, 11, 12, 13])
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input)
+    const response = await provider(input, init)
+    const data = await response.json()
+    if (url.pathname === '/rest/leads')
+      expect(url.searchParams.get('filter[createdTime]')).toBe(
+        '2026-09-01T00:00:00Z TO 2026-12-29T00:00:00Z',
+      )
+    else if (data.result) data.result.createdTime = times[data.result.id - 10]
+    else {
+      const id = parseInt(
+        url.searchParams.get('entity_id') ?? url.pathname.split('/').at(-1)!,
+      )
+      const timestamp = Date.parse(times[id - 10]) / 1000
+      if (data.events)
+        for (const event of data.events) event.createdTime = timestamp
+      else data.leads[0].createdTime.timestamp = timestamp
+    }
+    return Response.json(data)
+  })
+  const { digest, runId } = await backfillHistoricalLeads(args)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    11, 12,
+  ])
+  await expect(files.stat(`${manifest}.audit`)).rejects.toMatchObject({
+    code: 'ENOENT',
+  })
+  await backfillHistoricalLeads([...args, '--approve', digest])
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  await cron()
+  expect(
+    (await backfillHistoricalLeads(['--report', runId])).enrolledLeadIds,
+  ).toEqual([11, 12])
+})
+
+test('web preview distinguishes existing calls from unproven cached leads without enrolling either', async () => {
+  writeScope({ start: undefined, end: undefined, limit: undefined })
+  syntheticCrm([1, 2, 5])
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (2,null),(5,'2026-09-01')`,
+  )
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (!input.endsWith('/json')) return response
+    const data = await response.json()
+    if (data.result.id !== 1) data.result.sources = []
+    return Response.json(data)
+  })
+  const { report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({
+    selected: 1,
+    verifiedWeb: 1,
+    verifiedCall: 0,
+    channels: { call: { alreadyEnrolled: 1, held: 1 } },
+  })
+})
+
 function approvedArgs(digest: string, options = args) {
   return [...options, '--apply', '--approve', digest]
 }
