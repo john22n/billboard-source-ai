@@ -17,25 +17,17 @@ import { NutshellHttpError, nutshellRequest } from '../lib/nutshell'
 const id = z.int().positive().max(2147483647)
 const label = z.string().regex(/^[a-zA-Z0-9._@:-]{1,100}$/)
 const sourceCountSchema = z.int().nonnegative().max(10000)
-export const scopeSchema = z
-  .strictObject({
-    environment: label,
-    accountId: label,
-    assigneeId: z.string().regex(/^Users:[1-9]\d{0,9}$/),
-    operator: label,
-    start: z.iso.datetime(),
-    end: z.iso.datetime(),
-    limit: z.int().min(1).max(25),
-    daily: z.literal(true).optional(),
-    expectedSourceCount: sourceCountSchema.optional(),
-    inventory: z.enum(['withCreator', 'withoutCreator']).optional(),
-  })
-  .refine(
-    (s) =>
-      (!s.daily || (s.limit === 25 && !s.inventory)) &&
-      Date.parse(s.start) < Date.parse(s.end) &&
-      Date.parse(s.end) <= Date.now(),
-  )
+const start = '2026-09-01T00:00:00Z'
+const end = '2026-12-29T00:00:00Z'
+export const scopeSchema = z.strictObject({
+  environment: label,
+  accountId: label,
+  assigneeId: z.string().regex(/^Users:[1-9]\d{0,9}$/),
+  operator: label,
+  start: z.literal(start).default(start),
+  end: z.literal(end).default(end),
+  expectedSourceCount: sourceCountSchema.optional(),
+})
 type Scope = z.infer<typeof scopeSchema>
 export type RunContext = {
   db: PoolClient
@@ -80,7 +72,6 @@ type LeadEvidence = {
     | 'creation_receipt'
     | 'creation_unverified'
     | 'existing_enrollment'
-    | 'inventory_only'
     | 'unsupported_source'
   notice: 'active' | 'cleared' | 'expired' | 'none'
   sourceIds: number[]
@@ -112,7 +103,6 @@ export class HistoricalLeadError extends Error {
   constructor(
     readonly reason:
       | 'api_cooldown'
-      | 'inventory_count_mismatch'
       | 'receipt_conflict'
       | 'database_account_mismatch'
       | 'incomplete_enumeration'
@@ -146,24 +136,6 @@ function credentials() {
     apiKey,
     encoded: Buffer.from(`${email}:${apiKey}`).toString('base64'),
   }
-}
-
-async function cachedInventory(db: PoolClient, scope: Scope) {
-  const ids = new Set<number>()
-  const cached = await db.query(
-    `SELECT nutshell_lead_id FROM nutshell_leads
-      WHERE nutshell_created_at >= $1::timestamptz AT TIME ZONE 'UTC' AND nutshell_created_at < $2::timestamptz AT TIME ZONE 'UTC'
-      AND (created_by_user_id IS NOT NULL) = $3 LIMIT 10001`,
-    [scope.start, scope.end, scope.inventory === 'withCreator'],
-  )
-  sourceCountSchema.parse(cached.rowCount)
-  for (const row of cached.rows) ids.add(id.parse(row.nutshell_lead_id))
-  if (
-    scope.expectedSourceCount !== undefined &&
-    ids.size !== scope.expectedSourceCount
-  )
-    throw new HistoricalLeadError('inventory_count_mismatch')
-  return ids
 }
 
 async function sourcePage({ db, scope, signal }: RunContext, page: number) {
@@ -414,7 +386,6 @@ export async function classifyHistoricalLead(
   if (!lead) return null
   const { created, sourceIds } = lead
   const local = await readLocal(context.db, leadId, created.toISOString())
-  const inventory = context.scope.inventory
   const candidate: Unverified = {
     leadId,
     createdAt: created.toISOString(),
@@ -422,7 +393,7 @@ export async function classifyHistoricalLead(
     notice: local.notice,
     channel: local.cached ? 'call' : 'other',
     decision: 'held',
-    reason: inventory ? 'inventory_only' : 'creation_unverified',
+    reason: 'creation_unverified',
   }
   if (local.channel)
     return {
@@ -431,15 +402,15 @@ export async function classifyHistoricalLead(
       decision: 'alreadyEnrolled',
       reason: 'existing_enrollment',
     }
-  if (receipt) {
-    candidate.channel = 'call'
-    return inventory ? candidate : verifyCall(candidate, local, receipt)
-  }
+  const call = receipt
+    ? verifyCall({ ...candidate, channel: 'call' }, local, receipt)
+    : null
+  if (call?.decision === 'verifiedCall') return call
   if (sourceIds.some(isEligibleWebSource)) {
-    candidate.channel = 'web'
-    return inventory ? candidate : verifyWeb(context, candidate, local)
+    return verifyWeb(context, { ...candidate, channel: 'web' }, local)
   }
-  if (inventory || local.cached || local.notice !== 'none') return candidate
+  if (call) return call
+  if (local.cached || local.notice !== 'none') return candidate
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
 
@@ -458,11 +429,8 @@ export async function historicalCandidates(
   context: RunContext,
   proof: Map<number, Receipt>,
 ) {
-  const { db, scope, signal } = context
-  const ids = scope.inventory
-    ? await cachedInventory(db, scope)
-    : await enumerateHistoricalLeads(context)
-  if (scope.inventory) await sourcePage(context, 0)
+  const { signal } = context
+  const ids = await enumerateHistoricalLeads(context)
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {
     signal.throwIfAborted()

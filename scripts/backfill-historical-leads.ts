@@ -6,8 +6,8 @@ import { isDeepStrictEqual, parseArgs } from 'node:util'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { closeDb, getPgPool } from '../db'
-import { pauseHistoricalJobs } from '../lib/lead-tracking-jobs'
 import { NutshellHttpError } from '../lib/nutshell'
+import { approvedBatch } from './historical-lead-schedule'
 import {
   historicalCandidates,
   HistoricalLeadError,
@@ -15,21 +15,17 @@ import {
   scopeSchema,
   verifiedReceipts,
   type Candidate,
-  type RunContext,
 } from './historical-lead-candidates'
 import { retainedEvidence } from './historical-lead-evidence'
 import {
   checkDatabaseAccount,
   checkTarget,
-  coolingDown,
+  approvedManifest,
   digestOf,
   lockAccount,
-  requireFreshPreview,
-  runBatch,
-  selected,
   selectedLeadIds,
-  type Manifest,
   type Audit,
+  type Manifest,
   type Result,
 } from './historical-lead-batch'
 
@@ -39,12 +35,6 @@ async function restrictedFile(path: string) {
   if (!stat.isFile() || stat.mode & 0o077)
     throw new Error('restricted_file_required')
   return readFile(path, 'utf8')
-}
-
-async function readScope(file: string, apply: boolean) {
-  const scope = scopeSchema.parse(JSON.parse(await restrictedFile(file)))
-  checkTarget(scope, apply)
-  return scope
 }
 
 async function readReceipts(file?: string) {
@@ -69,111 +59,54 @@ async function requirePrivateDirectory(directory: string, checkout: string) {
     throw new Error('restricted_directory_required')
 }
 
-function commandArgs(args: string[]) {
+async function options(args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
       scope: { type: 'string' },
       manifest: { type: 'string' },
       receipts: { type: 'string' },
-      apply: { type: 'boolean' },
-      schedule: { type: 'boolean' },
       approve: { type: 'string' },
+      report: { type: 'string' },
     },
   })
-  if (
-    !values.scope ||
-    !values.manifest ||
-    (values.apply && values.schedule) ||
-    Boolean(values.apply || values.schedule) !== (values.approve !== undefined)
-  )
-    throw new Error('invalid_options')
-  return { ...values, scope: values.scope, manifest: values.manifest }
-}
-
-async function options(args: string[]) {
-  const values = commandArgs(args)
-  const path = resolve(values.manifest)
-  const state = resolve(
-    z.string().min(1).parse(process.env.HISTORICAL_LEADS_STATE_DIR),
-  )
+  if (values.report !== undefined) {
+    if (Object.keys(values).length !== 1) throw new Error('invalid_options')
+    return { report: z.uuid().parse(values.report) }
+  }
+  if (!values.scope || !values.manifest) throw new Error('invalid_options')
   const checkout = await realpath(
     fileURLToPath(new URL('../', import.meta.url)),
   )
-  const directories = new Set([
-    dirname(path),
-    state,
-    dirname(resolve(values.scope)),
-  ])
-  if (values.receipts) directories.add(dirname(resolve(values.receipts)))
-  for (const directory of directories)
-    await requirePrivateDirectory(directory, checkout)
-  const scope = await readScope(resolve(values.scope), Boolean(values.apply))
-  if (scope.daily ? values.apply : values.schedule)
-    throw new Error('invalid_scope')
-  const { receipts, receiptsDigest, receiptText } = await readReceipts(
+  for (const file of [values.scope, values.manifest, values.receipts]) {
+    if (file) await requirePrivateDirectory(dirname(resolve(file)), checkout)
+  }
+  const scope = scopeSchema.parse(
+    JSON.parse(await restrictedFile(resolve(values.scope))),
+  )
+  checkTarget(scope)
+  const { receipts, receiptText, receiptsDigest } = await readReceipts(
     values.receipts && resolve(values.receipts),
   )
-  const accountPath = resolve(state, digestOf(scope.accountId))
   return {
-    path,
-    receiptText,
-    cooldownPath: `${accountPath}.cooldown`,
-    schedule: values.schedule,
-    preview: !values.apply && !values.schedule,
     scope,
-    receipts: verifiedReceipts(scope, receipts),
-    receiptsDigest,
+    path: resolve(values.manifest),
     approval: values.approve,
-  }
-}
-
-type Options = Awaited<ReturnType<typeof options>>
-type CommandContext = RunContext & Options
-async function preview(context: CommandContext) {
-  const { db, scope, receipts, receiptsDigest, path } = context
-  await checkDatabaseAccount(db, scope.accountId)
-  const decisions = await historicalCandidates(context, receipts)
-  const manifest: Manifest = {
-    scope,
-    runId: randomUUID(),
-    previewedAt: new Date().toISOString(),
+    receiptText,
     receiptsDigest,
-    selectedLeadIds: selectedLeadIds({
-      scope,
-      candidates: decisions.candidates,
-    }),
-    ...decisions,
+    receipts: verifiedReceipts(scope, receipts),
+    cooldownPath: resolve(
+      dirname(resolve(values.scope)),
+      `${digestOf(scope.accountId)}.cooldown`,
+    ),
   }
-  const text = JSON.stringify(manifest)
-  const digest = digestOf(text)
-  await writeFile(path, text, privateWrite)
-  await writeFile(
-    `${path}.audit`,
-    JSON.stringify({
-      runId: manifest.runId,
-      operator: scope.operator,
-      approval: null,
-      approvedAt: null,
-      failures: [],
-      results: [],
-    }),
-    privateWrite,
-  )
-  return { manifest, digest, results: [] as Result[], schedule: undefined }
 }
 
-async function replacePrivateFile(path: string, value: object | string) {
-  const temp = `${path}.${randomUUID()}`
-  await writeFile(temp, JSON.stringify(value), privateWrite)
-  await rename(temp, path)
-}
+type Options = Extract<Awaited<ReturnType<typeof options>>, { path: string }>
 
-async function reserveAccount(db: PoolClient, opts: Options) {
-  if (!(await lockAccount(db, opts.scope.accountId)))
-    throw new Error('run_busy')
+async function checkPreviewCooldown(path: string) {
   try {
-    const retryAt = JSON.parse(await restrictedFile(opts.cooldownPath))
+    const retryAt = JSON.parse(await restrictedFile(path))
     const deadline = Date.parse(retryAt)
     if (!Number.isFinite(deadline) || deadline > Date.now())
       throw new HistoricalLeadError('api_cooldown')
@@ -183,86 +116,100 @@ async function reserveAccount(db: PoolClient, opts: Options) {
   }
 }
 
-async function saveCooldown(db: PoolClient, opts: Options, error: unknown) {
-  if (!(error instanceof NutshellHttpError && error.retryAt)) return
-  try {
-    await replacePrivateFile(opts.cooldownPath, error.retryAt)
-  } finally {
-    if (!opts.preview) await pauseHistoricalJobs(db, error.retryAt)
-  }
-}
-
-async function approvedManifest(opts: Options) {
-  const text = await restrictedFile(opts.path)
-  const digest = digestOf(text)
-  const manifest: Manifest = JSON.parse(text)
-  if (
-    digest !== opts.approval ||
-    !isDeepStrictEqual(opts.scope, manifest.scope) ||
-    !isDeepStrictEqual(manifest.selectedLeadIds, selectedLeadIds(manifest)) ||
-    opts.receiptsDigest !== manifest.receiptsDigest
-  )
+async function approve(
+  db: PoolClient,
+  opts: Options,
+  approval: string,
+  signal: AbortSignal,
+) {
+  const { scope, path, receiptsDigest } = opts
+  const text = await restrictedFile(path)
+  const manifest = approvedManifest(text, approval, receiptsDigest)
+  if (!isDeepStrictEqual(scope, manifest.scope))
     throw new Error('approval_mismatch')
-  z.uuid().parse(manifest.runId)
-  return { manifest, digest, text }
-}
-
-async function approvedRun(opts: Options) {
-  const { manifest, digest, text } = await approvedManifest(opts)
-  const { runId, scope } = manifest
-  const path = `${opts.path}.audit`
-  const audit: Audit = JSON.parse(await restrictedFile(path))
-  if (
-    audit.runId !== runId ||
-    audit.operator !== scope.operator ||
-    ![null, digest].includes(audit.approval)
-  )
-    throw new Error('audit_mismatch')
-  audit.failures ??= []
-  if (coolingDown(audit)) throw new HistoricalLeadError('api_cooldown')
-  return { audit, manifest, path, digest, text }
-}
-
-async function apply(context: CommandContext) {
-  const run = await approvedRun(context)
-  const { manifest, digest, audit, path, text } = run
-  const { db, scope } = context
-  if (context.schedule) {
-    if (
-      audit.approval !== null ||
-      audit.results.length ||
-      audit.failures.length
-    )
-      throw new Error('already_approved')
-    requireFreshPreview(manifest)
-    await checkDatabaseAccount(db, scope.accountId)
-    const schedule = manifest.selectedLeadIds.length ? 'scheduled' : 'completed'
-    const approvedAt = new Date(Date.now()).toISOString()
-    await db.query(
-      `INSERT INTO historical_lead_runs(run_id,account_id,environment,approved_at,status,manifest,receipts,audit)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [
-        manifest.runId,
-        scope.accountId,
-        scope.environment,
-        approvedAt,
-        schedule,
-        text,
-        context.receiptText,
-        { ...audit, approval: digest, approvedAt, days: [] },
-      ],
-    )
-    return { manifest, digest, results: audit.results, schedule }
+  const age = Date.now() - Date.parse(manifest.previewedAt)
+  if (!Number.isFinite(age) || age < 0 || age > 86400000)
+    throw new HistoricalLeadError('approval_expired')
+  const schedule = manifest.selectedLeadIds.length ? 'scheduled' : 'completed'
+  const approvedAt = new Date(Date.now()).toISOString()
+  const audit: Audit = {
+    runId: manifest.runId,
+    operator: scope.operator,
+    approval,
+    approvedAt,
+    days: [],
+    failures: [],
+    results: [],
   }
-  await runBatch(
-    {
-      ...context,
-      save: (value) => replacePrivateFile(path, value),
-      saveCooldown: (error) => saveCooldown(db, context, error),
-    },
-    run,
+  signal.throwIfAborted()
+  await db.query(
+    `INSERT INTO historical_lead_runs(run_id,account_id,environment,approved_at,status,manifest,receipts,audit)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      manifest.runId,
+      scope.accountId,
+      scope.environment,
+      approvedAt,
+      schedule,
+      text,
+      opts.receiptText,
+      audit,
+    ],
   )
-  return { manifest, digest, results: audit.results, schedule: undefined }
+  return { manifest, digest: approval, schedule, audit }
+}
+
+async function prepare(db: PoolClient, opts: Options, signal: AbortSignal) {
+  const { scope, path, approval, receiptsDigest, cooldownPath } = opts
+  if (!(await lockAccount(db, scope.accountId))) throw new Error('run_busy')
+  await checkDatabaseAccount(db, scope.accountId)
+  await checkPreviewCooldown(cooldownPath)
+  if (approval !== undefined) return approve(db, opts, approval, signal)
+  try {
+    const decisions = await historicalCandidates(
+      { db, scope, signal, assignmentOwners: new Map() },
+      opts.receipts,
+    )
+    const manifest: Manifest = {
+      scope,
+      runId: randomUUID(),
+      previewedAt: new Date().toISOString(),
+      receiptsDigest,
+      selectedLeadIds: selectedLeadIds(decisions.candidates),
+      ...decisions,
+    }
+    const text = JSON.stringify(manifest)
+    await writeFile(path, text, privateWrite)
+    return {
+      manifest,
+      digest: digestOf(text),
+      schedule: undefined,
+      audit: undefined,
+    }
+  } catch (error) {
+    if (error instanceof NutshellHttpError && error.retryAt) {
+      const temp = `${cooldownPath}.${randomUUID()}`
+      await writeFile(temp, JSON.stringify(error.retryAt), privateWrite)
+      await rename(temp, cooldownPath)
+    }
+    throw error
+  }
+}
+
+async function progress(db: PoolClient, runId: string) {
+  const { rows } = await db.query(
+    'SELECT run_id,approved_at,status,manifest,receipts,audit FROM historical_lead_runs WHERE run_id=$1',
+    [runId],
+  )
+  if (!rows.length) throw new Error('unknown_run')
+  const { manifest, audit } = approvedBatch(rows[0])
+  await checkDatabaseAccount(db, manifest.scope.accountId)
+  return {
+    manifest,
+    digest: audit.approval,
+    audit,
+    schedule: rows[0].status as string,
+  }
 }
 
 function counts(candidates: Candidate[], latest: Map<number, Result>) {
@@ -296,26 +243,37 @@ export async function backfillHistoricalLeads(
   const opts = await options(args)
   const db = await (await getPgPool()).connect()
   try {
-    await reserveAccount(db, opts)
-    const { manifest, digest, results, schedule } = await (
-      opts.preview ? preview : apply
-    )({ ...opts, db, signal, assignmentOwners: new Map() })
-    const { runId, candidates, sourceCount } = manifest
-    const latest = new Map(results.map((result) => [result.leadId, result]))
-    const batch = selected(manifest)
-    const enrolledLeadIds = batch
-      .filter(({ leadId }) => latest.get(leadId)?.status === 'enrolled')
-      .map(({ leadId }) => leadId)
+    const { manifest, digest, audit, schedule } =
+      opts.report !== undefined
+        ? await progress(db, opts.report)
+        : await prepare(db, opts, signal)
+    const {
+      runId,
+      candidates,
+      sourceCount,
+      scope,
+      selectedLeadIds: batch,
+    } = manifest
+    const latest = new Map(
+      audit?.results.map((result) => [result.leadId, result]),
+    )
+    const enrolledLeadIds = batch.filter(
+      (leadId) => latest.get(leadId)?.status === 'enrolled',
+    )
     const retained = await retainedEvidence(
       db,
-      opts.scope.accountId,
+      scope.accountId,
       enrolledLeadIds,
     )
     const controls = candidates
       .filter(({ decision }) => decision === 'alreadyEnrolled')
       .map(({ leadId }) => leadId)
     const report = {
-      ...(schedule ? { schedule } : {}),
+      start: scope.start,
+      endExclusive: scope.end,
+      schedule,
+      reservedDays: audit?.days.length,
+      lastFailure: audit?.failures.at(-1)?.reason,
       sourceCount,
       previewed: candidates.length,
       selected: batch.length,
@@ -329,23 +287,16 @@ export async function backfillHistoricalLeads(
           ),
         ]),
       ),
-      controls: await retainedEvidence(db, opts.scope.accountId, controls),
+      controls: await retainedEvidence(db, scope.accountId, controls),
       ...retained,
-      unfinished: batch.filter(({ leadId }) => {
+      unfinished: batch.filter((leadId) => {
         const status = latest.get(leadId)?.status
         return status === undefined || status === 'failed'
       }).length,
     }
     return { runId, digest, enrolledLeadIds, report }
-  } catch (error) {
-    if (opts.preview) await saveCooldown(db, opts, error)
-    throw error
   } finally {
-    try {
-      await db.query('SELECT pg_advisory_unlock_all()')
-    } finally {
-      db.release(true)
-    }
+    db.release(true)
   }
 }
 
@@ -357,8 +308,8 @@ if (
   process.once('SIGINT', () => controller.abort())
   process.once('SIGTERM', () => controller.abort())
   backfillHistoricalLeads(process.argv.slice(2), controller.signal)
-    .then(({ report, digest }) => {
-      console.log(JSON.stringify({ digest, report }))
+    .then(({ runId, report, digest }) => {
+      console.log(JSON.stringify({ runId, digest, report }))
       if (controller.signal.aborted || report.failed) process.exitCode = 1
     })
     .finally(closeDb)

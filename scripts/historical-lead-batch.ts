@@ -3,7 +3,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { DatabaseError, type PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
-import { historicalJobPrefix } from '../lib/lead-tracking-jobs'
+import {
+  historicalJobPrefix,
+  pauseHistoricalJobs,
+} from '../lib/lead-tracking-jobs'
 import { NutshellHttpError } from '../lib/nutshell'
 import {
   checkCooldown,
@@ -41,9 +44,9 @@ export type Result = {
 export type Audit = {
   runId: string
   operator: string
-  approval: string | null
-  approvedAt: string | null
-  days?: string[]
+  approval: string
+  approvedAt: string
+  days: string[]
   failures: {
     leadId?: number
     at: string
@@ -52,32 +55,22 @@ export type Audit = {
   }[]
   results: Result[]
 }
-type ApprovedRun = { manifest: Manifest; audit: Audit; digest: string }
+type ApprovedRun = { manifest: Manifest; audit: Audit }
 type CommandContext = RunContext & {
   receipts: ReturnType<typeof verifiedReceipts>
-  deadline?: number
+  deadline: number
   save: (audit: Audit, status?: 'paused' | 'expired') => Promise<void>
-  saveCooldown: (error: unknown) => Promise<void>
 }
 
 export const digestOf = (value: string) =>
   createHash('sha256').update(value).digest('hex')
 
-export function coolingDown(audit: Audit) {
-  const retryAt = audit.failures.at(-1)?.retryAt
-  return retryAt && Date.parse(retryAt) > Date.now()
-}
-
-export function checkTarget(
-  scope: Pick<Scope, 'environment' | 'accountId' | 'inventory'>,
-  apply: boolean,
-) {
+export function checkTarget(scope: Pick<Scope, 'environment' | 'accountId'>) {
   const target = process.env.VERCEL_TARGET_ENV ?? process.env.VERCEL_ENV
   if (
     scope.environment !== process.env.HISTORICAL_LEADS_ENVIRONMENT ||
     (target && target !== scope.environment) ||
-    scope.accountId !== serverConfig.emailCapture.accountId ||
-    (scope.inventory && apply)
+    scope.accountId !== serverConfig.emailCapture.accountId
   )
     throw new Error('invalid_scope')
 }
@@ -90,20 +83,37 @@ export async function lockAccount(db: PoolClient, accountId: string) {
   return locked.rows[0].locked as boolean
 }
 
-export function selected(manifest: Pick<Manifest, 'scope' | 'candidates'>) {
-  return manifest.candidates
-    .filter(
-      (candidate) =>
-        candidate.decision === 'verifiedWeb' ||
-        candidate.decision === 'verifiedCall',
-    )
-    .slice(0, manifest.scope.daily ? undefined : manifest.scope.limit)
+function selected(candidates: Candidate[]) {
+  return [
+    ...candidates.filter((c) => c.decision === 'verifiedWeb'),
+    ...candidates.filter((c) => c.decision === 'verifiedCall'),
+  ]
 }
 
-export function selectedLeadIds(
-  manifest: Pick<Manifest, 'scope' | 'candidates'>,
+export function selectedLeadIds(candidates: Candidate[]) {
+  return selected(candidates).map(({ leadId }) => leadId)
+}
+
+export function approvedManifest(
+  text: string,
+  approval: string,
+  receiptsDigest: string | null,
 ) {
-  return selected(manifest).map(({ leadId }) => leadId)
+  const manifest: Manifest = JSON.parse(text)
+  const scope = scopeSchema.parse(manifest.scope)
+  checkTarget(scope)
+  z.uuid().parse(manifest.runId)
+  if (
+    digestOf(text) !== approval ||
+    manifest.receiptsDigest !== receiptsDigest ||
+    !isDeepStrictEqual(scope, manifest.scope) ||
+    !isDeepStrictEqual(
+      manifest.selectedLeadIds,
+      selectedLeadIds(manifest.candidates),
+    )
+  )
+    throw new Error('approval_mismatch')
+  return manifest
 }
 
 export async function checkDatabaseAccount(db: PoolClient, accountId: string) {
@@ -176,10 +186,9 @@ async function enroll(
       reason: candidate.reason,
       at: new Date().toISOString(),
     }
-    if (manifest.scope.daily)
-      await context.save({ ...audit, results: [...audit.results, result] })
+    await context.save({ ...audit, results: [...audit.results, result] })
     signal.throwIfAborted()
-    requireActiveApproval(context, manifest)
+    requireActiveApproval(context)
     await db.query('COMMIT')
     audit.results.push(result)
     return null
@@ -241,15 +250,8 @@ async function reconcileCandidate(
   return status === 'changed' ? 'held' : 'unfinished'
 }
 
-export function requireFreshPreview(manifest: Manifest) {
-  const age = Date.now() - Date.parse(manifest.previewedAt)
-  if (!Number.isFinite(age) || age < 0 || age > 86400000)
-    throw new HistoricalLeadError('approval_expired')
-}
-
-function requireActiveApproval(context: CommandContext, manifest: Manifest) {
-  if (!manifest.scope.daily) return requireFreshPreview(manifest)
-  if (!context.deadline || Date.now() >= context.deadline)
+function requireActiveApproval(context: CommandContext) {
+  if (Date.now() >= context.deadline)
     throw new HistoricalLeadError('approval_expired')
 }
 
@@ -278,7 +280,8 @@ function changeReason(
   current: Candidate | null | undefined,
 ) {
   if (!current) return 'outside_scope'
-  if (current.decision !== approved.decision) return current.reason
+  if (current.decision !== 'verifiedWeb' && current.decision !== 'verifiedCall')
+    return current.reason
   if (!isDeepStrictEqual(approved, current)) return 'evidence_changed'
   return null
 }
@@ -308,34 +311,34 @@ async function persistFailure(
     retryAt: error instanceof NutshellHttpError ? error.retryAt : undefined,
   }
   audit.failures.push(failure)
-  const defer =
-    failure.retryAt ||
-    failure.reason === 'api_cooldown' ||
-    context.signal.aborted
   const previous = audit.results.findLast((result) => result.leadId === leadId)
   if (leadId !== undefined && (!previous || previous.status === 'failed'))
     audit.results.push({ ...failure, leadId, status: 'failed' })
   try {
-    await context.saveCooldown(error)
+    if (failure.retryAt) {
+      await pauseHistoricalJobs(context.db, failure.retryAt)
+    }
   } finally {
-    await context.save(
-      audit,
-      defer
-        ? undefined
-        : failure.reason === 'approval_expired'
-          ? 'expired'
-          : 'paused',
-    )
+    await context.save(audit, failureStatus(failure, context.signal))
   }
+}
+
+function failureStatus(
+  failure: Audit['failures'][number],
+  signal: AbortSignal,
+) {
+  if (failure.retryAt || failure.reason === 'api_cooldown' || signal.aborted)
+    return
+  return failure.reason === 'approval_expired' ? 'expired' : 'paused'
 }
 
 async function remainingInScope(
   context: CommandContext,
-  { manifest, audit }: ApprovedRun,
+  { audit }: ApprovedRun,
   unfinished: VerifiedCandidate[],
 ) {
   if (!unfinished.length) return []
-  requireActiveApproval(context, manifest)
+  requireActiveApproval(context)
   const ids = await enumerateHistoricalLeads(context)
   const missing = unfinished.filter(({ leadId }) => !ids.has(leadId))
   if (missing.length) {
@@ -348,20 +351,14 @@ async function remainingInScope(
 
 async function preflight(context: CommandContext, run: ApprovedRun) {
   const { db, signal, scope } = context
-  const { manifest, audit, digest } = run
+  const { manifest, audit } = run
   let checkingLeadId: number | undefined
   try {
-    if (audit.approval === null) {
-      requireFreshPreview(manifest)
-      audit.approval = digest
-      audit.approvedAt = new Date().toISOString()
-      await context.save(audit)
-    }
     await checkDatabaseAccount(db, scope.accountId)
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
-    for (const candidate of selected(manifest)) {
-      if (unfinished.length === scope.limit) break
+    for (const candidate of selected(manifest.candidates)) {
+      if (unfinished.length === 25) break
       checkingLeadId = candidate.leadId
       if ((await reconcileCandidate(db, run, candidate)) === 'unfinished')
         unfinished.push(candidate)
@@ -371,7 +368,7 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
     const ready: VerifiedCandidate[] = []
     for (const candidate of await remainingInScope(context, run, unfinished)) {
       signal.throwIfAborted()
-      requireActiveApproval(context, manifest)
+      requireActiveApproval(context)
       checkingLeadId = candidate.leadId
       const reason = await revalidate(context, candidate)
       checkingLeadId = undefined
@@ -399,10 +396,10 @@ export async function runBatch(context: CommandContext, run: ApprovedRun) {
     if (signal.aborted) break
     try {
       const changed = await revalidate(context, candidate)
-      requireActiveApproval(context, manifest)
+      requireActiveApproval(context)
       const reason = changed ?? (await enroll(context, candidate, run))
-      if (reason) recordResult(audit, candidate.leadId, 'changed', reason)
-      else if (manifest.scope.daily) continue
+      if (!reason) continue
+      recordResult(audit, candidate.leadId, 'changed', reason)
     } catch (error) {
       await persistFailure(context, run, error, candidate.leadId)
       break

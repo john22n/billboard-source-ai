@@ -3,23 +3,15 @@ import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { getPgPool } from '../db'
 import { serverConfig } from '../lib/config'
-import { pauseHistoricalJobs } from '../lib/lead-tracking-jobs'
-import { NutshellHttpError } from '../lib/nutshell'
 import {
+  approvedManifest,
   checkTarget,
-  coolingDown,
   digestOf,
   lockAccount,
   runBatch,
-  selectedLeadIds,
   type Audit,
-  type Manifest,
 } from './historical-lead-batch'
-import {
-  receiptSchema,
-  scopeSchema,
-  verifiedReceipts,
-} from './historical-lead-candidates'
+import { receiptSchema, verifiedReceipts } from './historical-lead-candidates'
 
 const dayMs = 86_400_000
 const maxDays = 30
@@ -32,28 +24,22 @@ type Schedule = {
   audit: Audit
 }
 
-function approvedBatch(row: Schedule) {
+export function approvedBatch(row: Schedule) {
   const { audit, receipts } = row
-  const manifest: Manifest = JSON.parse(row.manifest)
-  const scope = scopeSchema.parse(manifest.scope)
-  checkTarget(scope, true)
-  const digest = digestOf(row.manifest)
-  assert(scope.daily)
-  assert.equal(manifest.runId, row.run_id)
-  assert.equal(audit.runId, row.run_id)
-  assert.equal(audit.operator, scope.operator)
-  assert.equal(audit.approval, digest)
-  assert.equal(audit.approvedAt, row.approved_at.toISOString())
-  assert.deepEqual(manifest.selectedLeadIds, selectedLeadIds(manifest))
-  assert.equal(
-    manifest.receiptsDigest,
+  const manifest = approvedManifest(
+    row.manifest,
+    audit.approval,
     receipts === null ? null : digestOf(receipts),
   )
+  assert.equal(manifest.runId, row.run_id)
+  assert.equal(audit.runId, row.run_id)
+  assert.equal(audit.operator, manifest.scope.operator)
+  assert.equal(audit.approvedAt, row.approved_at.toISOString())
   const proof = verifiedReceipts(
-    scope,
+    manifest.scope,
     z.array(receiptSchema).parse(JSON.parse(receipts ?? '[]')),
   )
-  return { manifest, digest, audit, proof }
+  return { manifest, audit, proof }
 }
 
 async function reserve(
@@ -88,7 +74,7 @@ function batchStatus({ audit, manifest }: ReturnType<typeof approvedBatch>) {
   )
   if (manifest.selectedLeadIds.every((id) => finished.has(id)))
     return 'completed'
-  return audit.days?.length === maxDays ? 'expired' : 'scheduled'
+  return audit.days.length === maxDays ? 'expired' : 'scheduled'
 }
 
 async function execute(
@@ -118,7 +104,8 @@ async function execute(
     row.approved_at.getTime() + maxDays * dayMs,
     Date.parse(day) + dayMs,
   )
-  if (coolingDown(run.audit)) return { status }
+  const retryAt = run.audit.failures.at(-1)?.retryAt
+  if (retryAt && Date.parse(retryAt) > Date.now()) return { status }
   await runBatch(
     {
       db,
@@ -128,10 +115,6 @@ async function execute(
       deadline,
       assignmentOwners: new Map(),
       save,
-      async saveCooldown(error) {
-        if (error instanceof NutshellHttpError && error.retryAt)
-          await pauseHistoricalJobs(db, error.retryAt)
-      },
     },
     run,
   )
@@ -143,7 +126,7 @@ export async function processHistoricalLeads() {
   const account = serverConfig.emailCapture.accountId
   const environment = process.env.HISTORICAL_LEADS_ENVIRONMENT
   if (!account || !environment) return { status: 'idle' }
-  checkTarget({ accountId: account, environment }, true)
+  checkTarget({ accountId: account, environment })
   const signal = AbortSignal.timeout(270_000)
   const db = await (await getPgPool()).connect()
   try {
