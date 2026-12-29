@@ -637,6 +637,59 @@ it('continues the surviving speaker and rejects events from stopped and restarte
   expect(call.getSnapshot().turns).toEqual([])
 })
 
+it.each(['agent', 'caller'] as const)(
+  'recovers a dropped %s without restarting the other speaker',
+  async (speaker) => {
+    const call = harness()
+    await call.start({ caller: stream, agent: stream })
+    const lost = speaker === 'agent' ? 1 : 0
+    call.emit(1, completed, 'one', 'Welcome.')
+    call.channels[lost].disconnected()
+    call.emit(0, completed, 'two', 'Pricing?')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(call.channels.map((c) => c.speaker)).toEqual([
+      'caller',
+      'agent',
+      speaker,
+    ])
+    call.emit(2, completed, 'one', 'Akron.')
+    call.emit(1 - lost, completed, 'three', 'Which street?')
+    expect(call.getSnapshot().turns.map((t) => [t.speaker, t.text])).toEqual([
+      ['agent', 'Welcome.'],
+      ...(lost === 1 ? [['caller', 'Pricing?']] : []),
+      [speaker, 'Akron.'],
+      [lost === 1 ? 'caller' : 'agent', 'Which street?'],
+    ])
+    call.channels[2].disconnected()
+    call.stop()
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(call.channels).toHaveLength(3)
+  },
+)
+
+it('follows a replacement Twilio microphone even when the old track stops without an ended event', async () => {
+  const call = harness()
+  const track = { readyState: 'live' }
+  let mic = { getAudioTracks: () => [track] } as unknown as MediaStream
+  await call.start({
+    caller: stream,
+    get agent() {
+      return mic
+    },
+  })
+  call.emit(1, completed, 'start', 'Welcome.')
+  track.readyState = 'ended'
+  mic = stream
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(call.channels[2]?.stream).toBe(mic)
+  call.emit(0, completed, 'a', 'Pricing?')
+  call.emit(2, completed, 'b', 'For how many days?')
+  expect(call.getSnapshot().formatted).toBe(
+    'Sales Rep: Welcome.\nCaller: Pricing?\nSales Rep: For how many days?',
+  )
+  call.stop()
+})
+
 it('cancels an in-flight token fetch on stop', async () => {
   const request = vi.fn(
     (_url: string, { signal }: { signal: AbortSignal }) =>

@@ -161,8 +161,10 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
       await vi.advanceTimersByTimeAsync(ms)
     })
   const channels: ((event: unknown) => void)[] = []
+  let dropRep!: () => void
   const call = createLiveCallTranscription({
-    connect: async ({ receive }) => {
+    connect: async ({ receive, speaker, disconnected }) => {
+      if (speaker === 'agent') dropRep = disconnected
       channels.push(receive)
       return () => undefined
     },
@@ -222,6 +224,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     await advance(300)
     expect(container.textContent).toContain('$2,500 - $9,500')
     complete(1, 'question', 'What is your monthly budget?')
+    act(dropRep)
     act(() =>
       channels[0]({
         type: 'conversation.item.input_audio_transcription.delta',
@@ -234,6 +237,11 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     await render()
     await advance(851)
     expect(mocks.submit).toHaveBeenCalledTimes(1)
+    const submit = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Nutshell',
+    )!
+    await act(async () => submit.click())
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
     complete(0, 'budget', budget)
     await advance(500)
     expect(mocks.submit).toHaveBeenCalledTimes(2)
@@ -245,11 +253,11 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     })
     await advance(2500)
     expect(mocks.submit).toHaveBeenCalledTimes(2)
-    const submit = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Nutshell',
-    )!
     await act(async () => submit.click())
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
+    expect(JSON.parse(fetcher.mock.lastCall?.[1].body).transcript).toContain(
+      '[Incomplete transcript: Sales Rep audio may be missing.]',
+    )
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
       notes: budget,
       transcript: expect.stringContaining(budget),
