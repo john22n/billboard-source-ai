@@ -108,6 +108,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
     receive,
     finish,
     flush: audio.flush,
+    awaitingTranscript: () => deltas.size > 0 || audio.hasAcknowledgedAudio(),
     pending: () => deltas.size > 0 || audio.hasUnfinishedAudio(),
   }
 }

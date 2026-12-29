@@ -219,7 +219,10 @@ export function createLiveCallTranscription({
       capture.abort()
       turns.flush()
       if (signal.aborted || !turns.pending()) return channel.abort()
-      const deadline = setTimeout(() => channel.abort(), 2000)
+      let deadline = setTimeout(() => {
+        if (!turns.awaitingTranscript()) return channel.abort()
+        deadline = setTimeout(() => channel.abort(), 8000)
+      }, 2000)
       signal.addEventListener('abort', () => clearTimeout(deadline), {
         once: true,
       })
