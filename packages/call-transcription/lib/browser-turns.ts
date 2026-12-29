@@ -42,7 +42,7 @@ type TurnUpdate = {
 
 type Options = {
   sample: () => number | undefined
-  commit: (eventId: string) => void
+  commit: (eventId: string, hasSpeech: boolean) => void
   gap: (reason: CaptureGap['reason']) => void
   update: (turn: TurnUpdate) => void
 }

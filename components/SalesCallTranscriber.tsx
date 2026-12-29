@@ -1083,11 +1083,11 @@ function useTranscriptExtraction(
   const resetFinalExtraction = useCallback(() => {
     hasDoneFinalExtractionRef.current = false
   }, [])
-  return { ...extraction, fullTranscript, retry, resetFinalExtraction }
+  return { ...extraction, retry, resetFinalExtraction }
 }
 
 function useNutshellSubmission(
-  fullTranscript: string,
+  { formatted, captureGaps, isCapturing, isDraining }: TranscriptionState,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
@@ -1120,6 +1120,12 @@ function useNutshellSubmission(
   }, [nutshellStatus])
   const submit = useCallback(async () => {
     dismissToasts()
+    if (isCapturing || isDraining) {
+      showErrorToast(
+        'Wait for the call and transcription to finish before submitting to Nutshell.',
+      )
+      return
+    }
     setIsSubmittingNutshell(true)
     setNutshellStatus('idle')
     setNutshellMessage('')
@@ -1127,10 +1133,21 @@ function useNutshellSubmission(
     const formData = getFormData()
     const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
+    const affected = (['agent', 'caller'] as const)
+      .filter((speaker) =>
+        captureGaps?.some(
+          (gap) =>
+            gap.speaker === speaker && gap.reason !== 'telemetry-unavailable',
+        ),
+      )
+      .map((speaker) => (speaker === 'agent' ? 'Sales Rep' : 'Caller'))
+    const transcript = affected.length
+      ? `[Incomplete transcript: ${affected.join(' and ')} audio may be missing.]\n${formatted}`
+      : formatted
     const payload = buildNutshellPayload(
       formData,
       ballpark,
-      fullTranscript,
+      transcript,
       additionalContacts,
     )
     try {
@@ -1171,7 +1188,10 @@ function useNutshellSubmission(
   }, [
     getFormData,
     ballpark,
-    fullTranscript,
+    formatted,
+    captureGaps,
+    isCapturing,
+    isDraining,
     additionalContacts,
     clearAll,
     onSuccess,
@@ -1384,7 +1404,7 @@ export default function SalesCallTranscriber({
     transcription,
   )
   const nutshell = useNutshellSubmission(
-    extraction.fullTranscript,
+    transcription,
     clearAll,
     callSession.markSubmitted,
   )

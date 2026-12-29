@@ -24,7 +24,7 @@ function createSpeechDetector() {
 
 export function trackAudioWindows(
   sample: () => number | undefined,
-  commit: (eventId: string) => void,
+  commit: (eventId: string, hasSpeech: boolean) => void,
   unavailable: () => void,
 ) {
   const pending = new Map<string, AudioWindow>()
@@ -88,9 +88,10 @@ export function trackAudioWindows(
 
   function commitWindow() {
     const eventId = `commit-${++sequence}`
+    const hasSpeech = speechStartedAt !== undefined
     pending.set(eventId, current())
     reset()
-    commit(eventId)
+    commit(eventId, hasSpeech)
   }
 
   function takePending() {
