@@ -958,6 +958,54 @@ test('enrolls once without notifying, preserves first assignment and reports pen
   })
 })
 
+test('only reviewed legacy calls with matching ownership and near-creation evidence enroll at the original CRM time', async () => {
+  const ids = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  syntheticCrm(ids)
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (!input.endsWith('/json')) return response
+    const data = await response.json()
+    const lead = data.result
+    lead.assignee.emails = [
+      lead.id === 14 ? 'other@example.test' : 'rep@example.test',
+    ]
+    lead.sources = [{ id: 111, name: 'Call (GPP2)' }]
+    if (lead.id === 15) lead.sources.push({ id: 112 })
+    if (lead.id === 16) lead.createdTime = '2026-12-04T00:00:00Z'
+    return Response.json(data)
+  })
+  await pool.query(`INSERT INTO "User"(id,email) VALUES ('legacy-rep','rep@example.test');
+    INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
+    SELECT i, CASE WHEN i<>13 THEN 'legacy-rep' END,'rep@example.test',
+      t + CASE i WHEN 12 THEN interval '3.001 seconds' WHEN 17 THEN interval '-1 second' ELSE interval '2 seconds' END,
+      t + CASE i WHEN 18 THEN interval '4 seconds' ELSE interval '3 seconds' END
+    FROM generate_series(10,19) i, LATERAL (SELECT CASE WHEN i=16 THEN timestamp '2026-12-04' ELSE timestamp '2026-09-01' END AS t) times`)
+  writeScope({ legacyCallIds: ids.filter((id) => id !== 11) })
+  const { digest } = await backfillHistoricalLeads(args)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    10, 19,
+  ])
+  await pool.query(
+    `UPDATE nutshell_leads SET assignee_email='changed@example.test' WHERE nutshell_lead_id=19`,
+  )
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    10,
+  ])
+  expect(
+    (
+      await pool.query(
+        `SELECT platform_created_at,nutshell_created_at AT TIME ZONE 'UTC' AS cached FROM nutshell_leads WHERE platform_created_at IS NOT NULL`,
+      )
+    ).rows,
+  ).toEqual([
+    {
+      platform_created_at: new Date(start),
+      cached: new Date('2026-09-01T00:00:02Z'),
+    },
+  ])
+})
+
 async function previewVerifiedCall() {
   await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,nutshell_created_at,platform_created_at) VALUES
     (1,'2026-09-01',null),(2,'2026-09-01',null),(5,'2026-09-01','2026-09-01')`)
