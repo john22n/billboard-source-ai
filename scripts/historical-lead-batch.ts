@@ -128,9 +128,11 @@ function trackingJob(candidate: VerifiedCandidate, runId: string) {
   return {
     key: `${historicalJobPrefix}${runId}:${candidate.leadId}`,
     eventId:
-      candidate.decision === 'verifiedCall'
-        ? candidate.receipt
-        : candidate.assignmentEventId,
+      candidate.decision === 'verifiedWeb'
+        ? candidate.assignmentEventId
+        : candidate.reason === 'legacy_creation'
+          ? `legacy-call:${candidate.leadId}`
+          : candidate.receipt,
   }
 }
 
@@ -158,7 +160,13 @@ async function enroll(
             `UPDATE nutshell_leads SET platform_created_at=$2
       WHERE nutshell_lead_id=$1 AND platform_created_at IS NULL
         AND nutshell_created_at AT TIME ZONE 'UTC' IS NOT DISTINCT FROM $3::timestamptz`,
-            [candidate.leadId, candidate.createdAt, candidate.cachedCreatedAt],
+            [
+              candidate.leadId,
+              candidate.createdAt,
+              candidate.reason === 'legacy_creation'
+                ? candidate.legacy.cachedCreatedAt
+                : candidate.cachedCreatedAt,
+            ],
           )
         : await db.query(
             `INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)

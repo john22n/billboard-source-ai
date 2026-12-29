@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
@@ -27,6 +28,7 @@ export const scopeSchema = z.strictObject({
   start: z.literal(start).default(start),
   end: z.literal(end).default(end),
   expectedSourceCount: sourceCountSchema.optional(),
+  legacyCallIds: z.array(id).min(1).max(25).optional(),
 })
 type Scope = z.infer<typeof scopeSchema>
 export type RunContext = {
@@ -50,8 +52,14 @@ const rpcLead = z.object({
     .string()
     .transform((value) => value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
     .pipe(z.iso.datetime({ offset: true })),
-  assignee: z.object({ entityType: z.enum(['Users', 'Teams']), id }).nullish(),
-  sources: z.array(z.object({ id })),
+  assignee: z
+    .object({
+      entityType: z.enum(['Users', 'Teams']),
+      id,
+      emails: z.array(z.email()).length(1).catch([]),
+    })
+    .nullish(),
+  sources: z.array(z.object({ id, name: z.unknown().optional() })),
 })
 const pageSchema = z.object({
   meta: z.object({
@@ -60,6 +68,13 @@ const pageSchema = z.object({
   }),
   leads: z.array(z.object({ id: z.string() })).max(100),
 })
+
+type LegacyCreation = {
+  creatorId: string
+  ownerEmail: string
+  insertedAt: string
+  cachedCreatedAt: string
+}
 
 type LeadEvidence = {
   leadId: number
@@ -70,6 +85,7 @@ type LeadEvidence = {
     | 'initial_assignment'
     | 'creation_conflict'
     | 'creation_receipt'
+    | 'legacy_creation'
     | 'creation_unverified'
     | 'existing_enrollment'
     | 'unsupported_source'
@@ -93,8 +109,15 @@ export type VerifiedCandidate = LeadEvidence &
     | {
         decision: 'verifiedCall'
         channel: 'call'
+        reason: 'creation_receipt'
         receipt: string
         cachedCreatedAt: string | null
+      }
+    | {
+        decision: 'verifiedCall'
+        channel: 'call'
+        reason: 'legacy_creation'
+        legacy: LegacyCreation
       }
   )
 export type Candidate = Unverified | VerifiedCandidate
@@ -191,6 +214,7 @@ type LocalEvidence = {
   channel: 'web' | 'call' | null
   cached: number | null
   cachedCreationMatches: boolean | null
+  legacy: LegacyCreation | null
   notice: Candidate['notice']
   assignee_id: string | null
   assignment_event_id: string | null
@@ -200,6 +224,15 @@ type LocalEvidence = {
 async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
   const { rows } = await db.query<LocalEvidence>(
     `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' = $4::timestamptz AS "cachedCreationMatches",
+    CASE WHEN lower(u.email)=lower(l.assignee_email)
+      AND l.nutshell_created_at AT TIME ZONE 'UTC' > $4::timestamptz
+      AND l.nutshell_created_at <= l.created_at
+      AND l.created_at AT TIME ZONE 'UTC' <= $4::timestamptz + interval '3 seconds'
+      AND l.created_at < timestamp '2026-12-04'
+      AND NOT EXISTS (SELECT FROM lead_tracking_history WHERE lead_id=requested.id)
+      AND NOT EXISTS (SELECT FROM lead_tracking_inbox WHERE lead_id=requested.id)
+      THEN json_build_object('creatorId',u.id,'ownerEmail',lower(u.email),
+        'insertedAt',l.created_at,'cachedCreatedAt',to_char(l.nutshell_created_at,'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END AS legacy,
     n.assignee_id, n.assignment_event_id, n.lead_created_at,
     CASE WHEN n.id IS NOT NULL THEN CASE WHEN n.cleared_at IS NULL THEN 'active' ELSE 'cleared' END
       WHEN EXISTS (SELECT FROM nutshell_webhook_inbox WHERE lead_id = $2 AND event_id = $3 AND origin='cleanup') THEN 'expired'
@@ -207,6 +240,7 @@ async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
     FROM (VALUES ($1::int)) AS requested(id)
     LEFT JOIN tracking_candidates c ON c.lead_id=requested.id
     LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=requested.id
+    LEFT JOIN "User" u ON u.id=l.created_by_user_id
     LEFT JOIN lead_notifications n ON n.id=$2`,
     [leadId, `${leadId}-leads`, clearedEventId, createdAt],
   )
@@ -246,9 +280,11 @@ export async function checkEnrollmentEvidence(
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
     candidate.decision === 'verifiedCall' &&
-    (!local.cached ||
-      local.cachedCreationMatches !==
-        (candidate.cachedCreatedAt === null ? null : true))
+    (candidate.reason === 'legacy_creation'
+      ? !isDeepStrictEqual(local.legacy, candidate.legacy)
+      : !local.cached ||
+        local.cachedCreationMatches !==
+          (candidate.cachedCreatedAt === null ? null : true))
   )
     return 'evidence_changed' as const
   if (candidate.decision === 'verifiedWeb') {
@@ -352,7 +388,12 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
     created >= new Date(scope.end)
   )
     return null
-  return { created, sourceIds: lead.sources.map((s) => s.id).sort() }
+  return {
+    created,
+    sourceIds: lead.sources.map((s) => s.id).sort(),
+    sources: lead.sources,
+    emails: lead.assignee?.emails,
+  }
 }
 
 function verifyCall(
@@ -410,6 +451,22 @@ export async function classifyHistoricalLead(
     return verifyWeb(context, { ...candidate, channel: 'web' }, local)
   }
   if (call) return call
+  if (
+    context.scope.legacyCallIds?.includes(leadId) &&
+    local.legacy &&
+    local.notice === 'none' &&
+    sourceIds.length === 1 &&
+    sourceIds[0] === 111 &&
+    lead.sources[0].name === 'Call (GPP2)' &&
+    lead.emails?.[0]?.toLowerCase() === local.legacy.ownerEmail
+  )
+    return {
+      ...candidate,
+      decision: 'verifiedCall',
+      channel: 'call',
+      reason: 'legacy_creation',
+      legacy: local.legacy,
+    }
   if (local.cached || local.notice !== 'none') return candidate
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
