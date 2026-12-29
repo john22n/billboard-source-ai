@@ -311,6 +311,24 @@ it('commits the last words on hangup and closes on the final without waiting for
   expect(call.getSnapshot().sourceVersion.records).toHaveLength(1)
 })
 
+it('keeps both speakers when acknowledged and streaming turns finish late after hangup', async () => {
+  const call = harness()
+  await call.start({ caller: stream, agent: stream })
+  call.emit(1, completed, 'hello', 'Welcome.')
+  call.sample(0.1, 160)
+  call.stop()
+  call.emit(0, 'input_audio_buffer.committed', 'question')
+  call.sample(0, 1500)
+  call.emit(1, delta, 'answer', 'For how')
+  call.sample(0, 1500)
+  call.emit(0, completed, 'question', 'What are the rates?')
+  call.emit(1, completed, 'answer', 'For how many days?')
+  expect(call.getSnapshot().formatted).toBe(
+    'Sales Rep: Welcome.\nCaller: What are the rates?\nSales Rep: For how many days?',
+  )
+  expect(call.getSnapshot().isDraining).toBe(false)
+})
+
 it('drains an existing commit once and cancels the drain on restart', async () => {
   const call = harness()
   await call.start({ caller: stream })

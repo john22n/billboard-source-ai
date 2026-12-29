@@ -235,7 +235,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     mocks.callActive = false
     act(() => call.stop())
     await render()
-    await advance(851)
+    await advance(3500)
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     const submit = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent === 'Nutshell',
