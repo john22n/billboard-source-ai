@@ -111,14 +111,14 @@ afterAll(async () => {
 function syntheticCrm(
   ids: number[],
   account = 'synthetic',
-  total = ids.length,
+  count = ids.length,
 ) {
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const url = new URL(input)
-    const meta = { instanceId: account, total }
+    const meta = { instanceId: account }
     if (url.pathname === '/rest/leads')
       return Response.json({
-        meta,
+        meta: { ...meta, count, total: 25982 },
         leads: ids.map((id) => ({ id: `${id}-leads` })),
       })
     if (url.pathname === '/api/v1/json') {
@@ -1162,12 +1162,31 @@ test('pauses after a failed queue write without undoing the committed lead or ta
   ])
 })
 
-test('requires the private source count if the provider omits its total and refuses a stale approval', async () => {
+test('rejects filtered counts above the window limit', async () => {
+  syntheticCrm([1], 'synthetic', 10001)
+  await expect(backfillHistoricalLeads(args)).rejects.toMatchObject({
+    issues: [
+      expect.objectContaining({ path: ['meta', 'count'], maximum: 10000 }),
+    ],
+  })
+})
+
+test('rejects a short result even if the returned IDs match the private count', async () => {
+  writeScope({ expectedSourceCount: 1 })
+  syntheticCrm([1], 'synthetic', 2)
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow('source_mismatch')
+  writeScope()
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+    'incomplete_enumeration',
+  )
+})
+
+test('requires the private source count if only the account total is available and refuses a stale approval', async () => {
   const provider = fetch
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
     new URL(input).pathname === '/rest/leads'
       ? Response.json({
-          meta: { instanceId: 'synthetic' },
+          meta: { instanceId: 'synthetic', total: 25982 },
           leads: [{ id: '3-leads' }],
         })
       : provider(input, init),

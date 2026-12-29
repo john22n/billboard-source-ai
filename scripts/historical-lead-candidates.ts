@@ -56,7 +56,7 @@ const rpcLead = z.object({
 const pageSchema = z.object({
   meta: z.object({
     instanceId: z.string(),
-    total: sourceCountSchema.optional(),
+    count: sourceCountSchema.optional(),
   }),
   leads: z.array(z.object({ id: z.string() })).max(100),
 })
@@ -159,7 +159,7 @@ async function sourcePage({ db, scope, signal }: RunContext, page: number) {
   return { meta, leads }
 }
 
-function reconcileTotal(
+function reconcileCount(
   expected: number | undefined,
   reported: number | undefined,
 ) {
@@ -173,7 +173,7 @@ export async function enumerateHistoricalLeads(context: RunContext) {
   let expected = context.scope.expectedSourceCount
   for (let page = 0; page <= 100; page++) {
     const { meta, leads } = await sourcePage(context, page)
-    expected = reconcileTotal(expected, meta.total)
+    expected = reconcileCount(expected, meta.count)
     const before = ids.size
     for (const lead of leads) ids.add(id.parse(parseNumericLeadId(lead.id)))
     if (leads.length < 100) {
