@@ -693,6 +693,53 @@ test('reviewed exclusions stay out of team enrollment even with unreadable histo
   ])
 })
 
+test.each([
+  ['preflight', 1],
+  ['final verification', 2],
+] as const)(
+  'holds a transfer observed during %s even if throttled before ownership reverts',
+  async (_, transferCheck) => {
+    const transferred = 1
+    const unchanged = 3
+    const ids = [transferred, unchanged, ...reviewedExclusions]
+    syntheticCrm(ids)
+    writeScope(teamScope)
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    let checks = 0
+    changeCrmResponse('/api/v1/json', (data) => {
+      if (data.result.id === transferred && ++checks === transferCheck)
+        data.result.assignee.id = 22
+    })
+    const provider = fetch
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit) =>
+      checks >= transferCheck && new URL(input).pathname === '/rest/events'
+        ? new Response(null, { status: 429 })
+        : provider(input, init),
+    )
+    await cron()
+    const audit = await readAudit()
+    expect(audit.failures).toMatchObject([{ reason: 'provider_throttled' }])
+    syntheticCrm(ids)
+    await pool.query(
+      `UPDATE rate_limit_buckets SET reset_at=now()-interval '1 second'`,
+    )
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86400000)
+    try {
+      expect(await tick()).toMatchObject({
+        enrolledLeadIds: [unchanged],
+        report: { schedule: 'completed', held: 1, newlyEnrolled: 1 },
+      })
+      expect(audit.results).toMatchObject([
+        { leadId: transferred, status: 'changed', reason: 'evidence_changed' },
+        { leadId: unchanged, status: 'failed' },
+      ])
+    } finally {
+      clock.mockRestore()
+    }
+  },
+)
+
 test('team approval freezes current owners and shares 75 daily slots across reps', async () => {
   const transferredLead = 1
   const outsideRoster = 2
