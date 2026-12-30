@@ -46,7 +46,9 @@ Cron checks the whole unfinished batch before enrollment, then checks each candi
 
 For a web lead with a deleted assignment, the backfill accepts only a single handoff. Nutshell must show that it deleted the original user's assignment at the same second it created a replacement pointing to that assignment for the current scoped owner. The preview records both events and cron holds the lead if the handoff changes. Tracking preserves the original assignee and assignment event. Live notification rules stay unchanged.
 
-Preview, approval and cron stop if two leads claim the same initial assignment, deletion or replacement event. This includes replacement events in validated chains without deletions. Checks cover stored notifications, web enrollments and assignment evidence in every approved run for the account, including held leads and leads outside today's batch. Investigate conflicting histories before retrying.
+Duplicate checks cover **assignment events claimed by the current backfill**. Preview, approval and cron compare those event IDs with other leads in the run, stored notifications, web enrollments and earlier approved runs for the same account. They stop if another lead claims one of those IDs. This includes initial assignments, deletions and replacements, even in chains without deletions. Held leads with verified assignment evidence and leads outside today's batch still count.
+
+Conflicts involving only unrelated stored events do not block the backfill. A call-only run with no web assignment claims skips these checks. A successful preview does not certify the rest of the account as duplicate-free.
 
 Inspect `audit.results` and `audit.failures` in the restricted database record for per-lead reasons and failed attempts. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.
 

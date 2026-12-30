@@ -343,14 +343,22 @@ export async function checkEnrollmentEvidence(
   return null
 }
 
+function checkAssignmentOwner(
+  owners: ReadonlyMap<string, number>,
+  eventId: string,
+  leadId: number,
+) {
+  const owner = owners.get(eventId)
+  if (owner !== undefined && owner !== leadId)
+    throw new HistoricalLeadError('identity_mismatch')
+}
+
 function registerAssignment(
   assignmentOwners: Map<string, number>,
   evidence: AssignmentEvidence,
 ) {
   for (const eventId of assignmentEvents(evidence)) {
-    const owner = assignmentOwners.get(eventId)
-    if (owner !== undefined && owner !== evidence.leadId)
-      throw new HistoricalLeadError('identity_mismatch')
+    checkAssignmentOwner(assignmentOwners, eventId, evidence.leadId)
     assignmentOwners.set(eventId, evidence.leadId)
   }
 }
@@ -364,14 +372,17 @@ export async function checkAssignmentClaims(
     if ('assignmentEventId' in candidate)
       registerAssignment(assignmentOwners, candidate)
   }
+  if (!assignmentOwners.size) return
   const { rows } = await db.query<{ evidence: AssignmentEvidence }>(
     `SELECT evidence FROM historical_lead_runs r
      CROSS JOIN LATERAL jsonb_array_elements(r.manifest::jsonb->'candidates') AS entries(evidence)
      WHERE r.account_id=$1 AND evidence ? 'assignmentEventId'`,
     [scope.accountId],
   )
-  for (const { evidence } of rows)
-    registerAssignment(assignmentOwners, evidence)
+  for (const { evidence } of rows) {
+    for (const eventId of assignmentEvents(evidence))
+      checkAssignmentOwner(assignmentOwners, eventId, evidence.leadId)
+  }
   await checkStoredAssignments(db, assignmentOwners)
 }
 
