@@ -46,7 +46,7 @@ Cron checks the whole unfinished batch before enrollment, then checks each candi
 
 For a web lead with a deleted assignment, the backfill accepts only a single handoff. Nutshell must show that it deleted the original user's assignment at the same second it created a replacement pointing to that assignment for the current scoped owner. The preview records both events and cron holds the lead if the handoff changes. Tracking preserves the original assignee and assignment event. Live notification rules stay unchanged.
 
-Preview and cron stop if the same initial assignment event identifies two different leads. Investigate the conflicting histories before retrying.
+Preview and cron stop if two leads claim the same initial assignment, deletion or replacement event. Cron checks the entire approved list, including leads outside today's batch. Both paths check stored notifications, web enrollments and handoffs from previous enrollments. Investigate conflicting histories before retrying.
 
 Inspect `audit.results` and `audit.failures` in the restricted database record for per-lead reasons and failed attempts. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.
 

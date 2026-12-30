@@ -2,7 +2,10 @@ import { isDeepStrictEqual } from 'node:util'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
-import { historicalCooldown } from '../lib/lead-tracking-jobs'
+import {
+  historicalCooldown,
+  historicalJobPrefix,
+} from '../lib/lead-tracking-jobs'
 import {
   assignmentGaps,
   hydrateLead,
@@ -261,17 +264,56 @@ function noticeConflicts(
   )
 }
 
+type AssignmentEvidence = {
+  leadId: number
+  assignmentEventId: string
+  reassignment?: HistoricalReassignment
+}
+
+function assignmentEvents({
+  assignmentEventId,
+  reassignment,
+}: AssignmentEvidence) {
+  return reassignment
+    ? [
+        assignmentEventId,
+        reassignment.deletionEventId,
+        reassignment.replacementEventId,
+      ]
+    : [assignmentEventId]
+}
+
 async function checkStoredAssignment(
   db: PoolClient,
-  eventId: string,
-  leadId: number,
+  evidence: AssignmentEvidence,
 ) {
   const conflict = await db.query(
-    `SELECT FROM web_leads WHERE assignment_event_id=$1 AND lead_id<>$2
-     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=$1 AND id<>$3 LIMIT 1`,
-    [eventId, leadId, `${leadId}-leads`],
+    `SELECT FROM web_leads WHERE assignment_event_id=ANY($1) AND lead_id<>$2
+     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=ANY($1) AND id<>$3 LIMIT 1`,
+    [assignmentEvents(evidence), evidence.leadId, `${evidence.leadId}-leads`],
   )
   if (conflict.rowCount) throw new HistoricalLeadError('identity_mismatch')
+}
+
+export function callEvidence(
+  candidate: Extract<VerifiedCandidate, { decision: 'verifiedCall' }>,
+) {
+  if (candidate.reason === 'legacy_creation') {
+    return {
+      eventId: `legacy-call:${candidate.leadId}`,
+      cachedCreatedAt: candidate.legacy.cachedCreatedAt,
+      matches: (local: LocalEvidence) =>
+        isDeepStrictEqual(local.legacy, candidate.legacy),
+    }
+  }
+  return {
+    eventId: candidate.receipt,
+    cachedCreatedAt: candidate.cachedCreatedAt,
+    matches: (local: LocalEvidence) =>
+      local.cached !== null &&
+      local.cachedCreationMatches ===
+        (candidate.cachedCreatedAt === null ? null : true),
+  }
 }
 
 export async function checkEnrollmentEvidence(
@@ -282,19 +324,11 @@ export async function checkEnrollmentEvidence(
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
     candidate.decision === 'verifiedCall' &&
-    (candidate.reason === 'legacy_creation'
-      ? !isDeepStrictEqual(local.legacy, candidate.legacy)
-      : !local.cached ||
-        local.cachedCreationMatches !==
-          (candidate.cachedCreatedAt === null ? null : true))
+    !callEvidence(candidate).matches(local)
   )
     return 'evidence_changed' as const
   if (candidate.decision === 'verifiedWeb') {
-    await checkStoredAssignment(
-      db,
-      candidate.assignmentEventId,
-      candidate.leadId,
-    )
+    await checkStoredAssignment(db, candidate)
     if (
       noticeConflicts(local, {
         assigneeId: candidate.initialAssignee,
@@ -308,15 +342,42 @@ export async function checkEnrollmentEvidence(
   return null
 }
 
-export function registerAssignment(
-  { assignmentOwners }: RunContext,
-  eventId: string,
-  leadId: number,
+function registerAssignment(
+  assignmentOwners: Map<string, number>,
+  evidence: AssignmentEvidence,
 ) {
-  const owner = assignmentOwners.get(eventId)
-  if (owner !== undefined && owner !== leadId)
-    throw new HistoricalLeadError('identity_mismatch')
-  assignmentOwners.set(eventId, leadId)
+  for (const eventId of assignmentEvents(evidence)) {
+    const owner = assignmentOwners.get(eventId)
+    if (owner !== undefined && owner !== evidence.leadId)
+      throw new HistoricalLeadError('identity_mismatch')
+    assignmentOwners.set(eventId, evidence.leadId)
+  }
+}
+
+export function registerApprovedAssignments(
+  assignmentOwners: Map<string, number>,
+  candidates: Candidate[],
+) {
+  for (const candidate of candidates) {
+    if (candidate.decision === 'verifiedWeb')
+      registerAssignment(assignmentOwners, candidate)
+  }
+}
+
+export async function loadEnrolledHandoffs({
+  db,
+  scope,
+  assignmentOwners,
+}: RunContext) {
+  const { rows } = await db.query<{ evidence: AssignmentEvidence }>(
+    `SELECT evidence FROM historical_lead_runs r
+     CROSS JOIN LATERAL jsonb_array_elements(r.manifest::jsonb->'candidates') AS entries(evidence)
+     JOIN web_leads w ON w.event_id = $2 || r.run_id::text || ':' || (evidence->>'leadId')
+     WHERE r.account_id=$1 AND evidence ? 'reassignment' AND evidence->>'decision'='verifiedWeb'`,
+    [scope.accountId, historicalJobPrefix],
+  )
+  for (const { evidence } of rows)
+    registerAssignment(assignmentOwners, evidence)
 }
 
 const heldWebReasons = new Set<HydrationPendingReason>([
@@ -328,13 +389,14 @@ async function verifyWeb(
   context: RunContext,
   candidate: Unverified,
   local: LocalEvidence,
+  historicalOwner: string,
 ): Promise<Candidate> {
   const { db, scope, signal } = context
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
     cutoff: new Date(scope.start),
     expectedSourceIds: candidate.sourceIds,
-    historicalOwner: `${scope.assigneeId.slice('Users:'.length)}-users`,
+    historicalOwner,
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -355,8 +417,6 @@ async function verifyWeb(
   }
   if (web.leadCreatedAt.toISOString() !== candidate.createdAt)
     throw new HistoricalLeadError('identity_mismatch')
-  registerAssignment(context, web.assignmentEventId, candidate.leadId)
-  await checkStoredAssignment(db, web.assignmentEventId, candidate.leadId)
   const verified = {
     ...candidate,
     allSourceIds: candidate.sourceIds,
@@ -365,6 +425,8 @@ async function verifyWeb(
     assignmentEventId: web.assignmentEventId,
     ...(web.reassignment && { reassignment: web.reassignment }),
   }
+  registerAssignment(context.assignmentOwners, verified)
+  await checkStoredAssignment(db, verified)
   if (noticeConflicts(local, web))
     return { ...verified, reason: 'notice_conflict' }
   return {
@@ -388,7 +450,8 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
     throw new HistoricalLeadError('identity_mismatch')
   const created = new Date(lead.createdTime)
   if (
-    `${lead.assignee?.entityType}:${lead.assignee?.id}` !== scope.assigneeId ||
+    lead.assignee?.entityType !== 'Users' ||
+    `Users:${lead.assignee.id}` !== scope.assigneeId ||
     created < new Date(scope.start) ||
     created >= new Date(scope.end)
   )
@@ -397,7 +460,8 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
     created,
     sourceIds: lead.sources.map((s) => s.id).sort(),
     sources: lead.sources,
-    emails: lead.assignee?.emails,
+    historicalOwner: `${lead.assignee.id}-users`,
+    emails: lead.assignee.emails,
   }
 }
 
@@ -453,7 +517,12 @@ export async function classifyHistoricalLead(
     : null
   if (call?.decision === 'verifiedCall') return call
   if (sourceIds.some(isEligibleWebSource)) {
-    return verifyWeb(context, { ...candidate, channel: 'web' }, local)
+    return verifyWeb(
+      context,
+      { ...candidate, channel: 'web' },
+      local,
+      lead.historicalOwner,
+    )
   }
   if (call) return call
   if (
@@ -492,6 +561,7 @@ export async function historicalCandidates(
   proof: Map<number, Receipt>,
 ) {
   const { signal } = context
+  await loadEnrolledHandoffs(context)
   const ids = await enumerateHistoricalLeads(context)
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {

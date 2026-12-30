@@ -12,6 +12,7 @@ import {
   historicalCandidates,
   HistoricalLeadError,
   receiptSchema,
+  registerApprovedAssignments,
   scopeSchema,
   verifiedReceipts,
   type Candidate,
@@ -130,6 +131,7 @@ async function approve(
   const age = Date.now() - Date.parse(manifest.previewedAt)
   if (!Number.isFinite(age) || age < 0 || age > 86400000)
     throw new HistoricalLeadError('approval_expired')
+  registerApprovedAssignments(new Map(), manifest.candidates)
   const schedule = manifest.selectedLeadIds.length ? 'scheduled' : 'completed'
   const approvedAt = new Date(Date.now()).toISOString()
   const audit: Audit = {

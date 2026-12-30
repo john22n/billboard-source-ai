@@ -388,15 +388,24 @@ const assignmentPayload = z.object({
 })
 type JoinedAssignment = {
   event: HistoryEvent
-  payload: z.infer<typeof assignmentPayload>
+  id: string
+  assignee: string
+  replaces: string | null
 }
 
-function joinAssignments(
-  history: History,
-  leadId: string,
-  createdTime: number,
-  historicalOwner?: string,
-): JoinedAssignment[] {
+type AssignmentContext = {
+  history: History
+  leadId: string
+  createdTime: number
+  historicalOwner?: string
+}
+
+function joinAssignments({
+  history,
+  leadId,
+  createdTime,
+  historicalOwner,
+}: AssignmentContext): JoinedAssignment[] {
   const assignments = [...history.events.values()].filter(
     (event) => event.payloadType === 'assignments',
   )
@@ -413,7 +422,13 @@ function joinAssignments(
     )
     if (!parsed.success || parsed.data.links.assignmentEntity !== leadId)
       throw new PendingEvidence('assignment_join_missing')
-    return { event, payload: parsed.data }
+    const { id, links } = parsed.data
+    return {
+      event,
+      id,
+      assignee: links.assigneeEntity,
+      replaces: links.replacedEntityAssignment,
+    }
   })
 }
 
@@ -424,13 +439,12 @@ function validateReplacementChains(
   for (const assignment of assignments) {
     let current = assignment
     const visited = new Set<string>()
-    while (current.payload.id !== root.payload.id) {
-      if (visited.has(current.payload.id))
+    while (current.id !== root.id) {
+      if (visited.has(current.id))
         throw new PendingEvidence('assignment_chain_invalid')
-      visited.add(current.payload.id)
+      visited.add(current.id)
       const predecessors = assignments.filter(
-        ({ payload }) =>
-          payload.id === current.payload.links.replacedEntityAssignment,
+        ({ id }) => id === current.replaces,
       )
       if (
         predecessors.length !== 1 ||
@@ -442,27 +456,21 @@ function validateReplacementChains(
   }
 }
 
-function resolveInitialAssignment(
-  history: History,
-  leadId: string,
-  createdTime: number,
-  historicalOwner?: string,
-) {
+function resolveInitialAssignment(context: AssignmentContext) {
+  const { history, leadId, createdTime, historicalOwner } = context
   const anchors = creationAnchors(history, leadId)
   if (anchors.length !== 1 || anchors[0].createdTime !== createdTime)
     throw new PendingEvidence('creation_anchor_missing')
-  const joined = joinAssignments(history, leadId, createdTime, historicalOwner)
+  const joined = joinAssignments(context)
   const assignments = joined.filter(({ event }) => event.action === 'create')
   const deletion = joined.find(({ event }) => event.action === 'delete')
   if (deletion && (joined.length !== 3 || assignments.length !== 2))
     throw new PendingEvidence('assignment_unsupported')
-  const roots = assignments.filter(
-    ({ payload }) => payload.links.replacedEntityAssignment === null,
-  )
+  const roots = assignments.filter(({ replaces }) => replaces === null)
   if (roots.length !== 1)
     throw new PendingEvidence('assignment_ambiguous_or_missing')
   const root = roots[0]
-  const assigneeId = root.payload.links.assigneeEntity
+  const assigneeId = root.assignee
   if (!/^[1-9]\d{0,19}-users$/.test(assigneeId))
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
@@ -483,16 +491,16 @@ function verifyHandoff(
   const replacement = assignments.find((item) => item !== root)
   if (
     !replacement ||
-    deletion.payload.id !== root.payload.id ||
-    replacement.payload.links.replacedEntityAssignment !== root.payload.id ||
+    deletion.id !== root.id ||
+    replacement.replaces !== root.id ||
     replacement.event.createdTime !== deletion.event.createdTime ||
-    replacement.payload.links.assigneeEntity !== historicalOwner ||
-    root.payload.links.assigneeEntity === historicalOwner
+    replacement.assignee !== historicalOwner ||
+    root.assignee === historicalOwner
   )
     throw new PendingEvidence('assignment_unsupported')
   return {
-    originalId: root.payload.id,
-    replacementId: replacement.payload.id,
+    originalId: root.id,
+    replacementId: replacement.id,
     replacementEventId: replacement.event.id,
     deletionEventId: deletion.event.id,
     transferredAt: replacement.event.createdTime,
@@ -529,12 +537,12 @@ export async function hydrateLead(
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate
     const history = await retrieveHistory(read, leadId)
-    const assignment = resolveInitialAssignment(
+    const assignment = resolveInitialAssignment({
       history,
       leadId,
-      leadCreatedAt.getTime() / 1000,
-      options.historicalOwner,
-    )
+      createdTime: leadCreatedAt.getTime() / 1000,
+      historicalOwner: options.historicalOwner,
+    })
     const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
     const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)
     if (!leadUrl)
