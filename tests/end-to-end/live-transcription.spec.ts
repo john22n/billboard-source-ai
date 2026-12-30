@@ -164,8 +164,7 @@ test('cell dialogue survives reload and hangup without changing confirmed intake
   )
   await page.route('**/api/nutshell/create-lead', (route) =>
     route.fulfill({
-      status: 400,
-      json: { error: 'Complete the required fields' },
+      json: { success: true, leadId: 42, transcriptDelivery: 'pending' },
     }),
   )
   const submission = page.waitForRequest('**/api/nutshell/create-lead')
@@ -176,6 +175,10 @@ test('cell dialogue survives reload and hangup without changing confirmed intake
     name: 'Robyn',
     notes: correction,
   })
+  await expect(name).toHaveValue('')
+  await expect(
+    page.getByRole('button', { name: /^(Copy|Retry|Check) transcript/i }),
+  ).toHaveCount(0)
   active = 'WRtwo'
   await expect(page.getByText(/Transcript unavailable/)).toBeVisible({
     timeout: 10_000,
