@@ -1150,14 +1150,17 @@ function useNutshellSubmission(
     }, 10000)
     return () => clearTimeout(timer)
   }, [nutshellStatus])
+  function updatePendingNote(leadId: number, changes: Partial<PendingNote>) {
+    setPendingNotes((notes) =>
+      notes.map((item) =>
+        item.leadId === leadId ? { ...item, ...changes } : item,
+      ),
+    )
+  }
   async function copyNote(note: PendingNote) {
     try {
       await navigator.clipboard.writeText(note.text)
-      setPendingNotes((notes) =>
-        notes.map((item) =>
-          item.leadId === note.leadId ? { ...item, copied: true } : item,
-        ),
-      )
+      updatePendingNote(note.leadId, { copied: true })
       showSuccessToast('Note copied')
     } catch {
       showErrorToast('Allow clipboard access to copy this note.')
@@ -1178,11 +1181,7 @@ function useNutshellSubmission(
         throw new Error()
       const pending = pendingNote(result, note.draft, note.text)
       if (pending) {
-        setPendingNotes((notes) =>
-          notes.map((item) =>
-            item.leadId === note.leadId ? { ...item, ...pending } : item,
-          ),
-        )
+        updatePendingNote(note.leadId, pending)
         showErrorToast(
           'Note still unverified. Check the existing lead in Nutshell.',
         )

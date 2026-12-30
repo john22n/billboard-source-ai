@@ -213,13 +213,9 @@ export function createLiveCallTranscription({
             unanswered[speaker] = 0
             unanswered[speaker === 'agent' ? 'caller' : 'agent']++
             attempt = 0
-          } else if (
-            window.trailingSilenceMs !== undefined ||
-            window.peakRms === undefined
-          ) {
+          } else if (window.trailingSilenceMs !== undefined) {
             emptyResults++
-            if (window.trailingSilenceMs !== undefined || oneSided())
-              gap(speaker, 'transcription-failed')
+            gap(speaker, 'transcription-failed')
           }
         }
         partials.delete(id)
