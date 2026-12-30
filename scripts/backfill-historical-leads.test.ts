@@ -259,13 +259,8 @@ test('web preview distinguishes existing calls from unproven cached leads withou
   await pool.query(
     `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (2,null),(5,'2026-09-01')`,
   )
-  const provider = fetch
-  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-    const response = await provider(input, init)
-    if (!input.endsWith('/json')) return response
-    const data = await response.json()
+  changeCrmResponse('/api/v1/json', (data) => {
     if (data.result.id !== 1) data.result.sources = []
-    return Response.json(data)
   })
   const { report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({
@@ -308,10 +303,14 @@ function handoffCrm(
     const root = data.payloads[0]
     const leadId = parseInt(root.links.assignmentEntity)
     const scenario = overrides.get(leadId) ?? {}
-    const next = `${leadId}9-assignments`
+    const replacementId = `${leadId}9-assignments`
+    const creation = data.events.find(
+      (event: { action: string; payloadType: string }) =>
+        event.action === 'create' && event.payloadType === 'assignments',
+    )
     data.payloads.push({
       ...root,
-      id: next,
+      id: replacementId,
       links: {
         ...root.links,
         assigneeEntity: scenario.wrongOwner ? '22-users' : '21-users',
@@ -320,17 +319,19 @@ function handoffCrm(
     })
     data.events.unshift(
       {
-        ...data.events[1],
+        ...creation,
         action: 'delete',
         id: scenario.deletion ?? `${leadId}3-events`,
         createdTime: created + (scenario.lateDeletion ? 61 : 60),
-        links: { payloads: [scenario.deleteReplacement ? next : root.id] },
+        links: {
+          payloads: [scenario.deleteReplacement ? replacementId : root.id],
+        },
       },
       {
-        ...data.events[1],
+        ...creation,
         id: scenario.replacement ?? `${leadId}4-events`,
         createdTime: created + 60,
-        links: { payloads: [next] },
+        links: { payloads: [replacementId] },
       },
     )
   })
@@ -399,17 +400,28 @@ test('a handoff held for a conflicting notice still owns its events during cron'
   expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
 })
 
-test('a later preview cannot reuse an enrolled handoff event as an initial assignment', async () => {
-  handoffCrm([1], new Map([[1, { replacement: '21-events' }]]))
-  const { digest } = await backfillHistoricalLeads(args)
-  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
-    1,
-  ])
-  syntheticCrm([2])
-  await expect(
-    backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.next`]),
-  ).rejects.toThrow('identity_mismatch')
-})
+test.each(['held', 'enrolled', 'create-only'])(
+  'a later preview cannot reuse a %s handoff event as an initial assignment',
+  async (scenario) => {
+    handoffCrm([1], new Map([[1, { replacement: '21-events' }]]))
+    if (scenario === 'held') await insertConflictingNotice()
+    if (scenario === 'create-only')
+      changeCrmResponse('/rest/events', (data) => {
+        data.events = data.events.filter(
+          (event: { action: string }) => event.action !== 'delete',
+        )
+      })
+    const { digest } = await backfillHistoricalLeads(args)
+    const result = await enrollOrReport(approvedArgs(digest))
+    expect(result.enrolledLeadIds).toEqual(scenario === 'held' ? [] : [1])
+    if (scenario === 'held')
+      expect(result.report.reasons.notice_conflict).toBe(1)
+    syntheticCrm([2])
+    await expect(
+      backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.next`]),
+    ).rejects.toThrow('identity_mismatch')
+  },
+)
 
 test('rejects a handoff event already stored on another lead’s notification', async () => {
   handoffCrm([2], new Map([[2, { deletion: '11-events' }]]))
