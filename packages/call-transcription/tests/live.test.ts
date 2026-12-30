@@ -799,6 +799,33 @@ it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
   },
 )
 
+it.each([true, false])(
+  'recovers rejected speech but not rejected silence (event ID: %s)',
+  async (identified) => {
+    const call = harness({ monitor: monitorRep })
+    await call.start({ caller: stream, agent: microphone })
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(15000)
+      const event_id = identified
+        ? call.send.mock.lastCall?.[0].event_id
+        : undefined
+      for (const channel of call.channels) {
+        channel.receive({
+          type: 'error',
+          error: { code: 'input_audio_buffer_commit_empty', event_id },
+        })
+      }
+    }
+    await vi.advanceTimersByTimeAsync(500)
+    expect(call.channels.map((channel) => channel.speaker)).toEqual([
+      'caller',
+      'agent',
+      'agent',
+    ])
+    call.cancel()
+  },
+)
+
 it('detects untranscribed rep speech after the greeting and resumes without losing caller turns', async () => {
   const call = harness({ monitor: monitorRep })
   await call.start({ caller: stream, agent: microphone })
