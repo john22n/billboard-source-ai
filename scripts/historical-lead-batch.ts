@@ -9,6 +9,7 @@ import {
 } from '../lib/lead-tracking-jobs'
 import { NutshellHttpError } from '../lib/nutshell'
 import {
+  backfillPolicy,
   callEvidence,
   checkCooldown,
   checkEnrollmentEvidence,
@@ -16,6 +17,7 @@ import {
   enumerateHistoricalLeads,
   HistoricalLeadError,
   checkAssignmentClaims,
+  scopedLead,
   scopeSchema,
   type verifiedReceipts,
   type Candidate,
@@ -95,6 +97,28 @@ export function selectedLeadIds(candidates: Candidate[]) {
   return selected(candidates).map(({ leadId }) => leadId)
 }
 
+function matchesTeamExclusions(manifest: Manifest, ids: number[]) {
+  const requiredExclusions = 6
+  const expected = new Set(ids)
+  const reviewed = manifest.candidates.filter(
+    (candidate) => candidate.reason === 'reviewed_exclusion',
+  )
+  return (
+    ids.length === requiredExclusions &&
+    expected.size === requiredExclusions &&
+    reviewed.length === requiredExclusions &&
+    reviewed.every(
+      (candidate) =>
+        candidate.decision === 'excluded' && candidate.channel === 'web',
+    ) &&
+    isDeepStrictEqual(
+      expected,
+      new Set(reviewed.map((candidate) => candidate.leadId)),
+    ) &&
+    !manifest.selectedLeadIds.some((id) => expected.has(id))
+  )
+}
+
 export function approvedManifest(
   text: string,
   approval: string,
@@ -102,12 +126,15 @@ export function approvedManifest(
 ) {
   const manifest: Manifest = JSON.parse(text)
   const scope = scopeSchema.parse(manifest.scope)
+  const policy = backfillPolicy(scope)
   checkTarget(scope)
   z.uuid().parse(manifest.runId)
   if (
     digestOf(text) !== approval ||
     manifest.receiptsDigest !== receiptsDigest ||
     !isDeepStrictEqual(scope, manifest.scope) ||
+    (policy.mode === 'team' &&
+      !matchesTeamExclusions(manifest, policy.excludedLeadIds)) ||
     !isDeepStrictEqual(
       manifest.selectedLeadIds,
       selectedLeadIds(manifest.candidates),
@@ -277,27 +304,25 @@ function failureReason(error: unknown) {
     : 'operation_failed'
 }
 
-function changeReason(
-  approved: VerifiedCandidate,
-  current: Candidate | null | undefined,
-) {
-  if (!current) return 'outside_scope'
-  if (current.decision !== 'verifiedWeb' && current.decision !== 'verifiedCall')
-    return current.reason
-  if (!isDeepStrictEqual(approved, current)) return 'evidence_changed'
-  return null
-}
-
 async function revalidate(
   context: CommandContext,
   candidate: VerifiedCandidate,
 ) {
+  const lead = await scopedLead(context, candidate.leadId)
+  if (!lead) return 'outside_scope'
+  if (
+    lead.backfill.mode === 'team' &&
+    lead.rpcOwner !== candidate.currentAssignee
+  )
+    return 'evidence_changed'
   const fresh = await classifyHistoricalLead(
     context,
-    candidate.leadId,
+    lead,
     context.receipts.get(candidate.leadId),
   )
-  return changeReason(candidate, fresh)
+  if (fresh.decision !== 'verifiedWeb' && fresh.decision !== 'verifiedCall')
+    return fresh.reason
+  return isDeepStrictEqual(candidate, fresh) ? null : 'evidence_changed'
 }
 
 async function persistFailure(
@@ -360,8 +385,9 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
     await checkAssignmentClaims(context, manifest.candidates)
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
+    const { dailyLimit } = backfillPolicy(scope)
     for (const candidate of selected(manifest.candidates)) {
-      if (unfinished.length === 25) break
+      if (unfinished.length === dailyLimit) break
       checkingLeadId = candidate.leadId
       if ((await reconcileCandidate(db, run, candidate)) === 'unfinished')
         unfinished.push(candidate)

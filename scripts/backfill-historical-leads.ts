@@ -9,6 +9,7 @@ import { closeDb, getPgPool } from '../db'
 import { NutshellHttpError } from '../lib/nutshell'
 import { approvedBatch } from './historical-lead-schedule'
 import {
+  backfillPolicy,
   historicalCandidates,
   HistoricalLeadError,
   receiptSchema,
@@ -259,6 +260,7 @@ export async function backfillHistoricalLeads(
       scope,
       selectedLeadIds: batch,
     } = manifest
+    const policy = backfillPolicy(scope)
     const latest = new Map(
       audit?.results.map((result) => [result.leadId, result]),
     )
@@ -273,6 +275,15 @@ export async function backfillHistoricalLeads(
     const controls = candidates
       .filter(({ decision }) => decision === 'alreadyEnrolled')
       .map(({ leadId }) => leadId)
+    function groupedCounts(
+      field: 'currentAssignee' | 'channel',
+      keys: string[],
+    ) {
+      const groups = Map.groupBy(candidates, (candidate) => candidate[field])
+      return Object.fromEntries(
+        keys.map((key) => [key, counts(groups.get(key) ?? [], latest)]),
+      )
+    }
     const report = {
       start: scope.start,
       endExclusive: scope.end,
@@ -282,16 +293,12 @@ export async function backfillHistoricalLeads(
       sourceCount,
       previewed: candidates.length,
       selected: batch.length,
+      byAssignee:
+        policy.mode === 'team'
+          ? groupedCounts('currentAssignee', policy.owners)
+          : undefined,
       ...counts(candidates, latest),
-      channels: Object.fromEntries(
-        ['web', 'call', 'other'].map((channel) => [
-          channel,
-          counts(
-            candidates.filter((candidate) => candidate.channel === channel),
-            latest,
-          ),
-        ]),
-      ),
+      channels: groupedCounts('channel', ['web', 'call', 'other']),
       controls: await retainedEvidence(db, scope.accountId, controls),
       ...retained,
       unfinished: batch.filter((leadId) => {
