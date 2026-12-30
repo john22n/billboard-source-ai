@@ -1042,6 +1042,8 @@ test('omits noteRecovery when local persistence fails after the preflight', asyn
           entityName: 'Alpine Dental',
           phone: '3035550100',
           email: 'client@example.test',
+          accomplishDetails: 'Denver',
+          hasMediaExperience: null,
           transcript: 'Caller: $4,000 if available.',
           ...draft,
         }),
@@ -1052,6 +1054,9 @@ test('omits noteRecovery when local persistence fails after the preflight', asyn
     expect(body.leadId).toBe(42)
     expect(body.noteDelivery?.state).toBe('unknown')
     expect(body.noteRecovery).toBeUndefined()
+    expect(body.manualNote).toBe(
+      'Goals: Denver\n\n--- CALL TRANSCRIPT ---\n\nCaller: $4,000 if available.',
+    )
     expect(body.captureGap).toBe(true)
     expect(log).toHaveBeenCalledWith('Lead intake capture failed', {
       nutshellLeadId: 42,

@@ -297,6 +297,19 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/recover-note')
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toEqual(original)
     expect(call.getSnapshot().formatted).toBe('')
+    const manualNote =
+      'Goals: Denver\n\n--- CALL TRANSCRIPT ---\n\nSales Rep: Where?\nCaller: Denver.'
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        leadId: 43,
+        noteDelivery: { state: 'unknown' },
+        manualNote,
+      }),
+    )
+    await act(async () => button('Nutshell').click())
+    expect(container.textContent).not.toMatch(/Retry note|Check note/)
+    await act(async () => button('Copy note').click())
+    expect(writeText).toHaveBeenLastCalledWith(manualNote)
   } finally {
     await act(async () => root.unmount())
     container.remove()

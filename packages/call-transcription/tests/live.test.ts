@@ -695,11 +695,12 @@ it('flags the speaker still connecting at hangup but not on cancellation', async
   expect(call.getSnapshot().affectedSpeakers).toEqual(['Sales Rep'])
 })
 
+const microphone = { ...stream } as MediaStream
+const monitorRep: NonNullable<Options['monitor']> = (source) => () =>
+  source === microphone ? 0.1 : 0
+
 it('recovers stalled speech but leaves a quiet listener and completed speech connected', async () => {
-  const microphone = { ...stream } as MediaStream
-  const call = harness({
-    monitor: (source) => () => (source === microphone ? 0.1 : 0),
-  })
+  const call = harness({ monitor: monitorRep })
   await call.start({ caller: stream, agent: microphone })
   await vi.advanceTimersByTimeAsync(16000)
   call.emit(1, completed, 'hello', 'Welcome.')
@@ -714,27 +715,52 @@ it('recovers stalled speech but leaves a quiet listener and completed speech con
   call.stop()
 })
 
-it('keeps a listening rep connected through a long caller explanation', async () => {
-  const call = harness()
-  await call.start({ caller: stream, agent: stream })
-  for (let i = 0; i < 3; i++) {
-    await vi.advanceTimersByTimeAsync(15000)
-    call.emit(0, completed, String(i), 'We need several locations.')
-    call.emit(1, completed, String(i), '')
+it.each([0, undefined])(
+  'keeps a listening rep connected with level %s',
+  async (level) => {
+    const call = harness()
+    await call.start({ caller: stream, agent: stream })
+    for (let i = 0; i < 3; i++) {
+      call.sample(level, level === undefined ? 4000 : 15000)
+      call.emit(0, completed, String(i), 'We need several locations.')
+      call.emit(1, completed, String(i), '')
+    }
+    await vi.advanceTimersByTimeAsync(500)
+    call.sample(0.1, 400)
+    call.emit(1, completed, 'answer', 'Which locations?')
+    expect(call.getSnapshot().formatted).toContain(
+      'Sales Rep: Which locations?',
+    )
+    expect(call.getSnapshot().affectedSpeakers).toEqual([])
+    call.cancel()
+  },
+)
+
+it('recovers only the unresponsive channel without level measurements', async () => {
+  const call = harness({ monitor: () => () => undefined })
+  await call.start({ caller: stream, agent: microphone })
+  call.emit(1, completed, 'hello', 'Welcome.')
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(4000)
+    call.emit(0, 'input_audio_buffer.committed', String(i))
   }
   await vi.advanceTimersByTimeAsync(500)
-  call.sample(0.1, 400)
-  call.emit(1, completed, 'answer', 'Which locations?')
-  expect(call.getSnapshot().formatted).toContain('Sales Rep: Which locations?')
-  expect(call.getSnapshot().affectedSpeakers).toEqual([])
+  expect(call.channels.map((channel) => channel.speaker)).toEqual([
+    'caller',
+    'agent',
+    'agent',
+  ])
+  call.emit(2, completed, 'reply', 'How many locations?')
+  expect(call.getSnapshot().formatted).toContain(
+    'Sales Rep: How many locations?',
+  )
   call.cancel()
 })
 
 it('flags speech during successful connection setup only on the speaking channel', async () => {
   const pending = Promise.withResolvers<() => void>()
-  const microphone = { ...stream } as MediaStream
   const call = harness({
-    monitor: (source) => () => (source === microphone ? 0.1 : 0),
+    monitor: monitorRep,
     connect: () => pending.promise,
   })
   const start = call.start({ caller: stream, agent: microphone })
@@ -746,10 +772,7 @@ it('flags speech during successful connection setup only on the speaking channel
 })
 
 it('detects untranscribed rep speech after the greeting and resumes without losing caller turns', async () => {
-  const microphone = { ...stream } as MediaStream
-  const call = harness({
-    monitor: (source) => () => (source === microphone ? 0.1 : 0),
-  })
+  const call = harness({ monitor: monitorRep })
   await call.start({ caller: stream, agent: microphone })
   call.emit(1, completed, 'hello', 'Welcome.')
   for (let i = 0; i < 6; i++) {
