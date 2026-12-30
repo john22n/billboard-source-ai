@@ -778,6 +778,27 @@ it('flags speech during successful connection setup only on the speaking channel
   call.cancel()
 })
 
+it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
+  'recovers repeated %s without requiring the caller to speak',
+  async (event) => {
+    const call = harness({ monitor: monitorRep })
+    await call.start({ caller: stream, agent: microphone })
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(15000)
+      call.emit(0, completed, String(i), '')
+      call.emit(1, 'input_audio_buffer.committed', String(i))
+      call.emit(1, event, String(i), '')
+    }
+    await vi.advanceTimersByTimeAsync(500)
+    expect(call.channels.map((channel) => channel.speaker)).toEqual([
+      'caller',
+      'agent',
+      'agent',
+    ])
+    call.cancel()
+  },
+)
+
 it('detects untranscribed rep speech after the greeting and resumes without losing caller turns', async () => {
   const call = harness({ monitor: monitorRep })
   await call.start({ caller: stream, agent: microphone })

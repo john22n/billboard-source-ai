@@ -507,6 +507,20 @@ test('keeps missing audio warnings outside the verified dialogue and skips captu
   ).toBeNull()
 })
 
+test.each(['', 'Caller: ###'])(
+  'warns when filtering leaves no dialogue: %s',
+  async (transcript) => {
+    const source = transcriptFixture()
+    await submitTranscript(transcript, { allQuarantined: !transcript })
+    expect(source.text).toContain('No usable dialogue remained after filtering')
+    expect(source.text).not.toContain('--- CALL TRANSCRIPT ---')
+    expect(
+      (await pool.query('SELECT transcript_capture FROM nutshell_leads'))
+        .rows[0].transcript_capture,
+    ).toBeNull()
+  },
+)
+
 test('verifies every alternating turn even with a capture warning', async () => {
   const source = transcriptFixture()
   const spoken = Array.from(
