@@ -38,6 +38,7 @@ it('propagates database lookup failures from getUserByEmail instead of returning
 it('schedules live finalization and health checks without a historical transcript sweep', () => {
   expect(deployment.crons).toEqual([
     { path: '/api/cron/finalize-transcriptions', schedule: '* * * * *' },
+    { path: '/api/cron/deliver-transcripts', schedule: '* * * * *' },
     { path: '/api/cron/capture-emails', schedule: '55 5 * * *' },
     { path: '/api/cron/backfill-historical-leads', schedule: '30 5 * * *' },
     { path: '/api/cron/process-lead-tracking', schedule: '45 5 * * *' },

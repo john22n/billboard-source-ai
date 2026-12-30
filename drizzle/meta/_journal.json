@@ -253,6 +253,13 @@
       "when": 1798653168860,
       "tag": "0035_finalize_transcriptions",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1798656219839,
+      "tag": "0036_deliver_transcripts",
+      "breakpoints": true
     }
   ]
 }
