@@ -143,6 +143,7 @@ import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
 import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+import { useAutoLogout } from '@/hooks/useAutoLogout'
 
 it('prices a two-speaker call live and includes the late caller budget in the Nutshell draft', async () => {
   const real = await vi.importActual<
@@ -279,6 +280,12 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     )
     await act(async () => submit.click())
     expect(call.getSnapshot().formatted).toContain(budget)
+    expect(vi.mocked(useAutoLogout).mock.lastCall?.[1]).toBe(true)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await act(async () => button('Copy note').click())
+    expect(writeText).toHaveBeenCalledWith(original.text)
+    expect(vi.mocked(useAutoLogout).mock.lastCall?.[1]).toBe(false)
     const retry = button('Retry note')
     const requests = fetcher.mock.calls.length
     await act(async () => submit.click())
