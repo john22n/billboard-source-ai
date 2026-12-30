@@ -131,7 +131,7 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         readFileSync('drizzle/0034_call_transcription.sql', 'utf8'),
       )
       await db.query(
-        'ALTER TABLE call_transcription_sessions ADD COLUMN next_attempt_at timestamptz',
+        readFileSync('drizzle/0035_finalize_transcriptions.sql', 'utf8'),
       )
       await db.query(`INSERT INTO call_transcription_sessions
       (session_id,account_sid,parent_call_sid,leg_sid,task_sid,worker_sid,inbound_speaker,owner_id,transcription_sid,expires_at)
@@ -175,6 +175,10 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
           ).rows,
         ),
       ).not.toContain('private-dialogue')
+      await db.query(`UPDATE call_transcription_sessions SET disconnected_at=now()-interval '65 seconds',
+        recovery_attempts=3,completed_version=1 WHERE session_id='private-linked';
+        INSERT INTO call_transcription_versions(session_id,version,encrypted_evidence,capture_gaps)
+        VALUES ('private-linked',1,'private-evidence','[]')`)
       const response = await GET(request())
       expect(response.headers.get('cache-control')).toBe('no-store')
       const report = await response.json()
@@ -188,7 +192,10 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
           actualUsdMicros: null,
           estimatedUsdMicros: 25000,
         },
-        alerts: ['missing-tracks'],
+        recoveryAttempts: 2,
+        finalizationMs: { count: 1, max: 65000 },
+        missingTracks: 0,
+        alerts: ['slow-finalization'],
       })
       expect(warnings).toHaveBeenCalledWith('transcription-health', report)
       expect(

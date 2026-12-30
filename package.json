@@ -27,7 +27,7 @@
     "db:migrate:production-schema": "node scripts/migrate-production-schema.mjs",
     "leads:historical": "tsx scripts/backfill-historical-leads.ts",
     "test": "vitest",
-    "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts lib/dal.test.ts app/api/cron/transcription-health/route.test.ts",
+    "test:db:runtime": "BILLBOARD_DB_TEST=1 vitest run db/index.test.ts lib/dal.test.ts app/api/cron/transcription-health/route.test.ts app/api/call-transcription/finalization.test.ts",
     "test:db": "BILLBOARD_MIGRATION_TEST=1 vitest run scripts/migrate-dev.test.ts",
     "test:db:tracking": "BILLBOARD_TRACKING_TEST=1 vitest run lib/lead-tracking.test.ts scripts/backfill-historical-leads.test.ts",
     "test:db:attachments": "BILLBOARD_ATTACHMENT_TEST=1 vitest run lib/lead-attachment-capture.test.ts lib/lead-email-capture.test.ts app/api/nutshell/create-lead/notes.test.ts",
