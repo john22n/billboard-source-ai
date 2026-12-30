@@ -2,14 +2,24 @@ import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
 import twilio from 'twilio'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { POST as assign } from '../assignment/route'
+import { POST as conference } from '../call-complete/route'
+import { POST as screen } from '../cell-screen/route'
+import { POST as confirm } from '../cell-screen-accept/route'
 import { POST as dial } from '../simultaneous-dial/route'
 import { POST as answer } from './route'
 
 const provider = vi.hoisted(() => ({
+  cell: vi.fn(),
   create: vi.fn(),
   calls: vi.fn(),
   fetch: vi.fn(),
   update: vi.fn(),
+}))
+vi.mock('@/lib/dal', () => ({ getUserCellPhoneByEmail: provider.cell }))
+const pending: Array<() => Promise<void>> = []
+vi.mock('next/server', () => ({
+  after: (run: () => Promise<void>) => pending.push(run),
 }))
 vi.mock('server-only', () => ({}))
 vi.mock('twilio', async (original) => {
@@ -107,6 +117,7 @@ async function offer(reservationSid: string) {
 }
 
 beforeAll(async () => {
+  vi.stubEnv('TASKROUTER_ACTIVITY_AVAILABLE_SID', 'WAavailable')
   vi.stubEnv('TWILIO_ACCOUNT_SID', account)
   vi.stubEnv('TWILIO_AUTH_TOKEN', token)
   vi.stubEnv('TWILIO_INTELLIGENCE_SERVICE_SID', 'GAtest')
@@ -123,6 +134,7 @@ beforeAll(async () => {
   await pool.query(
     `CREATE TABLE "User" (id varchar(21) PRIMARY KEY, taskrouter_worker_sid text); INSERT INTO "User" VALUES ('rep','WKrep')`,
   )
+  await pool.query(readFileSync('drizzle/0034_call_transcription.sql', 'utf8'))
 })
 
 afterAll(async () => {
@@ -138,9 +150,6 @@ it.skipIf(!enabled)(
   'replays signed events only to the accepting rep, preserving repeated speech and late finals',
   async () => {
     const connect = await offer('WRaccepted')
-    await pool.query(
-      readFileSync('drizzle/0034_call_transcription.sql', 'utf8'),
-    )
     const { GET } = await import(snapshotEntry)
     const { POST } = await import(eventEntry)
     const read = (suffix = '') =>
@@ -269,5 +278,182 @@ it.skipIf(!enabled)(
       new Request(`${origin}/api/call-transcription?sessionId=WRfailed`),
     )
     expect((await failure.json()).status).toBe('start-failed')
+  },
+)
+
+it.each(['main', 'direct'])(
+  'pins the %s conference invitation before a worker joins',
+  async (callType) => {
+    vi.stubEnv('TWILIO_LIVE_TRANSCRIPTION_ENABLED', 'true')
+    provider.cell.mockResolvedValue(null)
+    const result = await (
+      await assign(
+        signed(`${origin}/api/taskrouter/assignment`, {
+          AccountSid: account,
+          TaskSid: 'WTtask',
+          WorkspaceSid: 'WSworkspace',
+          WorkerSid: 'WKrep',
+          ReservationSid: 'WRjoin',
+          WorkerAttributes: JSON.stringify({ contact_uri: 'client:rep' }),
+          TaskAttributes: JSON.stringify({ callType, call_sid: 'CAparent' }),
+        }),
+      )
+    ).json()
+    expect(result.to).toBe('client:rep?transcriptionSession=WRjoin')
+  },
+)
+
+it.skipIf(!enabled).each([
+  ['main', 'cell'],
+  ['direct', 'cell'],
+  ['main', 'browser'],
+  ['direct', 'browser'],
+  ['main', 'conference'],
+  ['direct', 'conference'],
+])(
+  'reads only the %s %s winning leg after duplicate callbacks',
+  async (callType, channel) => {
+    const id = `WR${callType}${channel}`
+    const parent = `CAparent${id}`
+    const leg = `CArep${id}`
+    let attributes = '{}'
+    provider.update.mockImplementation(({ attributes: next }) => {
+      attributes = next
+    })
+    provider.fetch.mockImplementation(async () => ({
+      assignmentStatus: 'assigned',
+      attributes,
+    }))
+    provider.cell.mockResolvedValue(
+      channel === 'conference' ? null : '+12025550123',
+    )
+    let callback = ''
+    provider.create.mockImplementation(async (options) => {
+      callback = options.statusCallbackUrl
+      return { sid: `GT${id}` }
+    })
+    vi.stubEnv('TWILIO_LIVE_TRANSCRIPTION_ENABLED', 'true')
+    const offer = await (
+      await assign(
+        signed(`${origin}/api/taskrouter/assignment`, {
+          AccountSid: account,
+          TaskSid: 'WTtask',
+          WorkspaceSid: 'WSworkspace',
+          WorkerSid: 'WKrep',
+          ReservationSid: id,
+          WorkerAttributes: JSON.stringify({ email: 'rep@example.test' }),
+          TaskAttributes: JSON.stringify({
+            callType,
+            call_sid: parent,
+            ...(callType === 'direct'
+              ? {
+                  primary_owner: 'missed@example.test',
+                  excluded_workers: ['WKmissed'],
+                  attempt_count: 1,
+                }
+              : {}),
+          }),
+        }),
+      )
+    ).json()
+    const fields = { AccountSid: account, CallSid: leg, ParentCallSid: parent }
+    if (channel === 'conference') {
+      vi.stubEnv('TWILIO_LIVE_TRANSCRIPTION_ENABLED', 'false')
+      attributes = JSON.stringify({
+        ...JSON.parse(attributes),
+        conference: {
+          sid: 'CFtest',
+          participants: { customer: parent, worker: leg },
+        },
+      })
+      for (const event of ['conference-start', 'conference-start']) {
+        expect(
+          (
+            await conference(
+              signed(offer.conference_status_callback, {
+                AccountSid: account,
+                ConferenceSid: 'CFtest',
+                StatusCallbackEvent: event,
+              }),
+            )
+          ).status,
+        ).toBe(200)
+      }
+    } else {
+      const xml = await (
+        await dial(signed(offer.url, { AccountSid: account }))
+      ).text()
+      vi.stubEnv('TWILIO_LIVE_TRANSCRIPTION_ENABLED', 'false')
+      const browser = xml
+        .match(/<Client statusCallback="([^"]+)/)![1]
+        .replaceAll('&amp;', '&')
+      const cell = xml
+        .match(/<Number url="([^"]+)/)![1]
+        .replaceAll('&amp;', '&')
+      const prompt = await (await screen(signed(cell, fields))).text()
+      const action = prompt
+        .match(/action="([^"]+)/)![1]
+        .replaceAll('&amp;', '&')
+      const press = (Digits: string) =>
+        confirm(signed(action, { ...fields, Digits }))
+      expect(await (await press('2')).text()).toContain('<Hangup/>')
+      expect(callback).toBe('')
+      if (channel === 'cell') {
+        expect(await (await press('1')).text()).toContain(
+          '<Response></Response>',
+        )
+        expect(callback).toBe('')
+        await Promise.all(pending.splice(0).map((run) => run()))
+        await press('1')
+      }
+      await answer(
+        signed(browser, {
+          ...fields,
+          CallSid: channel === 'cell' ? 'CAloser' : leg,
+          CallStatus: 'in-progress',
+        }),
+      )
+      await Promise.all(pending.splice(0).map((run) => run()))
+    }
+    expect(JSON.parse(attributes).call_offer).toMatchObject({
+      status: 'answered',
+      transcriptionSession: id,
+    })
+    expect(callback).toContain(`sessionId=${id}`)
+    const { POST } = await import(eventEntry)
+    const { GET } = await import(snapshotEntry)
+    for (const [index, track] of [
+      'inbound_track',
+      'outbound_track',
+    ].entries()) {
+      const response = await POST(
+        signed(callback, {
+          AccountSid: account,
+          CallSid: leg,
+          TranscriptionSid: `GT${id}`,
+          SequenceId: String(index + 1),
+          Timestamp: `2026-01-01T10:00:0${index}.000Z`,
+          TranscriptionEvent: 'transcription-content',
+          Final: 'true',
+          Track: track,
+          TranscriptionData: JSON.stringify({
+            transcript: index ? 'Denver' : 'Hello',
+          }),
+        }),
+      )
+      expect(response.status).toBe(204)
+    }
+    const snapshot = await GET(
+      new Request(`${origin}/api/call-transcription?sessionId=${id}`),
+    )
+    expect((await snapshot.json()).turns).toMatchObject([
+      { speaker: 'agent', text: 'Hello' },
+      { speaker: 'caller', text: 'Denver' },
+    ])
+    const sessions = await pool.query(
+      'SELECT leg_sid FROM call_transcription_sessions WHERE parent_call_sid=$1',
+      [parent],
+    )
+    expect(sessions.rows).toEqual([{ leg_sid: leg }])
   },
 )
