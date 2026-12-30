@@ -14,6 +14,7 @@ const provider = vi.hoisted(() => ({
   create: vi.fn(),
   calls: vi.fn(),
   fetch: vi.fn(),
+  participants: vi.fn(),
   update: vi.fn(),
 }))
 vi.mock('@/lib/dal', () => ({ getUserCellPhoneByEmail: provider.cell }))
@@ -45,6 +46,7 @@ vi.mock('twilio', async (original) => {
           },
         },
         calls: provider.calls,
+        conferences: () => ({ participants: { list: provider.participants } }),
       }),
       sdk.default,
     ),
@@ -366,19 +368,31 @@ it.skipIf(!enabled).each([
           participants: { customer: parent, worker: leg },
         },
       })
-      for (const event of ['conference-start', 'conference-start']) {
-        expect(
-          (
-            await conference(
-              signed(offer.conference_status_callback, {
-                AccountSid: account,
-                ConferenceSid: 'CFtest',
-                StatusCallbackEvent: event,
-              }),
-            )
-          ).status,
-        ).toBe(200)
-      }
+      const notify = (event: string) =>
+        conference(
+          signed(offer.conference_status_callback, {
+            AccountSid: account,
+            ConferenceSid: 'CFtest',
+            StatusCallbackEvent: event,
+          }),
+        )
+      const connected = [parent, leg].map((callSid) => ({
+        callSid,
+        status: 'connected',
+        hold: false,
+      }))
+      provider.participants
+        .mockResolvedValueOnce([
+          ...connected,
+          { callSid: 'CAother', status: 'connected' },
+        ])
+        .mockResolvedValue(connected)
+      expect((await notify('conference-start')).status).toBe(200)
+      expect(callback).toBe('')
+      const event =
+        callType === 'direct' ? 'participant-join' : 'conference-start'
+      expect((await notify(event)).status).toBe(200)
+      expect((await notify(event)).status).toBe(200)
     } else {
       const xml = await (
         await dial(signed(offer.url, { AccountSid: account }))
