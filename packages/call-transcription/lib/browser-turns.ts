@@ -55,7 +55,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
   const deltas = new Map<string, string>()
 
   function reportMissingSpeech(window?: AudioWindow) {
-    if (window?.trailingSilenceMs !== undefined) gap('transcription-failed')
+    if (window && audio.heardSpeech(window)) gap('transcription-failed')
   }
 
   function complete(id: string, transcript?: string) {

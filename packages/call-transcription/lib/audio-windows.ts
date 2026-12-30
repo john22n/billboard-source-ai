@@ -30,6 +30,7 @@ export function trackAudioWindows(
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
   const awaitingResponseSince = new WeakMap<AudioWindow, number>()
+  const speechWindows = new WeakSet<AudioWindow>()
   const isSpeech = createSpeechDetector()
   let sequence = 0
   let windowStartedAt = Date.now()
@@ -60,7 +61,7 @@ export function trackAudioWindows(
 
   function current(): AudioWindow {
     const now = Date.now()
-    return {
+    const window = {
       timestamp: speechStartedAt ?? now,
       peakRms: missingSamples ? undefined : peakRms,
       windowMs: now - windowStartedAt,
@@ -69,6 +70,8 @@ export function trackAudioWindows(
           ? undefined
           : now - lastVoiceAt,
     }
+    if (lastVoiceAt !== undefined) speechWindows.add(window)
+    return window
   }
 
   function reset() {
@@ -133,6 +136,7 @@ export function trackAudioWindows(
 
   return {
     tick,
+    heardSpeech: (window: AudioWindow) => speechWindows.has(window),
     setupSpeech() {
       measure()
       const heardSpeech = speechStartedAt !== undefined
