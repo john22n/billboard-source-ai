@@ -26,6 +26,10 @@
       "schedule": "0 0 * * *"
     },
     {
+      "path": "/api/cron/transcription-health",
+      "schedule": "*/5 * * * *"
+    },
+    {
       "path": "/api/cron/set-workers-offline",
       "schedule": "0 0,1 * * *"
     },

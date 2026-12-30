@@ -8,9 +8,12 @@ import {
   recordTwilioEvent,
   readTwilioSnapshot,
 } from '@/packages/call-transcription/server'
+import {
+  reportTwilioSessions,
+  type TwilioSessionObservation,
+} from '@/packages/call-transcription/operations'
+import { GET } from './route'
 
-const routePath = './route'
-const operationsPath = '@/packages/call-transcription/operations'
 const request = (token = 'private-token') =>
   new Request('https://example.test', {
     headers: { authorization: `Bearer ${token}` },
@@ -21,9 +24,8 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-it('counts each session once, replacing estimates with actual charges and separating delivery from capture', async () => {
-  const { reportTwilioSessions } = await import(operationsPath)
-  const captured = {
+it('counts each session once, replacing estimates with actual charges and separating delivery from capture', () => {
+  const captured: TwilioSessionObservation = {
     sessionId: 'secret-owner',
     started: true,
     startFailed: false,
@@ -38,7 +40,7 @@ it('counts each session once, replacing estimates with actual charges and separa
   }
   const report = reportTwilioSessions(
     [
-      captured,
+      { ...captured, actualUsdMicros: null, delivery: 'unresolved' },
       captured,
       {
         ...captured,
@@ -77,7 +79,6 @@ it('counts each session once, replacing estimates with actual charges and separa
 })
 
 it('fails closed without scheduler credentials and never logs a database exception', async () => {
-  const { GET } = await import(routePath)
   vi.stubEnv('CRON_SECRET', '')
   expect((await GET(request())).status).toBe(503)
   vi.stubEnv('CRON_SECRET', 'private-token')
@@ -96,7 +97,6 @@ it('fails closed without scheduler credentials and never logs a database excepti
 it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
   'expires only due evidence, reporting encrypted final callbacks once after replay and restart',
   async () => {
-    const { GET } = await import(routePath)
     const directory = mkdtempSync(join(tmpdir(), 'health-'))
     const run = (cmd: string, ...args: string[]) =>
       execFileSync(cmd, ['-D', directory, ...args], { stdio: 'pipe' })
@@ -122,6 +122,7 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         Buffer.alloc(32, 5).toString('base64'),
       )
       vi.stubEnv('TWILIO_ACCOUNT_SID', 'private-account')
+      vi.stubEnv('TWILIO_TRANSCRIPTION_USD_MICROS_PER_MINUTE', '25000')
       const db = await getPgPool()
       await db.query(
         `CREATE TABLE "User" (id varchar(21) PRIMARY KEY); INSERT INTO "User" VALUES ('private-owner')`,
@@ -129,10 +130,16 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       await db.query(
         readFileSync('drizzle/0034_call_transcription.sql', 'utf8'),
       )
+      await db.query(
+        'ALTER TABLE call_transcription_sessions ADD COLUMN next_attempt_at timestamptz',
+      )
       await db.query(`INSERT INTO call_transcription_sessions
       (session_id,account_sid,parent_call_sid,leg_sid,task_sid,worker_sid,inbound_speaker,owner_id,transcription_sid,expires_at)
       SELECT id,'private-account',id,id,id,id,'caller','private-owner',id,expiry FROM
-      (VALUES ('private-linked',null), ('private-future',now()+interval '1 hour'), ('private-due',now())) AS sessions(id,expiry)`)
+      (VALUES ('private-linked',null), ('private-future',now()+interval '1 hour'), ('private-due',now()), ('private-pending',now())) AS sessions(id,expiry)`)
+      await db.query(
+        `UPDATE call_transcription_sessions SET next_attempt_at=now() WHERE session_id='private-pending'`,
+      )
       const output = vi.spyOn(console, 'info').mockImplementation(() => {})
       const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {})
       const start = Date.now() - 60000
@@ -175,8 +182,15 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         expired: 1,
         starts: 1,
         firstFinalMs: { count: 1, max: 1500 },
-        usage: { provider: 'twilio', elapsedMs: 60000, actualUsdMicros: null },
+        usage: {
+          provider: 'twilio',
+          elapsedMs: 60000,
+          actualUsdMicros: null,
+          estimatedUsdMicros: 25000,
+        },
+        alerts: ['missing-tracks'],
       })
+      expect(warnings).toHaveBeenCalledWith('transcription-health', report)
       expect(
         JSON.stringify([report, output.mock.calls, warnings.mock.calls]),
       ).not.toContain('private-')
@@ -189,6 +203,7 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       ).toEqual([
         { session_id: 'private-future' },
         { session_id: 'private-linked' },
+        { session_id: 'private-pending' },
       ])
       await closeDb()
       expect(await (await GET(request())).json()).toEqual({
