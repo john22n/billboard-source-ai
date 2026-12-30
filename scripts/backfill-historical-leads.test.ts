@@ -276,23 +276,45 @@ test('web preview distinguishes existing calls from unproven cached leads withou
   })
 })
 
-test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
-  syntheticCrm([1, 2, 5, 6, 7])
+function changeCrmResponse(
+  path: string,
+  change: (data: Awaited<ReturnType<Response['json']>>) => void,
+) {
   const provider = fetch
-  let changed = false
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const response = await provider(input, init)
-    if (new URL(input).pathname !== '/rest/events') return response
+    if (new URL(input).pathname !== path) return response
     const data = await response.json()
+    change(data)
+    return Response.json(data)
+  })
+}
+
+function handoffCrm(
+  ids: number[],
+  overrides: Map<
+    number,
+    {
+      replacement?: string
+      deletion?: string
+      wrongOwner?: boolean
+      lateDeletion?: boolean
+      deleteReplacement?: boolean
+    }
+  >,
+) {
+  syntheticCrm(ids)
+  changeCrmResponse('/rest/events', (data) => {
     const root = data.payloads[0]
     const leadId = parseInt(root.links.assignmentEntity)
+    const scenario = overrides.get(leadId) ?? {}
     const next = `${leadId}9-assignments`
     data.payloads.push({
       ...root,
       id: next,
       links: {
         ...root.links,
-        assigneeEntity: leadId === 5 ? '22-users' : '21-users',
+        assigneeEntity: scenario.wrongOwner ? '22-users' : '21-users',
         replacedEntityAssignment: root.id,
       },
     })
@@ -300,24 +322,82 @@ test('historical handoffs require a paired deletion and preserve the original as
       {
         ...data.events[1],
         action: 'delete',
-        id: `${leadId}3-events`,
-        createdTime: created + (leadId === 2 ? 61 : 60),
-        links: { payloads: [leadId === 6 ? next : root.id] },
+        id: scenario.deletion ?? `${leadId}3-events`,
+        createdTime: created + (scenario.lateDeletion ? 61 : 60),
+        links: { payloads: [scenario.deleteReplacement ? next : root.id] },
       },
       {
         ...data.events[1],
-        id: `${leadId}${changed && leadId === 7 ? 5 : 4}-events`,
+        id: scenario.replacement ?? `${leadId}4-events`,
         createdTime: created + 60,
         links: { payloads: [next] },
       },
     )
-    return Response.json(data)
   })
+}
+
+test.each(['deletion', 'replacement'] as const)(
+  'rejects a shared %s event in the preview',
+  async (kind) => {
+    handoffCrm(
+      [1, 2],
+      new Map([
+        [1, { [kind]: '99-events' }],
+        [2, { [kind]: '99-events' }],
+      ]),
+    )
+    await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+      'identity_mismatch',
+    )
+    await expect(files.stat(manifest)).rejects.toMatchObject({ code: 'ENOENT' })
+  },
+)
+
+test('cron checks handoffs against the frozen events of leads outside the current batch', async () => {
+  const ids = Array.from({ length: 26 }, (_, i) => i + 10)
+  const changes = new Map<number, { replacement: string }>()
+  handoffCrm(ids, changes)
+  const { digest } = await backfillHistoricalLeads(args)
+  changes.set(10, { replacement: '353-events' })
+  await expect(enrollOrReport(approvedArgs(digest))).rejects.toThrow(
+    'cron failed',
+  )
+  expect((await readAudit()).failures.at(-1).reason).toBe('identity_mismatch')
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+})
+
+test('a later preview cannot reuse an enrolled handoff event as an initial assignment', async () => {
+  handoffCrm([1], new Map([[1, { replacement: '21-events' }]]))
+  const { digest } = await backfillHistoricalLeads(args)
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    1,
+  ])
+  syntheticCrm([2])
+  await expect(
+    backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.next`]),
+  ).rejects.toThrow('identity_mismatch')
+})
+
+test('rejects a handoff event already stored on another lead’s notification', async () => {
+  handoffCrm([2], new Map([[2, { deletion: '11-events' }]]))
+  await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-09-01')`)
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+    'identity_mismatch',
+  )
+})
+
+test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
+  const changes: Parameters<typeof handoffCrm>[1] = new Map()
+  changes.set(2, { lateDeletion: true })
+  changes.set(5, { wrongOwner: true })
+  changes.set(6, { deleteReplacement: true })
+  handoffCrm([1, 2, 5, 6, 7], changes)
   const { digest } = await backfillHistoricalLeads(args)
   expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
     1, 7,
   ])
-  changed = true
+  changes.set(7, { replacement: '75-events' })
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
     1,
   ])
@@ -1020,38 +1100,53 @@ test('enrolls once without notifying, preserves first assignment and reports pen
 })
 
 test('only reviewed legacy calls with matching ownership and near-creation evidence enroll at the original CRM time', async () => {
-  const ids = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  const cases = {
+    valid: 10,
+    unreviewed: 11,
+    cachedAfterInsert: 12,
+    noCreator: 13,
+    wrongOwner: 14,
+    mixedSources: 15,
+    cutoff: 16,
+    beforeCreation: 17,
+    lateInsert: 18,
+    reassigned: 19,
+  }
+  const ids = Object.values(cases)
   syntheticCrm(ids)
-  const provider = fetch
-  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-    const response = await provider(input, init)
-    if (!input.endsWith('/json')) return response
-    const data = await response.json()
+  changeCrmResponse('/api/v1/json', (data) => {
     const lead = data.result
     lead.assignee.emails = [
-      lead.id === 14 ? 'other@example.test' : 'rep@example.test',
+      lead.id === cases.wrongOwner ? 'other@example.test' : 'rep@example.test',
     ]
     lead.sources = [{ id: 111, name: 'Call (GPP2)' }]
-    if (lead.id === 15) lead.sources.push({ id: 112 })
-    if (lead.id === 16) lead.createdTime = '2026-12-04T00:00:00Z'
-    return Response.json(data)
+    if (lead.id === cases.mixedSources) lead.sources.push({ id: 112 })
+    if (lead.id === cases.cutoff) lead.createdTime = '2026-12-04T00:00:00Z'
   })
-  await pool.query(`INSERT INTO "User"(id,email) VALUES ('legacy-rep','rep@example.test');
+  await pool.query(
+    `INSERT INTO "User"(id,email) VALUES ('legacy-rep','rep@example.test')`,
+  )
+  await pool.query(
+    `
     INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
-    SELECT i, CASE WHEN i<>13 THEN 'legacy-rep' END,'rep@example.test',
-      t + CASE i WHEN 12 THEN interval '3.001 seconds' WHEN 17 THEN interval '-1 second' ELSE interval '2 seconds' END,
-      t + CASE i WHEN 18 THEN interval '4 seconds' ELSE interval '3 seconds' END
-    FROM generate_series(10,19) i, LATERAL (SELECT CASE WHEN i=16 THEN timestamp '2026-12-04' ELSE timestamp '2026-09-01' END AS t) times`)
-  writeScope({ legacyCallIds: ids.filter((id) => id !== 11) })
+    SELECT i::int, CASE WHEN scenario<>'noCreator' THEN 'legacy-rep' END,'rep@example.test',
+      t + CASE scenario WHEN 'cachedAfterInsert' THEN interval '3.001 seconds' WHEN 'beforeCreation' THEN interval '-1 second' ELSE interval '2 seconds' END,
+      t + CASE scenario WHEN 'lateInsert' THEN interval '4 seconds' ELSE interval '3 seconds' END
+    FROM jsonb_each_text($1) cases(scenario,i), LATERAL (SELECT CASE WHEN scenario='cutoff' THEN timestamp '2026-12-04' ELSE timestamp '2026-09-01' END AS t) times`,
+    [cases],
+  )
+  writeScope({ legacyCallIds: ids.filter((id) => id !== cases.unreviewed) })
   const { digest } = await backfillHistoricalLeads(args)
   expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
-    10, 19,
+    cases.valid,
+    cases.reassigned,
   ])
   await pool.query(
-    `UPDATE nutshell_leads SET assignee_email='changed@example.test' WHERE nutshell_lead_id=19`,
+    `UPDATE nutshell_leads SET assignee_email='changed@example.test' WHERE nutshell_lead_id=$1`,
+    [cases.reassigned],
   )
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
-    10,
+    cases.valid,
   ])
   expect(
     (
