@@ -189,9 +189,11 @@ function syntheticCrm(
   })
 }
 
+const reviewedExclusions = [101, 102, 103, 104, 105, 106]
 const teamScope = {
   assigneeId: undefined,
   assigneeIds: ['Users:21', 'Users:22'],
+  excludedLeadIds: reviewedExclusions,
 }
 
 function writeScope(overrides: Record<string, unknown> = {}) {
@@ -456,18 +458,35 @@ test('rejects a handoff event already stored on another lead’s notification', 
   )
 })
 
-test('a one-second gap is allowed only after deletion and frozen during approval', async () => {
-  handoffCrm([1, 2, 5], new Map())
-  let gap = 1
+test('single-rep handoffs still require a same-second replacement', async () => {
+  handoffCrm([1], new Map())
+  changeCrmResponse('/rest/events', (data) => {
+    data.events[1].createdTime++
+  })
+  expect((await backfillHistoricalLeads(args)).report).toMatchObject({
+    selected: 0,
+    held: 1,
+  })
+})
+
+test('a team handoff allows one second after deletion and freezes both times', async () => {
+  const cases = { valid: 1, late: 2, changed: 5 }
+  writeScope(teamScope)
+  handoffCrm([...Object.values(cases), ...reviewedExclusions], new Map())
+  const delay = new Map([
+    [cases.valid, 1],
+    [cases.late, 2],
+    [cases.changed, 1],
+  ])
   changeCrmResponse('/rest/events', (data) => {
     const id = parseInt(data.payloads[0].links.assignmentEntity)
-    data.events[1].createdTime += id === 1 ? 1 : id === 2 ? 2 : gap
+    data.events[1].createdTime += delay.get(id) ?? 0
   })
   const { digest, report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({ verifiedWeb: 2, held: 1 })
-  gap = 0
+  delay.set(cases.changed, 0)
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
-    1,
+    cases.valid,
   ])
 })
 
@@ -607,33 +626,84 @@ test('a database pause during provider checks prevents the pending enrollment an
   ).toEqual([{ status: 'paused' }])
 })
 
-test('a reviewed exclusion stays out of team enrollment even with unreadable history', async () => {
-  syntheticCrm([1, 3])
-  writeScope({ ...teamScope, excludedLeadIds: [1] })
+test.each([
+  ['missing', undefined],
+  ['too few', reviewedExclusions.slice(1)],
+  ['duplicate', [...reviewedExclusions.slice(1), reviewedExclusions[1]]],
+  ['unmatched', [...reviewedExclusions.slice(1), 999]],
+  ['extra', [...reviewedExclusions, 3]],
+  ['non-web', reviewedExclusions],
+] as const)(
+  'rejects team approval with %s exclusions',
+  async (scenario, excludedLeadIds) => {
+    syntheticCrm([...reviewedExclusions, 3])
+    if (scenario === 'non-web')
+      changeCrmResponse('/api/v1/json', (data) => {
+        if (data.result.id === reviewedExclusions[0])
+          data.result.sources = [{ id: 111 }]
+      })
+    writeScope({ ...teamScope, excludedLeadIds })
+    const { digest } = await backfillHistoricalLeads(args)
+    await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
+      'approval_mismatch',
+    )
+    expect(
+      (await pool.query('SELECT FROM historical_lead_runs')).rowCount,
+    ).toBe(0)
+  },
+)
+
+test('cron pauses a stored team run when its six exclusions differ from the preview despite a matching digest', async () => {
+  syntheticCrm([...reviewedExclusions, 3])
+  writeScope(teamScope)
+  const { digest } = await backfillHistoricalLeads(args)
+  await backfillHistoricalLeads(approvedArgs(digest))
+  const saved = JSON.parse(readFileSync(manifest, 'utf8'))
+  saved.scope.excludedLeadIds[0] = 999
+  await pool.query(
+    `UPDATE historical_lead_runs SET manifest=$1,
+      audit=jsonb_set(audit,'{approval}',to_jsonb(encode(sha256(convert_to($1,'UTF8')),'hex')))`,
+    [JSON.stringify(saved)],
+  )
+  expect((await cron()).ok).toBe(false)
+  expect(
+    (await pool.query('SELECT status FROM historical_lead_runs')).rows,
+  ).toEqual([{ status: 'paused' }])
+  expect((await pool.query('SELECT FROM tracking_candidates')).rowCount).toBe(0)
+  expect((await pool.query('SELECT FROM lead_tracking_inbox')).rowCount).toBe(0)
+})
+
+test('reviewed exclusions stay out of team enrollment even with unreadable history', async () => {
+  syntheticCrm([...reviewedExclusions, 3])
+  writeScope(teamScope)
   changeCrmResponse('/rest/events', (data) => {
-    if (data.events[0].links.payloads[0] === '1-leads') data.events = null
+    if (data.events[0].links.payloads[0] !== '3-leads') data.events = null
   })
   const { digest, report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({
-    previewed: 2,
+    previewed: 7,
     selected: 1,
-    excluded: 1,
-    reasons: { reviewed_exclusion: 1 },
+    excluded: 6,
+    reasons: { reviewed_exclusion: 6 },
   })
-  syntheticCrm([1, 3])
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
     3,
   ])
 })
 
 test('team approval freezes current owners and shares 75 daily slots across reps', async () => {
+  const transferredLead = 1
+  const outsideRoster = 2
+  const outsideWindow = 4
+  const deferred = 78
   const ids = Array.from({ length: 78 }, (_, i) => i + 1)
   writeScope(teamScope)
-  syntheticCrm(ids)
+  syntheticCrm([...ids, ...reviewedExclusions])
   let transferred = false
   changeCrmResponse('/api/v1/json', (data) => {
-    if (data.result.id === 2) data.result.assignee.id = 23
-    if (transferred && data.result.id === 1) data.result.assignee.id = 22
+    if (data.result.id === outsideRoster) data.result.assignee.id = 23
+    if (transferred && data.result.id === transferredLead)
+      data.result.assignee.id = 22
   })
   const { digest, report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({
@@ -654,7 +724,12 @@ test('team approval freezes current owners and shares 75 daily slots across reps
       unfinished: 1,
     })
     expect(first.enrolledLeadIds).toEqual(
-      ids.filter((id) => ![1, 2, 4, 78].includes(id)),
+      ids.filter(
+        (id) =>
+          ![transferredLead, outsideRoster, outsideWindow, deferred].includes(
+            id,
+          ),
+      ),
     )
     expect((await tick()).report.newlyEnrolled).toBe(74)
     clock.mockReturnValue(Date.now() + 86400000)
@@ -1140,8 +1215,9 @@ test.each([
 ] as const)(
   'rejects a shared assignment event during %s before enrollment (%s)',
   async (phase, owners, secondLead) => {
-    if (owners === 'different owners') writeScope(teamScope)
-    syntheticCrm([1, secondLead])
+    const team = owners === 'different owners'
+    if (team) writeScope(teamScope)
+    syntheticCrm([1, secondLead, ...(team ? reviewedExclusions : [])])
     const command =
       phase === 'cron'
         ? approvedArgs((await backfillHistoricalLeads(args)).digest)
@@ -1260,8 +1336,9 @@ test('team recovery accepts reviewed calls through December 4 within ten seconds
   const eligible = Array.from({ length: 24 }, (_, i) => i + 13)
   const reviewed = [...eligible, lateInsert, atCutoff]
   const ids = [...reviewed, unreviewed]
-  syntheticCrm(ids)
+  syntheticCrm([...ids, ...reviewedExclusions])
   changeCrmResponse('/api/v1/json', (data) => {
+    if (reviewedExclusions.includes(data.result.id)) return
     data.result.assignee.emails = ['team@example.test']
     data.result.sources = [{ id: 111, name: 'Call (GPP2)' }]
     data.result.createdTime =

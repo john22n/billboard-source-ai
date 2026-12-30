@@ -259,13 +259,14 @@ const olderCursor =
   'https://app.nutshell.com/rest/events?entity_id=101-leads&events=assignments&limit=30&max_id=502-events&max_time=1800000001'
 
 it.each([
-  ['leads', 'action', true, 'eligible'],
-  ['leads', 'action', false, 'pending'],
-  ['leads', 'create', true, 'pending'],
-  ['assignments', 'create', true, 'pending'],
+  ['leads', 'action', 'team', 'eligible'],
+  ['leads', 'action', 'single', 'pending'],
+  ['leads', 'action', 'live', 'pending'],
+  ['leads', 'create', 'team', 'pending'],
+  ['assignments', 'create', 'team', 'pending'],
 ] as const)(
-  'handles embedded %s %s payloads with historical mode %s',
-  async (payloadType, action, historical, status) => {
+  'handles embedded %s %s payloads in %s mode',
+  async (payloadType, action, mode, status) => {
     const extra = {
       ...history.events[0],
       id: '503-events',
@@ -285,40 +286,51 @@ it.each([
         email: 'sky@example.test',
         apiKey: 'key',
         fetcher,
-        historicalOwner: historical ? '301-users' : undefined,
+        historicalOwner: mode === 'live' ? undefined : '301-users',
+        ...(mode === 'team' && { teamBackfill: true }),
       }),
     ).toMatchObject({ status })
   },
 )
 
-it('bounds a historical cursor with a higher event ID and strictly older time to the observed page', async () => {
-  const previous = olderCursor
-    .replace('502-events', '540-events')
-    .replace('1800000001', '1800000000')
-  const fetcher = vi
-    .fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json(lead))
-    .mockResolvedValueOnce(
-      Response.json({
-        ...history,
-        events: history.events.slice(1),
-        meta: { previous },
-      }),
-    )
-    .mockResolvedValueOnce(Response.json(history))
-  expect(
-    await hydrateLead('101-leads', {
+it.each(['single', 'team'])(
+  'checks a higher-ID, strictly older cursor in %s mode',
+  async (mode) => {
+    const previous = olderCursor
+      .replace('502-events', '540-events')
+      .replace('1800000001', '1800000000')
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(lead))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...history,
+          events: history.events.slice(1),
+          meta: { previous },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(history))
+    const result = await hydrateLead('101-leads', {
       cutoff: new Date('2026-01-01Z'),
       email: 'sky@example.test',
       apiKey: 'key',
       fetcher,
       historicalOwner: '301-users',
-    }),
-  ).toMatchObject({ status: 'eligible' })
-  const params = new URL(String(fetcher.mock.calls[2][0])).searchParams
-  expect(params.get('max_id')).toBe('502')
-  expect(params.get('max_time')).toBe('1800000001')
-})
+      ...(mode === 'team' && { teamBackfill: true }),
+    })
+    if (mode === 'single') {
+      expect(result).toMatchObject({
+        status: 'pending',
+        reason: 'unsafe_history_cursor',
+      })
+      return
+    }
+    expect(result).toMatchObject({ status: 'eligible' })
+    const params = new URL(String(fetcher.mock.calls[2][0])).searchParams
+    expect(params.get('max_id')).toBe('502')
+    expect(params.get('max_time')).toBe('1800000001')
+  },
+)
 
 it('walks only older pages to creation and deduplicates inclusive event/payload/user IDs', async () => {
   const fetcher = vi
