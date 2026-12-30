@@ -1,6 +1,11 @@
 import type { TranscriptItem } from '@/types/sales-call'
 import { liveSession, type Speaker } from './config'
-import { createProjection, type CaptureGap, type RawTurn } from './integrity'
+import {
+  createProjection,
+  speakerNames,
+  type CaptureGap,
+  type RawTurn,
+} from './integrity'
 import { connectRealtime, monitorEnergy } from './browser-transport'
 import { trackTurns } from './browser-turns'
 
@@ -8,6 +13,10 @@ type Sources = Partial<Record<Speaker, MediaStream | null | undefined>>
 type Options = {
   connect?: typeof connectRealtime
   monitor?: typeof monitorEnergy
+}
+
+function liveTrack(stream: Sources[Speaker]) {
+  return stream?.getAudioTracks().find((track) => track.readyState !== 'ended')
 }
 
 export function createLiveCallTranscription({
@@ -21,6 +30,7 @@ export function createLiveCallTranscription({
   >()
   const partials = new Map<string, RawTurn>()
   const gaps: CaptureGap[] = []
+  const unanswered = { agent: 0, caller: 0 }
   let projection = createProjection()
   let finalized = projection.initial
   let generation = 0
@@ -47,6 +57,17 @@ export function createLiveCallTranscription({
       status,
       isCapturing: !!sources,
       isDraining,
+      affectedSpeakers: Object.freeze(
+        (['agent', 'caller'] as const)
+          .filter((speaker) =>
+            gaps.some(
+              (gap) =>
+                gap.speaker === speaker &&
+                gap.reason !== 'telemetry-unavailable',
+            ),
+          )
+          .map((speaker) => speakerNames[speaker]),
+      ),
       partials: visible,
       interimText: interim?.text ?? '',
       interimSpeaker: interim?.speaker ?? null,
@@ -73,6 +94,7 @@ export function createLiveCallTranscription({
       if (capture.aborted) channel.abort()
     }
     gaps.length = 0
+    unanswered.agent = unanswered.caller = 0
     projection = createProjection()
     finalized = projection.initial
     partials.clear()
@@ -111,9 +133,7 @@ export function createLiveCallTranscription({
       }, delay)
       retries.add(timer)
     }
-    const track = stream
-      ?.getAudioTracks()
-      .find((track) => track.readyState !== 'ended')
+    const track = liveTrack(stream)
     if (!stream || !track) {
       retry(250)
       return gap(speaker, 'track-unavailable')
@@ -150,16 +170,20 @@ export function createLiveCallTranscription({
       retry(0)
     }
     track.addEventListener?.('ended', replaceTrack, { signal })
-    let awaitingSpeechSince: number | undefined
+    let awaitingFinalTranscriptSince: number | undefined
+    let emptyResults = 0
+    const oneSided = () => emptyResults >= 3 && unanswered[speaker] >= 3
     const watchTrack = setInterval(() => {
       if (
-        awaitingSpeechSince !== undefined &&
-        Date.now() - awaitingSpeechSince >= 20000
+        awaitingFinalTranscriptSince !== undefined &&
+        Date.now() - awaitingFinalTranscriptSince >= 20000
       )
         return disconnected()
-      const current = sources?.[speaker]
-        ?.getAudioTracks()
-        .find((t) => t.readyState !== 'ended')
+      if (oneSided() && !turns.pending()) {
+        unanswered[speaker] = 0
+        return disconnected()
+      }
+      const current = liveTrack(sources?.[speaker])
       if (track.readyState === 'ended' || current?.id !== track.id)
         replaceTrack()
     }, 250)
@@ -177,7 +201,7 @@ export function createLiveCallTranscription({
       sample,
       gap: (reason) => gap(speaker, reason),
       commit: (eventId, hasSpeech) => {
-        if (hasSpeech) awaitingSpeechSince ??= Date.now()
+        if (hasSpeech) awaitingFinalTranscriptSince ??= Date.now()
         try {
           send({ type: 'input_audio_buffer.commit', event_id: eventId })
         } catch {
@@ -186,9 +210,18 @@ export function createLiveCallTranscription({
       },
       update({ id: item, window, rawText, state }) {
         const id = `${sessionId}:${speaker}:${item}`
-        if (state === 'final' && rawText.trim()) {
-          awaitingSpeechSince = undefined
-          attempt = 0
+        if (state === 'final') {
+          if (rawText.trim()) {
+            awaitingFinalTranscriptSince = undefined
+            emptyResults = 0
+            unanswered[speaker] = 0
+            unanswered[speaker === 'agent' ? 'caller' : 'agent']++
+            attempt = 0
+          } else {
+            emptyResults++
+            if (window.trailingSilenceMs !== undefined || oneSided())
+              gap(speaker, 'transcription-failed')
+          }
         }
         partials.delete(id)
         if (state !== 'partial')
@@ -219,10 +252,7 @@ export function createLiveCallTranscription({
       capture.abort()
       turns.flush()
       if (signal.aborted || !turns.pending()) return channel.abort()
-      let deadline = setTimeout(() => {
-        if (!turns.awaitingTranscript()) return channel.abort()
-        deadline = setTimeout(() => channel.abort(), 8000)
-      }, 2000)
+      const deadline = setTimeout(() => channel.abort(), 10000)
       signal.addEventListener('abort', () => clearTimeout(deadline), {
         once: true,
       })

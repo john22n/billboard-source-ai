@@ -3,7 +3,10 @@ import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
 import { sanitizeCallTranscript } from '@/packages/call-transcription/server'
 import { nutshellRequest } from '@/lib/nutshell'
-import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
+import {
+  deliverInitialLeadNote,
+  noteDeliveryResponse,
+} from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
 import {
   imageReceiptData,
@@ -74,6 +77,7 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
+  affectedSpeakers?: string[]
 }
 
 function validationError(data: NutshellLeadRequest) {
@@ -385,7 +389,7 @@ function buildCustomFields(data: NutshellLeadRequest) {
   return fields
 }
 
-function buildNote(data: NutshellLeadRequest) {
+function buildNoteDetails(data: NutshellLeadRequest) {
   const parts: string[] = []
   if (data.accomplishDetails) parts.push(`Goals: ${data.accomplishDetails}`)
   if (data.targetAudience) parts.push(`Target Audience: ${data.targetAudience}`)
@@ -395,6 +399,20 @@ function buildNote(data: NutshellLeadRequest) {
     parts.push(`Years in Business: ${data.yearsInBusiness}`)
   if (data.website) parts.push('Has Website: Yes')
   if (data.sendOver?.length) parts.push(`Sending: ${data.sendOver.join(', ')}`)
+  return parts
+}
+
+function buildNote(data: NutshellLeadRequest) {
+  const parts = buildNoteDetails(data)
+  const affected = ['Sales Rep', 'Caller'].filter(
+    (label) =>
+      Array.isArray(data.affectedSpeakers) &&
+      data.affectedSpeakers.includes(label),
+  )
+  if (affected.length)
+    parts.push(
+      `[Incomplete transcript: ${affected.join(' and ')} audio may be missing.]`,
+    )
   if (data.transcript?.trim())
     parts.push('', '--- CALL TRANSCRIPT ---', '', data.transcript.trim())
   return parts
@@ -530,11 +548,7 @@ async function createLeadAndPersist(options: {
     accountId,
     imageAttachmentFailed,
     imageAttachmentReceipt,
-    noteDelivery,
-    noteRecovery:
-      noteDelivery && noteDelivery.state !== 'verified' && recoverable
-        ? { leadId, text: noteText }
-        : undefined,
+    ...noteDeliveryResponse(leadId, noteText, noteDelivery, recoverable),
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
       : 'Lead created successfully in Nutshell',

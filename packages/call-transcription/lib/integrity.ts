@@ -142,9 +142,11 @@ function filterTurns(
   }
 }
 
+export const speakerNames = { agent: 'Sales Rep', caller: 'Caller' } as const
+
 function formatSpeech(text: string, speaker?: Speaker) {
   if (!speaker) return text
-  return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
+  return `${speakerNames[speaker]}: ${text}`
 }
 
 export function createProjection() {

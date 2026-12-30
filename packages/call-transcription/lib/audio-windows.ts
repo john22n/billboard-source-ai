@@ -144,7 +144,6 @@ export function trackAudioWindows(
       speechStartedAt ??= Date.now()
       return current()
     },
-    hasAcknowledgedAudio: () => acknowledged.size > 0,
     hasUnfinishedAudio: () =>
       speechStartedAt !== undefined ||
       acknowledged.size > 0 ||

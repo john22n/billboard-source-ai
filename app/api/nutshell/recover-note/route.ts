@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { serverConfig } from '@/lib/config'
-import { recoverLeadNote } from '@/lib/nutshell-notes'
+import { noteDeliveryResponse, recoverLeadNote } from '@/lib/nutshell-notes'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -50,9 +50,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: true,
       leadId,
-      noteDelivery: outcome.noteDelivery,
-      noteRecovery:
-        outcome.noteDelivery.state === 'verified' ? undefined : input.data,
+      ...noteDeliveryResponse(leadId, text, outcome.noteDelivery, true),
     })
   } catch {
     return NextResponse.json(

@@ -39,6 +39,7 @@ import { useMockupStore } from '@/stores/mockupStore'
 import { ArtMockupWizard } from '@/components/mockup/ArtMockupWizard'
 import { useDashboardStore } from '@/stores/dashboardStore'
 import { useAvailableWorkers } from '@/hooks/useAvailableWorkers'
+import type { NoteDelivery } from '@/types/note-delivery'
 
 type NutshellFormData = ReturnType<
   ReturnType<typeof useFormStore.getState>['getFormData']
@@ -100,8 +101,35 @@ type NutshellResult = {
   error?: string
   missingFields?: unknown
   leadId?: number
+  noteDelivery?: NoteDelivery
+  noteRecovery?: { leadId: number; text: string }
+  manualNote?: string
   imageAttachmentFailed?: boolean
   imageAttachmentReceipt?: string
+}
+
+type PendingNote = {
+  draft: number
+  leadId: number
+  text: string
+  action: 'Retry note' | 'Check note' | null
+}
+
+function pendingNote(
+  result: NutshellResult,
+  draft: number,
+  fallback: string,
+): PendingNote | undefined {
+  const { leadId, noteDelivery, noteRecovery } = result
+  if (!leadId || !noteDelivery || noteDelivery.state === 'verified') return
+  if (noteRecovery?.leadId !== leadId)
+    return { draft, leadId, text: result.manualNote ?? fallback, action: null }
+  return {
+    draft,
+    leadId,
+    text: noteRecovery.text,
+    action: noteDelivery.state === 'rejected' ? 'Retry note' : 'Check note',
+  }
 }
 
 type NutshellResponseActions = {
@@ -523,16 +551,11 @@ function CallHeader(props: CallHeaderProps) {
   )
 }
 
-type TabbedBodyProps = {
+type TabbedBodyProps = LeadActionsProps & {
   resetTrigger: number
   callerPhone: string
   validationErrors: string[]
   transcripts: TranscriptionState['transcripts']
-  onNutshellSubmit: () => Promise<void>
-  isSubmittingNutshell: boolean
-  nutshellStatus: 'idle' | 'success' | 'error'
-  nutshellMessage: string
-  onClearAll: () => void
   currentMarketLocation: MarketLocation
   scrollRef: React.RefObject<HTMLDivElement | null>
   partialTranscripts: TranscriptionState['partialTranscripts']
@@ -542,6 +565,7 @@ type TabbedBodyProps = {
 type LeadActionsProps = {
   onNutshellSubmit: () => Promise<void>
   isSubmittingNutshell: boolean
+  notePending: boolean
   nutshellStatus: 'idle' | 'success' | 'error'
   nutshellMessage: string
   onClearAll: () => void
@@ -550,6 +574,7 @@ type LeadActionsProps = {
 function LeadActions({
   onNutshellSubmit,
   isSubmittingNutshell,
+  notePending,
   nutshellStatus,
   nutshellMessage,
   onClearAll,
@@ -587,7 +612,7 @@ function LeadActions({
       <div className="flex gap-2">
         <Button
           onClick={onNutshellSubmit}
-          disabled={isSubmittingNutshell}
+          disabled={isSubmittingNutshell || notePending}
           className="h-7 bg-orange-500 px-3 text-xs font-semibold text-white shadow-lg transition-all duration-200 hover:bg-orange-600 hover:shadow-xl sm:h-9 sm:px-6 sm:text-sm"
         >
           {isSubmittingNutshell ? 'Submitting...' : 'Nutshell'}
@@ -678,6 +703,7 @@ function TabbedBody(props: TabbedBodyProps) {
     transcripts,
     onNutshellSubmit,
     isSubmittingNutshell,
+    notePending,
     nutshellStatus,
     nutshellMessage,
     onClearAll,
@@ -840,6 +866,7 @@ function TabbedBody(props: TabbedBodyProps) {
               <LeadActions
                 onNutshellSubmit={onNutshellSubmit}
                 isSubmittingNutshell={isSubmittingNutshell}
+                notePending={notePending}
                 nutshellStatus={nutshellStatus}
                 nutshellMessage={nutshellMessage}
                 onClearAll={onClearAll}
@@ -1087,13 +1114,17 @@ function useTranscriptExtraction(
 }
 
 function useNutshellSubmission(
-  { formatted, captureGaps, isCapturing, isDraining }: TranscriptionState,
+  { formatted, affectedSpeakers, isCapturing, isDraining }: TranscriptionState,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
   const getFormData = useFormStore((s) => s.getFormData)
   const ballpark = useFormStore((s) => s.ballpark)
   const additionalContacts = useFormStore((s) => s.additionalContacts)
+  const draftEpoch = useFormStore((s) => s.draftEpoch)
+  const [pendingNotes, setPendingNotes] = useState<PendingNote[]>([])
+  const [checking, setChecking] = useState<number | null>(null)
+  const notePending = pendingNotes.some((note) => note.draft === draftEpoch)
   const [isSubmittingNutshell, setIsSubmittingNutshell] = useState(false)
   const [nutshellStatus, setNutshellStatus] = useState<
     'idle' | 'success' | 'error'
@@ -1118,6 +1149,41 @@ function useNutshellSubmission(
     }, 10000)
     return () => clearTimeout(timer)
   }, [nutshellStatus])
+  async function recoverNote(note: PendingNote) {
+    if (checking !== null || !note.action) return
+    dismissToasts()
+    setChecking(note.leadId)
+    try {
+      const response = await fetch('/api/nutshell/recover-note', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ leadId: note.leadId, text: note.text }),
+      })
+      const result: NutshellResult = await response.json()
+      if (!response.ok || result.leadId !== note.leadId || !result.noteDelivery)
+        throw new Error()
+      const pending = pendingNote(result, note.draft, note.text)
+      if (pending) {
+        setPendingNotes((notes) =>
+          notes.map((item) => (item === note ? pending : item)),
+        )
+        showErrorToast(
+          'Note still unverified. Check the existing lead in Nutshell.',
+        )
+        return
+      }
+      setPendingNotes((notes) => notes.filter((item) => item !== note))
+      if (useFormStore.getState().draftEpoch === note.draft) {
+        clearAllWithValidation()
+        onSuccess()
+      }
+      showSuccessToast(`Note verified for lead ${note.leadId}`)
+    } catch {
+      showErrorToast('Could not verify the note. The lead already exists.')
+    } finally {
+      setChecking(null)
+    }
+  }
   const submit = useCallback(async () => {
     dismissToasts()
     if (isCapturing || isDraining) {
@@ -1133,23 +1199,15 @@ function useNutshellSubmission(
     const formData = getFormData()
     const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
-    const affected = (['agent', 'caller'] as const)
-      .filter((speaker) =>
-        captureGaps?.some(
-          (gap) =>
-            gap.speaker === speaker && gap.reason !== 'telemetry-unavailable',
-        ),
-      )
-      .map((speaker) => (speaker === 'agent' ? 'Sales Rep' : 'Caller'))
-    const transcript = affected.length
-      ? `[Incomplete transcript: ${affected.join(' and ')} audio may be missing.]\n${formatted}`
-      : formatted
-    const payload = buildNutshellPayload(
-      formData,
-      ballpark,
-      transcript,
-      additionalContacts,
-    )
+    const payload = {
+      ...buildNutshellPayload(
+        formData,
+        ballpark,
+        formatted,
+        additionalContacts,
+      ),
+      affectedSpeakers,
+    }
     try {
       const response = await fetch('/api/nutshell/create-lead', {
         method: 'POST',
@@ -1169,15 +1227,26 @@ function useNutshellSubmission(
             payload.mockupImage,
           )
       }
+      const pending = response.ok && pendingNote(result, draft, formatted)
+      if (pending) {
+        setPendingNotes((notes) => [...notes, pending])
+        if (result.imageAttachmentFailed)
+          showErrorToast(
+            'Image attachment failed. Retry the image in Creative Studio.',
+          )
+        return
+      }
       handleNutshellResponse(response, result, {
         updateSubmissionStatus: setNutshellStatus,
         updateSubmissionMessage: setNutshellMessage,
         setValidationErrors,
         clearAll: () => {
-          if (stillCurrent) clearAll()
+          if (stillCurrent) {
+            clearAll()
+            onSuccess()
+          }
         },
       })
-      if (response.ok && stillCurrent) onSuccess()
     } catch {
       setNutshellStatus('error')
       setNutshellMessage('Connection failed')
@@ -1189,7 +1258,7 @@ function useNutshellSubmission(
     getFormData,
     ballpark,
     formatted,
-    captureGaps,
+    affectedSpeakers,
     isCapturing,
     isDraining,
     additionalContacts,
@@ -1197,6 +1266,10 @@ function useNutshellSubmission(
     onSuccess,
   ])
   return {
+    pendingNotes,
+    recoverNote,
+    checking,
+    notePending,
     isSubmittingNutshell,
     nutshellStatus,
     nutshellMessage,
@@ -1350,6 +1423,49 @@ function TranscriberContent({
             onRetryExtraction={extraction.retry}
             onClearError={extraction.clearError}
           />
+          {nutshell.pendingNotes.length > 0 && (
+            <div className="max-h-32 shrink-0 overflow-y-auto bg-amber-50 text-amber-950">
+              {nutshell.pendingNotes.map((note) => (
+                <div
+                  key={note.leadId}
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 border-b border-amber-200 px-4 py-2 text-sm"
+                >
+                  <span className="mr-auto">
+                    Lead {note.leadId} created. Note unverified. Copy before
+                    leaving this page.
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(note.text)
+                        showSuccessToast('Note copied')
+                      } catch {
+                        showErrorToast(
+                          'Allow clipboard access to copy this note.',
+                        )
+                      }
+                    }}
+                  >
+                    Copy note
+                  </Button>
+                  {note.action && (
+                    <Button
+                      size="sm"
+                      disabled={nutshell.checking !== null}
+                      onClick={() => nutshell.recoverNote(note)}
+                    >
+                      {nutshell.checking === note.leadId
+                        ? 'Checking…'
+                        : note.action}
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <TabbedBody
             resetTrigger={resetTrigger}
             callerPhone={callerPhone}
@@ -1357,6 +1473,7 @@ function TranscriberContent({
             transcripts={transcription.transcripts}
             onNutshellSubmit={nutshell.submit}
             isSubmittingNutshell={nutshell.isSubmittingNutshell}
+            notePending={nutshell.notePending}
             nutshellStatus={nutshell.nutshellStatus}
             nutshellMessage={nutshell.nutshellMessage}
             onClearAll={nutshell.clearAllWithValidation}

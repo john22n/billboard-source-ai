@@ -12,6 +12,18 @@ import { nutshellRequest } from './nutshell'
 export const noteHash = (text: string) =>
   createHash('sha256').update(text).digest('hex')
 
+export function noteDeliveryResponse(
+  leadId: number,
+  text: string,
+  noteDelivery: NoteDelivery | undefined,
+  recoverable: boolean,
+) {
+  if (!noteDelivery || noteDelivery.state === 'verified')
+    return { noteDelivery }
+  if (!recoverable) return { noteDelivery, manualNote: text }
+  return { noteDelivery, noteRecovery: { leadId, text } }
+}
+
 async function reconcileLeadNote(
   leadId: number,
   text: string,
