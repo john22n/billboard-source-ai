@@ -283,14 +283,17 @@ function assignmentEvents({
     : [assignmentEventId]
 }
 
-async function checkStoredAssignment(
+async function checkStoredAssignments(
   db: PoolClient,
-  evidence: AssignmentEvidence,
+  owners: Map<string, number>,
 ) {
+  if (!owners.size) return
   const conflict = await db.query(
-    `SELECT FROM web_leads WHERE assignment_event_id=ANY($1) AND lead_id<>$2
-     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=ANY($1) AND id<>$3 LIMIT 1`,
-    [assignmentEvents(evidence), evidence.leadId, `${evidence.leadId}-leads`],
+    `WITH claims AS (SELECT * FROM unnest($1::text[], $2::int[]) AS c(event_id, owner_id))
+     SELECT FROM claims c JOIN web_leads w ON w.assignment_event_id=c.event_id WHERE w.lead_id<>c.owner_id
+     UNION ALL SELECT FROM claims c JOIN lead_notifications n ON n.assignment_event_id=c.event_id
+     WHERE n.id<>c.owner_id::text || '-leads' LIMIT 1`,
+    [[...owners.keys()], [...owners.values()]],
   )
   if (conflict.rowCount) throw new HistoricalLeadError('identity_mismatch')
 }
@@ -317,7 +320,7 @@ export function callEvidence(
 }
 
 export async function checkEnrollmentEvidence(
-  db: PoolClient,
+  { db, assignmentOwners }: RunContext,
   candidate: VerifiedCandidate,
 ) {
   const local = await readLocal(db, candidate.leadId, candidate.createdAt)
@@ -327,8 +330,8 @@ export async function checkEnrollmentEvidence(
     !callEvidence(candidate).matches(local)
   )
     return 'evidence_changed' as const
+  await checkStoredAssignments(db, assignmentOwners)
   if (candidate.decision === 'verifiedWeb') {
-    await checkStoredAssignment(db, candidate)
     if (
       noticeConflicts(local, {
         assigneeId: candidate.initialAssignee,
@@ -354,21 +357,15 @@ function registerAssignment(
   }
 }
 
-export function registerApprovedAssignments(
-  assignmentOwners: Map<string, number>,
+export async function checkAssignmentClaims(
+  context: RunContext,
   candidates: Candidate[],
 ) {
+  const { db, scope, assignmentOwners } = context
   for (const candidate of candidates) {
-    if (candidate.decision === 'verifiedWeb')
+    if ('assignmentEventId' in candidate)
       registerAssignment(assignmentOwners, candidate)
   }
-}
-
-export async function loadEnrolledHandoffs({
-  db,
-  scope,
-  assignmentOwners,
-}: RunContext) {
   const { rows } = await db.query<{ evidence: AssignmentEvidence }>(
     `SELECT evidence FROM historical_lead_runs r
      CROSS JOIN LATERAL jsonb_array_elements(r.manifest::jsonb->'candidates') AS entries(evidence)
@@ -378,6 +375,7 @@ export async function loadEnrolledHandoffs({
   )
   for (const { evidence } of rows)
     registerAssignment(assignmentOwners, evidence)
+  await checkStoredAssignments(db, assignmentOwners)
 }
 
 const heldWebReasons = new Set<HydrationPendingReason>([
@@ -426,7 +424,12 @@ async function verifyWeb(
     ...(web.reassignment && { reassignment: web.reassignment }),
   }
   registerAssignment(context.assignmentOwners, verified)
-  await checkStoredAssignment(db, verified)
+  await checkStoredAssignments(
+    db,
+    new Map(
+      assignmentEvents(verified).map((eventId) => [eventId, candidate.leadId]),
+    ),
+  )
   if (noticeConflicts(local, web))
     return { ...verified, reason: 'notice_conflict' }
   return {
@@ -449,9 +452,11 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   if (response.error || lead.id !== leadId)
     throw new HistoricalLeadError('identity_mismatch')
   const created = new Date(lead.createdTime)
+  if (lead.assignee?.entityType !== 'Users') return null
+  const rpcOwner = `Users:${lead.assignee.id}`
+  const restOwner = `${lead.assignee.id}-users`
   if (
-    lead.assignee?.entityType !== 'Users' ||
-    `Users:${lead.assignee.id}` !== scope.assigneeId ||
+    rpcOwner !== scope.assigneeId ||
     created < new Date(scope.start) ||
     created >= new Date(scope.end)
   )
@@ -460,7 +465,7 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
     created,
     sourceIds: lead.sources.map((s) => s.id).sort(),
     sources: lead.sources,
-    historicalOwner: `${lead.assignee.id}-users`,
+    historicalOwner: restOwner,
     emails: lead.assignee.emails,
   }
 }
@@ -561,7 +566,6 @@ export async function historicalCandidates(
   proof: Map<number, Receipt>,
 ) {
   const { signal } = context
-  await loadEnrolledHandoffs(context)
   const ids = await enumerateHistoricalLeads(context)
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {
@@ -569,5 +573,6 @@ export async function historicalCandidates(
     const decision = await classifyHistoricalLead(context, id, proof.get(id))
     if (decision) candidates.push(decision)
   }
+  await checkAssignmentClaims(context, candidates)
   return { sourceCount: ids.size, candidates }
 }

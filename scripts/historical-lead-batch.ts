@@ -15,8 +15,7 @@ import {
   classifyHistoricalLead,
   enumerateHistoricalLeads,
   HistoricalLeadError,
-  loadEnrolledHandoffs,
-  registerApprovedAssignments,
+  checkAssignmentClaims,
   scopeSchema,
   type verifiedReceipts,
   type Candidate,
@@ -149,7 +148,7 @@ async function enroll(
     await db.query(`SET LOCAL lock_timeout='1s'`)
     await checkDatabaseAccount(db, manifest.scope.accountId)
     await checkCooldown(db)
-    const changed = await checkEnrollmentEvidence(db, candidate)
+    const changed = await checkEnrollmentEvidence(context, candidate)
     if (changed) {
       await db.query('ROLLBACK')
       return changed
@@ -358,8 +357,7 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
   let checkingLeadId: number | undefined
   try {
     await checkDatabaseAccount(db, scope.accountId)
-    await loadEnrolledHandoffs(context)
-    registerApprovedAssignments(context.assignmentOwners, manifest.candidates)
+    await checkAssignmentClaims(context, manifest.candidates)
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
     for (const candidate of selected(manifest.candidates)) {
