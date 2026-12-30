@@ -133,6 +133,12 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
       await db.query(
         readFileSync('drizzle/0035_finalize_transcriptions.sql', 'utf8'),
       )
+      await db.query(
+        'CREATE TABLE nutshell_leads (nutshell_lead_id integer PRIMARY KEY)',
+      )
+      await db.query(
+        readFileSync('drizzle/0036_deliver_transcripts.sql', 'utf8'),
+      )
       await db.query(`INSERT INTO call_transcription_sessions
       (session_id,account_sid,parent_call_sid,leg_sid,task_sid,worker_sid,inbound_speaker,owner_id,transcription_sid,expires_at)
       SELECT id,'private-account',id,id,id,id,'caller','private-owner',id,expiry FROM
@@ -176,7 +182,8 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         ),
       ).not.toContain('private-dialogue')
       await db.query(`UPDATE call_transcription_sessions SET disconnected_at=now()-interval '65 seconds',
-        recovery_attempts=3,completed_version=1 WHERE session_id='private-linked';
+        recovery_attempts=3,completed_version=1,delivery_state='verified',delivery_version=1 WHERE session_id='private-linked';
+        UPDATE call_transcription_sessions SET delivery_state='unresolved',expires_at=NULL WHERE session_id='private-future';
         INSERT INTO call_transcription_versions(session_id,version,encrypted_evidence,capture_gaps)
         VALUES ('private-linked',1,'private-evidence','[]')`)
       const response = await GET(request())
@@ -195,7 +202,9 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         recoveryAttempts: 2,
         finalizationMs: { count: 1, max: 65000 },
         missingTracks: 0,
-        alerts: ['slow-finalization'],
+        verifiedNotes: 1,
+        unresolvedDeliveries: 1,
+        alerts: ['slow-finalization', 'unresolved-delivery'],
       })
       expect(warnings).toHaveBeenCalledWith('transcription-health', report)
       expect(
