@@ -12,8 +12,28 @@ import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 export function useOpenAITranscription({
   onStatusChange,
-}: { onStatusChange?: (status: string) => void } = {}) {
+  sessionIssuedAt,
+}: {
+  onStatusChange?: (status: string) => void
+  sessionIssuedAt?: number
+} = {}) {
   const [controller] = useState(() => createLiveCallTranscription())
+  const key = `call-transcription:${sessionIssuedAt}`
+  const savedSession = useCallback(() => {
+    try {
+      return sessionStorage.getItem(key)
+    } catch {
+      return null
+    }
+  }, [key])
+  const clearTranscripts = useCallback(() => {
+    controller.clear()
+    try {
+      sessionStorage.removeItem(key)
+    } catch {
+      return
+    }
+  }, [controller, key])
   const snapshot = useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -24,27 +44,44 @@ export function useOpenAITranscription({
     onStatusChange?.(status),
   )
   useEffect(() => {
-    if (snapshot.status) notifyStatus(snapshot.status)
-  }, [snapshot.status])
+    if (snapshot.status && !snapshot.sessionId) notifyStatus(snapshot.status)
+  }, [snapshot.status, snapshot.sessionId])
+  const followSession = useCallback(
+    (sessionId: string) => {
+      const started = controller.start({ provider: 'twilio', sessionId })
+      try {
+        sessionStorage.setItem(key, sessionId)
+      } catch {
+        return started
+      }
+      return started
+    },
+    [controller, key],
+  )
   const startTranscription = useCallback(
     (call: Call) => {
       const sessionId = call.customParameters?.get('transcriptionSession')
-      if (sessionId) return controller.start({ provider: 'twilio', sessionId })
+      if (sessionId) return followSession(sessionId)
       return controller.start({
         sessionId: call.parameters?.CallSid,
         caller: call.getRemoteStream(),
         agent: call.getLocalStream(),
       })
     },
-    [controller],
+    [controller, followSession],
   )
+  const stopTranscription = useCallback(() => {
+    if (!controller.getSnapshot().sessionId) controller.stop()
+  }, [controller])
   return {
     ...snapshot,
     transcripts: snapshot.turns,
     partialTranscripts: snapshot.partials,
     interimTranscript: snapshot.interimText,
+    savedSession,
+    followSession,
     startTranscription,
-    stopTranscription: controller.stop,
-    clearTranscripts: controller.clear,
+    stopTranscription,
+    clearTranscripts,
   }
 }

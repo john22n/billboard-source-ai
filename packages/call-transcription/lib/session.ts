@@ -1,7 +1,7 @@
 import { createLiveCallTranscription as createOpenAI } from './browser'
+import { followTwilio, type Snapshot } from './twilio-client'
 
 type BrowserSession = ReturnType<typeof createOpenAI>
-type Snapshot = ReturnType<BrowserSession['getSnapshot']>
 type Start =
   | { provider: 'twilio'; sessionId: string }
   | (Parameters<BrowserSession['start']>[0] & {
@@ -23,7 +23,7 @@ export function createLiveCallTranscription({
   const openAI = createOpenAI(options)
   const listeners = new Set<() => void>()
   const empty = openAI.getSnapshot()
-  let state = empty
+  let state: Snapshot = empty
   let sessionId: string | undefined
   let subscription: AbortController | undefined
 
@@ -46,17 +46,20 @@ export function createLiveCallTranscription({
     const { signal } = subscription
     openAI.cancel()
     openAI.clear()
-    publish(Object.freeze({ ...empty, status: 'Connecting transcription...' }))
-    try {
-      if (!subscribeTwilio || !sessionId)
-        throw new Error('Unavailable subscription')
-      await subscribeTwilio(
+    publish(
+      Object.freeze({
+        ...empty,
         sessionId,
-        (snapshot) => {
-          if (!signal.aborted) publish(snapshot)
-        },
-        signal,
-      )
+        status: 'Connecting transcription...',
+      }),
+    )
+    try {
+      if (!sessionId) throw new Error('Unavailable subscription')
+      const receive = (snapshot: Snapshot) => {
+        if (!signal.aborted) publish(snapshot)
+      }
+      if (subscribeTwilio) await subscribeTwilio(sessionId, receive, signal)
+      else followTwilio(sessionId, receive, signal, empty)
     } catch {
       if (signal.aborted) return
       subscription?.abort()
@@ -75,6 +78,7 @@ export function createLiveCallTranscription({
 
   function disconnect() {
     subscription?.abort()
+    sessionId = undefined
     publish(
       Object.freeze({
         ...state,
@@ -91,7 +95,12 @@ export function createLiveCallTranscription({
     start,
     stop: () => (subscription ? disconnect() : openAI.stop()),
     cancel: () => (subscription ? disconnect() : openAI.cancel()),
-    clear: () => (subscription ? publish(empty) : openAI.clear()),
+    clear: () => {
+      if (!subscription) return openAI.clear()
+      subscription.abort()
+      sessionId = undefined
+      publish(empty)
+    },
     appendTurn: openAI.appendTurn,
     getSnapshot: () => state,
     subscribe(listener: () => void) {
