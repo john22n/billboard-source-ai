@@ -21,6 +21,11 @@ vi.mock('twilio', async (original) => {
     default: Object.assign(
       () => ({
         calls: (leg: string) => ({
+          fetch: async () => ({
+            sid: leg,
+            accountSid: 'ACtest',
+            status: 'completed',
+          }),
           transcriptions: { create: async () => ({ sid: `GT${leg}` }) },
         }),
         intelligence: {
@@ -285,6 +290,72 @@ it('does not duplicate a split sentence when a later final is available only in 
   expect(
     (await read()).turns.map(({ text }: { text: string }) => text),
   ).toEqual(['Good morning.', 'Who is calling?', 'Hello?'])
+})
+
+it('recovers a lost disconnect after confirming the leg ended with Twilio', async () => {
+  const { send, read } = await call('WRlost')
+  await send(1, 'started')
+  await send(2, 'stopped')
+  await pool.query(
+    `UPDATE call_transcription_sessions SET created_at=now()-interval '10 minutes' WHERE session_id='WRlost'`,
+  )
+  await runWorker()
+  expect((await read()).status).toBe('complete')
+})
+
+it('aligns spoken currency without losing a separate repetition or counting unrelated extras as recovery', async () => {
+  const { send, read, hangup } = await call('WRmoney')
+  provider.list.mockResolvedValue([
+    {
+      mediaChannel: 2,
+      transcript: 'Budget is $5,000.',
+      sentenceIndex: 0,
+      startTime: '2',
+      sid: 'GXbudget',
+    },
+    {
+      mediaChannel: 1,
+      transcript: 'Goodbye',
+      sentenceIndex: 1,
+      startTime: '40',
+      sid: 'GXend',
+    },
+  ])
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Budget is five thousand dollars')
+  await send(4, 'content', 'inbound_track', 'Goodbye')
+  await send(41, 'stopped')
+  await hangup()
+  await pool.query(
+    `UPDATE call_transcription_sessions SET recovery_attempts=5 WHERE session_id='WRmoney'`,
+  )
+  await runWorker()
+  const snapshot = await read()
+  expect(snapshot.turns.map(({ text }: { text: string }) => text)).toEqual([
+    'Budget is $5,000.',
+    'Goodbye',
+    'Goodbye',
+  ])
+  expect(snapshot.status).toBe('incomplete')
+})
+
+it('does not clear a sequence hole with an extra sentence outside its time range', async () => {
+  const { send, read, hangup } = await call('WRhole')
+  provider.list.mockResolvedValue([
+    {
+      mediaChannel: 2,
+      transcript: 'Hello',
+      sentenceIndex: 0,
+      startTime: '0',
+      sid: 'GXhello',
+    },
+  ])
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Denver')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).status).toBe('finalizing')
 })
 
 it('accepts a quiet participant when both tracks were captured', async () => {

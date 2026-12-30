@@ -226,6 +226,17 @@ it.runIf(process.env.BILLBOARD_DB_TEST === '1')(
         ...report,
         expired: 0,
       })
+      await (
+        await getPgPool()
+      )
+        .query(`UPDATE call_transcription_sessions SET created_at=now()-interval '2 days';
+        UPDATE call_transcription_sessions SET completed_version=2 WHERE session_id='private-linked'`)
+      expect(await (await GET(request())).json()).toMatchObject({
+        starts: 0,
+        unresolvedDeliveries: 2,
+        alerts: ['unresolved-delivery'],
+        usage: { elapsedMs: null, estimatedUsdMicros: null },
+      })
     } finally {
       await closeDb()
       run('pg_ctl', '-m', 'fast', '-w', 'stop')

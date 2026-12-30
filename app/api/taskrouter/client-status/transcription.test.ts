@@ -58,7 +58,8 @@ vi.mock('@/lib/auth', () => ({
     owner && { userId: owner, taskRouterWorkerSid: 'WKrep' },
 }))
 let pool: Pool
-vi.mock('@/db', () => ({ getPgPool: async () => pool }))
+const database = vi.fn(async () => pool)
+vi.mock('@/db', () => ({ getPgPool: () => database() }))
 
 const origin = 'https://voice.example.test'
 const token = 'test-signing-key'
@@ -286,6 +287,32 @@ it.skipIf(!enabled)(
   },
 )
 
+it.skipIf(!enabled)(
+  'recovers a transient storage failure on the accepted leg only',
+  async () => {
+    const connect = await offer('WRretry')
+    let attributes = (await provider.fetch()).attributes
+    provider.fetch.mockImplementation(async () => ({
+      assignmentStatus: 'assigned',
+      attributes,
+    }))
+    provider.update.mockImplementation(({ attributes: next }) => {
+      attributes = next
+    })
+    provider.create.mockClear().mockResolvedValue({ sid: 'GTretry' })
+    database.mockRejectedValueOnce(new Error('Temporary outage'))
+    expect((await connect()).status).toBe(204)
+    await connect()
+    await connect()
+    const { GET } = await import(snapshotEntry)
+    const response = await GET(
+      new Request(`${origin}/api/call-transcription?sessionId=WRretry`),
+    )
+    expect(response.status).toBe(200)
+    expect(provider.create).toHaveBeenCalledTimes(1)
+  },
+)
+
 it.each(['main', 'direct'])(
   'pins the %s conference invitation before a worker joins',
   async (callType) => {
@@ -311,14 +338,15 @@ it.each(['main', 'direct'])(
 it.skipIf(!enabled).each([
   ['main', 'cell'],
   ['direct', 'cell'],
+  ['direct', 'cell', 'short'],
   ['main', 'browser'],
   ['direct', 'browser'],
-  ['main', 'conference'],
-  ['direct', 'conference'],
+  ['main', 'conference', 'conference-start'],
+  ['direct', 'conference', 'participant-join'],
 ])(
   'reads only the %s %s winning leg after duplicate callbacks',
-  async (callType, channel) => {
-    const id = `WR${callType}${channel}`
+  async (callType, channel, scenario = '') => {
+    const id = `WR${callType}${channel}${scenario}`
     const parent = `CAparent${id}`
     const leg = `CArep${id}`
     let attributes = '{}'
@@ -392,10 +420,8 @@ it.skipIf(!enabled).each([
         .mockResolvedValue(connected)
       expect((await notify('conference-start')).status).toBe(200)
       expect(callback).toBe('')
-      const event =
-        callType === 'direct' ? 'participant-join' : 'conference-start'
-      expect((await notify(event)).status).toBe(200)
-      expect((await notify(event)).status).toBe(200)
+      expect((await notify(scenario)).status).toBe(200)
+      expect((await notify(scenario)).status).toBe(200)
     } else {
       const xml = await (
         await dial(signed(offer.url, { AccountSid: account }))
@@ -415,6 +441,27 @@ it.skipIf(!enabled).each([
         confirm(signed(action, { ...fields, Digits }))
       expect(await (await press('2')).text()).toContain('<Hangup/>')
       expect(callback).toBe('')
+      if (scenario === 'short') {
+        await press('1')
+        const completed = xml
+          .match(/<Number url="[^"]+"\s+statusCallback="([^"]+)/)![1]
+          .replaceAll('&amp;', '&')
+        expect(
+          (
+            await answer(
+              signed(completed, { ...fields, CallStatus: 'completed' }),
+            )
+          ).status,
+        ).toBe(204)
+        await Promise.all(pending.splice(0).map((run) => run()))
+        const { GET } = await import(snapshotEntry)
+        const response = await GET(
+          new Request(`${origin}/api/call-transcription?sessionId=${id}`),
+        )
+        expect(await response.json()).toMatchObject({ status: 'finalizing' })
+        expect(callback).toBe('')
+        return
+      }
       if (channel === 'cell') {
         expect(await (await press('1')).text()).toContain(
           '<Response></Response>',
