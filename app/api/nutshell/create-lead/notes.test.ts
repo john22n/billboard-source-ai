@@ -183,10 +183,33 @@ function transcriptFixture(leadId: unknown = 42) {
     unavailable: false,
     changed: false,
     rejectNote: false,
+    loseNoteResponse: false,
+    loseLeadResponse: false,
+    failPersistence: false,
+    reads: new Array<number>(),
     written: false,
     leads: 0,
     noteTargets: new Array<number>(),
     fields: {} as Record<string, string>,
+  }
+  function createLead(fields: Record<string, string>) {
+    source.fields = fields
+    source.leads++
+    if (source.loseLeadResponse) throw new Error('Response lost')
+    if (source.failPersistence) actor.dbUnavailable = true
+  }
+  function readLead(id: number) {
+    source.reads.push(id)
+    if (source.unavailable) throw new Error('CRM offline')
+  }
+  function createNote(id: number, text: string) {
+    source.noteTargets.push(id)
+    source.text = text
+    if (source.rejectNote)
+      return Response.json({ error: { message: 'Rejected' } })
+    source.written = true
+    if (source.loseNoteResponse) throw new Error('Response lost')
+    return Response.json({ result: { id: 77 } })
   }
   vi.stubGlobal(
     'fetch',
@@ -199,24 +222,15 @@ function transcriptFixture(leadId: unknown = 42) {
         })
       }
       const { method, params } = JSON.parse(init.body)
-      if (method === 'newLead') {
-        source.fields = params.lead.customFields
-        source.leads++
-      }
-      if (method === 'newNote') {
-        source.noteTargets.push(params.entity.id)
-        source.text = params.note
-        if (source.rejectNote)
-          return Response.json({ error: { message: 'Rejected' } })
-        source.written = true
-      }
+      if (method === 'newLead') createLead(params.lead.customFields)
+      if (method === 'getLead') readLead(params.leadId)
+      if (method === 'newNote') return createNote(params.entity.id, params.note)
       const results: Record<string, unknown> = {
         findUsers: [{ id: 1, emails: ['rep@example.test'] }],
         searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
         newContact: { id: 3 },
         newSource: { id: 4 },
         newLead: { id: leadId },
-        newNote: { id: 77 },
         getLead: {
           id: 42,
           notes: source.written
@@ -379,14 +393,152 @@ test('rejects another rep’s session and unknown sessions before CRM access', a
   expect(fetch).not.toHaveBeenCalled()
 })
 
-async function runDelivery() {
+async function runDelivery(status = 200) {
   const response = await deliver(
     new Request('http://localhost/api/cron/deliver-transcripts', {
       headers: { authorization: 'Bearer test-cron-secret' },
     }),
   )
-  expect(response.status).toBe(200)
+  expect(response.status).toBe(status)
 }
+
+async function redeliver() {
+  await pool.query(
+    `UPDATE call_transcription_sessions SET delivery_updated_at=now()-interval '1 hour'`,
+  )
+  await Promise.all([runDelivery(), runDelivery()])
+}
+
+async function liveSubmission() {
+  await disconnectedCall('WRone', true)
+  await finalizeTwilioTranscriptions()
+  return submitTranscript('', { transcriptionSessionId: 'WRone', ...draft })
+}
+
+async function deliveryStatus() {
+  const { rows } = await pool.query(
+    `SELECT delivery_state,expires_at,encrypted_submission,completed_version,delivery_version,note_delivery,transcript_capture FROM call_transcription_sessions LEFT JOIN nutshell_leads USING(nutshell_lead_id)`,
+  )
+  return rows[0]
+}
+
+test('restores the returned lead and intake after failed local persistence', async () => {
+  const crm = transcriptFixture()
+  crm.failPersistence = true
+  const response = await liveSubmission()
+  actor.dbUnavailable = false
+  expect(await response.json()).toMatchObject({
+    leadId: 42,
+    success: true,
+    transcriptDelivery: 'pending',
+  })
+  await redeliver()
+  await runDelivery()
+  expect(crm.leads).toBe(1)
+  expect(crm.noteTargets).toEqual([42])
+  expect(
+    (await pool.query('SELECT inquiry FROM lead_market_inquiries')).rows,
+  ).toEqual([{ inquiry: denver }])
+  expect(await deliveryStatus()).toMatchObject({ delivery_state: 'verified' })
+})
+
+test('keeps ambiguous creations encrypted and escalates without recreating', async () => {
+  const crm = transcriptFixture()
+  crm.loseLeadResponse = true
+  await liveSubmission()
+  expect((await deliveryStatus()).expires_at).toBeNull()
+  await redeliver()
+  await submitTranscript('', { transcriptionSessionId: 'WRone' })
+  expect(crm.leads).toBe(1)
+  expect(crm.noteTargets).toEqual([])
+  expect(await deliveryStatus()).toMatchObject({
+    delivery_state: 'unresolved',
+    encrypted_submission: expect.any(String),
+  })
+})
+
+test.each(['lost', 'rejected', 'interrupted', 'outage'] as const)(
+  'reconciles %s note delivery under competing workers',
+  async (failure) => {
+    const crm = transcriptFixture()
+    await liveSubmission()
+    crm.rejectNote = failure === 'rejected'
+    crm.loseNoteResponse = failure === 'lost'
+    crm.unavailable = failure === 'outage'
+    if (failure === 'interrupted')
+      await pool.query(
+        `ALTER TABLE nutshell_leads ADD CONSTRAINT simulate_abort CHECK(note_delivery IS NULL)`,
+      )
+    try {
+      await runDelivery(failure === 'interrupted' ? 503 : 200)
+    } finally {
+      await pool.query(
+        `ALTER TABLE nutshell_leads DROP CONSTRAINT IF EXISTS simulate_abort`,
+      )
+    }
+    expect((await deliveryStatus()).transcript_capture).toBeNull()
+    crm.rejectNote = false
+    crm.reads = []
+    await runDelivery()
+    expect(crm.reads).toEqual([])
+    await redeliver()
+    expect(crm.reads).toEqual(failure === 'rejected' ? [42, 42] : [42])
+    if (failure === 'outage') {
+      for (let n = 0; n < 8; n++) await redeliver()
+      expect(await deliveryStatus()).toMatchObject({
+        delivery_state: 'unresolved',
+        encrypted_submission: expect.any(String),
+        transcript_capture: null,
+      })
+      crm.reads = []
+      await redeliver()
+      expect(crm.reads).toEqual([])
+    } else
+      expect(await deliveryStatus()).toMatchObject({
+        delivery_state: 'verified',
+        note_delivery: { state: 'verified', noteId: 77 },
+      })
+    expect(crm.noteTargets).toEqual(failure === 'rejected' ? [42, 42] : [42])
+    expect(crm.leads).toBe(1)
+  },
+)
+
+test('retains later evidence without replacing an edited verified note', async () => {
+  const crm = transcriptFixture()
+  await liveSubmission()
+  await runDelivery()
+  crm.changed = true
+  const form = new FormData()
+  for (const [key, value] of Object.entries({
+    AccountSid: 'ACtest',
+    CallSid: 'legWRone',
+    TranscriptionSid: 'GTWRone',
+    SequenceId: '10',
+    Timestamp: new Date(1800000010000).toISOString(),
+    TranscriptionEvent: 'transcription-content',
+    Final: 'true',
+    Track: 'inbound_track',
+    TranscriptionData: JSON.stringify({ transcript: 'Before Friday.' }),
+  }))
+    form.set(key, value)
+  expect(await recordTwilioEvent('WRone', form)).toBe(true)
+  await pool.query('UPDATE call_transcription_sessions SET recovery_attempts=5')
+  await finalizeTwilioTranscriptions()
+  await redeliver()
+  expect(await deliveryStatus()).toMatchObject({
+    delivery_state: 'unresolved',
+    completed_version: 2,
+    delivery_version: 1,
+  })
+  expect(crm.noteTargets).toEqual([42])
+  expect(
+    (
+      await pool.query(
+        'SELECT encrypted_evidence FROM call_transcription_versions',
+      )
+    ).rows,
+  ).toHaveLength(2)
+})
 
 test('retains an unresolved delivery instead of capturing mismatched readback', async () => {
   const crm = transcriptFixture()
