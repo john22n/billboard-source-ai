@@ -95,9 +95,9 @@ export function reportTwilioSessions(
 export async function monitorTwilioSessions() {
   const pool = await getPgPool()
   const expired = await pool.query(`DELETE FROM call_transcription_sessions s
-    WHERE expires_at <= now() AND next_attempt_at IS NULL`)
+    WHERE expires_at <= now() AND next_attempt_at IS NULL AND delivery_state IS NULL`)
   const { rows } = await pool.query<TwilioSessionObservation>(`WITH events AS (
-    SELECT s.session_id, s.start_failed, s.disconnected_at, s.completed_version, s.recovery_attempts,
+    SELECT s.session_id, s.start_failed, s.disconnected_at, s.completed_version, s.recovery_attempts, s.delivery_state, s.delivery_version,
       min(e.occurred_at) FILTER (WHERE kind='started') AS started_at,
       min(e.occurred_at) FILTER (WHERE kind='content') AS first_final,
       max(e.occurred_at) FILTER (WHERE kind='stopped') AS stopped_at,
@@ -112,7 +112,10 @@ export async function monitorTwilioSessions() {
     CASE WHEN stopped_at>=started_at THEN extract(epoch FROM stopped_at-started_at)*1000 END::float8 AS "elapsedMs",
     (SELECT count(*)::int FROM jsonb_array_elements(v.capture_gaps) gap WHERE gap->>'reason'='track-unavailable') AS "missingTracks",
     extract(epoch FROM v.finalized_at-disconnected_at)::float8*1000 AS "finalizationMs",
-    greatest(recovery_attempts-1,0) AS "recoveryAttempts", NULL AS delivery, NULL AS "actualUsdMicros"
+    greatest(recovery_attempts-1,0) AS "recoveryAttempts",
+    CASE WHEN delivery_state='verified' AND delivery_version=completed_version THEN 'verified'
+      WHEN delivery_state IN ('unresolved','verified') THEN 'unresolved'
+      WHEN delivery_state IS NOT NULL THEN 'pending' END AS delivery, NULL AS "actualUsdMicros"
     FROM events LEFT JOIN call_transcription_versions v ON v.session_id=events.session_id AND v.version=events.completed_version`)
   return {
     expired: expired.rowCount,
