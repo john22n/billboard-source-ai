@@ -113,7 +113,7 @@ type PendingNote = {
   leadId: number
   copied?: boolean
   text: string
-  action: 'Retry note' | 'Check note' | null
+  action: 'retry' | 'check' | null
 }
 
 function pendingNote(
@@ -129,7 +129,7 @@ function pendingNote(
     draft,
     leadId,
     text: noteRecovery.text,
-    action: noteDelivery.state === 'rejected' ? 'Retry note' : 'Check note',
+    action: noteDelivery.state === 'rejected' ? 'retry' : 'check',
   }
 }
 
@@ -1115,7 +1115,13 @@ function useTranscriptExtraction(
 }
 
 function useNutshellSubmission(
-  { formatted, affectedSpeakers, isCapturing, isDraining }: TranscriptionState,
+  {
+    formatted,
+    affectedSpeakers,
+    captureGaps,
+    isCapturing,
+    isDraining,
+  }: TranscriptionState,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
@@ -1223,6 +1229,9 @@ function useNutshellSubmission(
         additionalContacts,
       ),
       affectedSpeakers,
+      allQuarantined: captureGaps?.some(
+        (gap) => gap.reason === 'all-quarantined',
+      ),
     }
     try {
       const response = await fetch('/api/nutshell/create-lead', {
@@ -1275,6 +1284,7 @@ function useNutshellSubmission(
     ballpark,
     formatted,
     affectedSpeakers,
+    captureGaps,
     isCapturing,
     isDraining,
     additionalContacts,
@@ -1467,7 +1477,9 @@ function TranscriberContent({
                     >
                       {nutshell.checkingLeadId === note.leadId
                         ? 'Checking…'
-                        : note.action}
+                        : note.action === 'retry'
+                          ? 'Retry note'
+                          : 'Check note'}
                     </Button>
                   )}
                 </div>

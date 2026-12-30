@@ -80,6 +80,7 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
+  allQuarantined?: boolean
   affectedSpeakers?: (typeof speakerNames)[keyof typeof speakerNames][]
 }
 
@@ -405,7 +406,7 @@ function buildNoteDetails(data: NutshellLeadRequest) {
   return parts
 }
 
-function buildNote(data: NutshellLeadRequest) {
+function buildNote(data: NutshellLeadRequest, hadTranscript: boolean) {
   const parts = buildNoteDetails(data)
   const affected = Object.values(speakerNames).filter(
     (label) =>
@@ -418,6 +419,10 @@ function buildNote(data: NutshellLeadRequest) {
     )
   if (data.transcript?.trim())
     parts.push('', '--- CALL TRANSCRIPT ---', '', data.transcript.trim())
+  else if (data.allQuarantined === true || hadTranscript)
+    parts.push(
+      '[Incomplete transcript: No usable dialogue remained after filtering.]',
+    )
   return parts
 }
 
@@ -605,7 +610,8 @@ export async function POST(req: NextRequest) {
     if (invalid) return invalid
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
-    data.transcript = sanitizeCallTranscript(data.transcript ?? '')
+    const originalTranscript = data.transcript ?? ''
+    data.transcript = sanitizeCallTranscript(originalTranscript)
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
@@ -648,7 +654,7 @@ export async function POST(req: NextRequest) {
     const tags = buildTags(data)
     const pipeline = await resolvePipeline(credentials)
     const customFields = buildCustomFields(data)
-    const noteParts = buildNote(data)
+    const noteParts = buildNote(data, !!originalTranscript.trim())
     const sourceId = await resolveSource(credentials)
     const { lead, description } = buildLeadPayload({
       data,

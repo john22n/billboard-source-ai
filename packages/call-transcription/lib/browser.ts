@@ -30,7 +30,6 @@ export function createLiveCallTranscription({
   >()
   const partials = new Map<string, RawTurn>()
   const gaps: CaptureGap[] = []
-  const unanswered = { agent: 0, caller: 0 }
   let projection = createProjection()
   let finalized = projection.initial
   let generation = 0
@@ -94,7 +93,6 @@ export function createLiveCallTranscription({
       if (capture.aborted) channel.abort()
     }
     gaps.length = 0
-    unanswered.agent = unanswered.caller = 0
     projection = createProjection()
     finalized = projection.initial
     partials.clear()
@@ -177,13 +175,9 @@ export function createLiveCallTranscription({
       retry(0)
     }
     track.addEventListener?.('ended', replaceTrack, { signal })
-    let emptyResults = 0
+    let failedTurns = 0
     const watchTrack = setInterval(() => {
-      if (emptyResults >= 3 && unanswered[speaker] >= 3) {
-        unanswered[speaker] = 0
-        return replaceTrack()
-      }
-      if (turns.stalled()) return replaceTrack()
+      if (failedTurns >= 3 || turns.stalled()) return replaceTrack()
       const current = liveTrack(sources?.[speaker])
       if (track.readyState === 'ended' || current?.id !== track.id)
         replaceTrack()
@@ -210,16 +204,15 @@ export function createLiveCallTranscription({
       },
       update({ id: item, window, rawText, state }) {
         const id = `${sessionId}:${speaker}:${item}`
-        if (state === 'final') {
-          if (rawText.trim()) {
-            emptyResults = 0
-            unanswered[speaker] = 0
-            unanswered[speaker === 'agent' ? 'caller' : 'agent']++
-            attempt = 0
-          } else if (window.trailingSilenceMs !== undefined) {
-            emptyResults++
-            gap(speaker, 'transcription-failed')
-          }
+        if (state === 'final' && rawText.trim()) {
+          failedTurns = 0
+          attempt = 0
+        } else if (
+          state === 'interrupted' ||
+          (state === 'final' && window.trailingSilenceMs !== undefined)
+        ) {
+          failedTurns++
+          gap(speaker, 'transcription-failed')
         }
         partials.delete(id)
         if (state !== 'partial')
@@ -255,10 +248,12 @@ export function createLiveCallTranscription({
         once: true,
       })
     }
-    const setupTimer = setInterval(() => {
-      if (turns.setupSpeech()) gap(speaker, 'turn-interrupted')
+    let ready = false
+    const timer = setInterval(() => {
+      if (ready) turns.tick()
+      else if (turns.setupSpeech()) gap(speaker, 'turn-interrupted')
     }, 40)
-    capture.signal.addEventListener('abort', () => clearInterval(setupTimer), {
+    capture.signal.addEventListener('abort', () => clearInterval(timer), {
       once: true,
     })
     let send: Awaited<ReturnType<typeof connect>>
@@ -277,14 +272,10 @@ export function createLiveCallTranscription({
         },
       })
       if (signal.aborted) return
-      clearInterval(setupTimer)
       clearTimeout(timeout)
       send({ type: 'session.update', session: liveSession(speaker) })
       session.drain = drain
-      const timer = setInterval(turns.tick, 40)
-      capture.signal.addEventListener('abort', () => clearInterval(timer), {
-        once: true,
-      })
+      ready = true
       status = 'Transcribing call...'
       publish()
     } catch {
