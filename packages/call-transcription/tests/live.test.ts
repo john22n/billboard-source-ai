@@ -656,6 +656,45 @@ it('continues the surviving speaker and rejects events from stopped and restarte
   expect(call.getSnapshot().turns).toEqual([])
 })
 
+it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
+  'retires an empty %s without interrupting the next answer',
+  async (type) => {
+    const call = harness()
+    await call.start({ agent: stream })
+    call.sample(0.1, 400)
+    call.sample(0, 1000)
+    call.emit(0, 'input_audio_buffer.committed', 'old')
+    call.emit(0, type, 'old', '')
+    call.sample(0, 15000)
+    call.emit(0, completed, 'silence', '')
+    call.sample(0, 3000)
+    call.sample(0.1, 3000)
+    call.emit(0, completed, 'answer', 'I will send the rates.')
+    expect(call.getSnapshot().formatted).toBe(
+      'Sales Rep: I will send the rates.',
+    )
+    call.stop()
+  },
+)
+
+it('flags the speaker still connecting at hangup but not on cancellation', async () => {
+  const pending = Promise.withResolvers<() => void>()
+  const call = harness({
+    connect: async ({ speaker }) =>
+      speaker === 'agent' ? pending.promise : () => undefined,
+  })
+  const first = call.start({ caller: stream, agent: stream })
+  await vi.advanceTimersByTimeAsync(1)
+  call.cancel()
+  expect(call.getSnapshot().affectedSpeakers).toEqual([])
+  const second = call.start({ caller: stream, agent: stream })
+  await vi.advanceTimersByTimeAsync(1)
+  call.stop()
+  pending.resolve(() => undefined)
+  await Promise.all([first, second])
+  expect(call.getSnapshot().affectedSpeakers).toEqual(['Sales Rep'])
+})
+
 it('recovers stalled speech but leaves a quiet listener and completed speech connected', async () => {
   const microphone = { ...stream } as MediaStream
   const call = harness({

@@ -237,9 +237,14 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     await render()
     await advance(3500)
     expect(mocks.submit).toHaveBeenCalledTimes(1)
-    const submit = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Nutshell',
-    )!
+    const button = (label: string) => {
+      const match = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === label,
+      )
+      if (!match) throw new Error(`Missing button: ${label}`)
+      return match
+    }
+    const submit = button('Nutshell')
     await act(async () => submit.click())
     expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
     complete(0, 'budget', budget)
@@ -274,9 +279,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     )
     await act(async () => submit.click())
     expect(call.getSnapshot().formatted).toContain(budget)
-    const retry = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Retry note',
-    )!
+    const retry = button('Retry note')
     const requests = fetcher.mock.calls.length
     await act(async () => submit.click())
     expect(fetcher.mock.calls).toHaveLength(requests)
