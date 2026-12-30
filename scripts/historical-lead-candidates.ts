@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
@@ -6,6 +7,7 @@ import {
   assignmentGaps,
   hydrateLead,
   isEligibleWebSource,
+  type HistoricalReassignment,
   type HydrationPendingReason,
 } from '../lib/lead-notifications/hydrate'
 import {
@@ -27,6 +29,7 @@ export const scopeSchema = z.strictObject({
   start: z.literal(start).default(start),
   end: z.literal(end).default(end),
   expectedSourceCount: sourceCountSchema.optional(),
+  legacyCallIds: z.array(id).min(1).max(25).optional(),
 })
 type Scope = z.infer<typeof scopeSchema>
 export type RunContext = {
@@ -50,8 +53,14 @@ const rpcLead = z.object({
     .string()
     .transform((value) => value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
     .pipe(z.iso.datetime({ offset: true })),
-  assignee: z.object({ entityType: z.enum(['Users', 'Teams']), id }).nullish(),
-  sources: z.array(z.object({ id })),
+  assignee: z
+    .object({
+      entityType: z.enum(['Users', 'Teams']),
+      id,
+      emails: z.array(z.email()).length(1).catch([]),
+    })
+    .nullish(),
+  sources: z.array(z.object({ id, name: z.unknown().optional() })),
 })
 const pageSchema = z.object({
   meta: z.object({
@@ -60,6 +69,13 @@ const pageSchema = z.object({
   }),
   leads: z.array(z.object({ id: z.string() })).max(100),
 })
+
+type LegacyCreation = {
+  creatorId: string
+  ownerEmail: string
+  insertedAt: string
+  cachedCreatedAt: string
+}
 
 type LeadEvidence = {
   leadId: number
@@ -70,6 +86,7 @@ type LeadEvidence = {
     | 'initial_assignment'
     | 'creation_conflict'
     | 'creation_receipt'
+    | 'legacy_creation'
     | 'creation_unverified'
     | 'existing_enrollment'
     | 'unsupported_source'
@@ -89,12 +106,20 @@ export type VerifiedCandidate = LeadEvidence &
         allSourceIds: number[]
         initialAssignee: string
         assignmentEventId: string
+        reassignment?: HistoricalReassignment
       }
     | {
         decision: 'verifiedCall'
         channel: 'call'
+        reason: 'creation_receipt'
         receipt: string
         cachedCreatedAt: string | null
+      }
+    | {
+        decision: 'verifiedCall'
+        channel: 'call'
+        reason: 'legacy_creation'
+        legacy: LegacyCreation
       }
   )
 export type Candidate = Unverified | VerifiedCandidate
@@ -191,6 +216,7 @@ type LocalEvidence = {
   channel: 'web' | 'call' | null
   cached: number | null
   cachedCreationMatches: boolean | null
+  legacy: LegacyCreation | null
   notice: Candidate['notice']
   assignee_id: string | null
   assignment_event_id: string | null
@@ -200,6 +226,15 @@ type LocalEvidence = {
 async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
   const { rows } = await db.query<LocalEvidence>(
     `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' = $4::timestamptz AS "cachedCreationMatches",
+    CASE WHEN lower(u.email)=lower(l.assignee_email)
+      AND l.nutshell_created_at AT TIME ZONE 'UTC' > $4::timestamptz
+      AND l.nutshell_created_at <= l.created_at
+      AND l.created_at AT TIME ZONE 'UTC' <= $4::timestamptz + interval '3 seconds'
+      AND l.created_at < timestamp '2026-12-04'
+      AND NOT EXISTS (SELECT FROM lead_tracking_history WHERE lead_id=requested.id)
+      AND NOT EXISTS (SELECT FROM lead_tracking_inbox WHERE lead_id=requested.id)
+      THEN json_build_object('creatorId',u.id,'ownerEmail',lower(u.email),
+        'insertedAt',l.created_at,'cachedCreatedAt',to_char(l.nutshell_created_at,'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) END AS legacy,
     n.assignee_id, n.assignment_event_id, n.lead_created_at,
     CASE WHEN n.id IS NOT NULL THEN CASE WHEN n.cleared_at IS NULL THEN 'active' ELSE 'cleared' END
       WHEN EXISTS (SELECT FROM nutshell_webhook_inbox WHERE lead_id = $2 AND event_id = $3 AND origin='cleanup') THEN 'expired'
@@ -207,6 +242,7 @@ async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
     FROM (VALUES ($1::int)) AS requested(id)
     LEFT JOIN tracking_candidates c ON c.lead_id=requested.id
     LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=requested.id
+    LEFT JOIN "User" u ON u.id=l.created_by_user_id
     LEFT JOIN lead_notifications n ON n.id=$2`,
     [leadId, `${leadId}-leads`, clearedEventId, createdAt],
   )
@@ -225,38 +261,75 @@ function noticeConflicts(
   )
 }
 
-async function checkStoredAssignment(
+type AssignmentEvidence = {
+  leadId: number
+  assignmentEventId: string
+  reassignment?: HistoricalReassignment
+}
+
+function assignmentEvents({
+  assignmentEventId,
+  reassignment,
+}: AssignmentEvidence) {
+  if (!reassignment) return [assignmentEventId]
+  if ('replacementEventIds' in reassignment)
+    return [assignmentEventId, ...reassignment.replacementEventIds]
+  return [
+    assignmentEventId,
+    reassignment.deletionEventId,
+    reassignment.replacementEventId,
+  ]
+}
+
+async function checkStoredAssignments(
   db: PoolClient,
-  eventId: string,
-  leadId: number,
+  owners: Map<string, number>,
 ) {
+  if (!owners.size) return
   const conflict = await db.query(
-    `SELECT FROM web_leads WHERE assignment_event_id=$1 AND lead_id<>$2
-     UNION ALL SELECT FROM lead_notifications WHERE assignment_event_id=$1 AND id<>$3 LIMIT 1`,
-    [eventId, leadId, `${leadId}-leads`],
+    `WITH claims AS (SELECT * FROM unnest($1::text[], $2::int[]) AS c(event_id, owner_id))
+     SELECT FROM claims c JOIN web_leads w ON w.assignment_event_id=c.event_id WHERE w.lead_id<>c.owner_id
+     UNION ALL SELECT FROM claims c JOIN lead_notifications n ON n.assignment_event_id=c.event_id
+     WHERE n.id<>c.owner_id::text || '-leads' LIMIT 1`,
+    [[...owners.keys()], [...owners.values()]],
   )
   if (conflict.rowCount) throw new HistoricalLeadError('identity_mismatch')
 }
 
+export function callEvidence(
+  candidate: Extract<VerifiedCandidate, { decision: 'verifiedCall' }>,
+) {
+  if (candidate.reason === 'legacy_creation') {
+    return {
+      eventId: `legacy-call:${candidate.leadId}`,
+      cachedCreatedAt: candidate.legacy.cachedCreatedAt,
+      matches: (local: LocalEvidence) =>
+        isDeepStrictEqual(local.legacy, candidate.legacy),
+    }
+  }
+  return {
+    eventId: candidate.receipt,
+    cachedCreatedAt: candidate.cachedCreatedAt,
+    matches: (local: LocalEvidence) =>
+      local.cached !== null &&
+      local.cachedCreationMatches ===
+        (candidate.cachedCreatedAt === null ? null : true),
+  }
+}
+
 export async function checkEnrollmentEvidence(
-  db: PoolClient,
+  { db, assignmentOwners }: RunContext,
   candidate: VerifiedCandidate,
 ) {
   const local = await readLocal(db, candidate.leadId, candidate.createdAt)
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
     candidate.decision === 'verifiedCall' &&
-    (!local.cached ||
-      local.cachedCreationMatches !==
-        (candidate.cachedCreatedAt === null ? null : true))
+    !callEvidence(candidate).matches(local)
   )
     return 'evidence_changed' as const
+  await checkStoredAssignments(db, assignmentOwners)
   if (candidate.decision === 'verifiedWeb') {
-    await checkStoredAssignment(
-      db,
-      candidate.assignmentEventId,
-      candidate.leadId,
-    )
     if (
       noticeConflicts(local, {
         assigneeId: candidate.initialAssignee,
@@ -270,27 +343,66 @@ export async function checkEnrollmentEvidence(
   return null
 }
 
-export function registerAssignment(
-  { assignmentOwners }: RunContext,
+function checkAssignmentOwner(
+  owners: ReadonlyMap<string, number>,
   eventId: string,
   leadId: number,
 ) {
-  const owner = assignmentOwners.get(eventId)
+  const owner = owners.get(eventId)
   if (owner !== undefined && owner !== leadId)
     throw new HistoricalLeadError('identity_mismatch')
-  assignmentOwners.set(eventId, leadId)
 }
+
+function registerAssignment(
+  assignmentOwners: Map<string, number>,
+  evidence: AssignmentEvidence,
+) {
+  for (const eventId of assignmentEvents(evidence)) {
+    checkAssignmentOwner(assignmentOwners, eventId, evidence.leadId)
+    assignmentOwners.set(eventId, evidence.leadId)
+  }
+}
+
+export async function checkAssignmentClaims(
+  context: RunContext,
+  candidates: Candidate[],
+) {
+  const { db, scope, assignmentOwners } = context
+  for (const candidate of candidates) {
+    if ('assignmentEventId' in candidate)
+      registerAssignment(assignmentOwners, candidate)
+  }
+  if (!assignmentOwners.size) return
+  const { rows } = await db.query<{ evidence: AssignmentEvidence }>(
+    `SELECT evidence FROM historical_lead_runs r
+     CROSS JOIN LATERAL jsonb_array_elements(r.manifest::jsonb->'candidates') AS entries(evidence)
+     WHERE r.account_id=$1 AND evidence ? 'assignmentEventId'`,
+    [scope.accountId],
+  )
+  for (const { evidence } of rows) {
+    for (const eventId of assignmentEvents(evidence))
+      checkAssignmentOwner(assignmentOwners, eventId, evidence.leadId)
+  }
+  await checkStoredAssignments(db, assignmentOwners)
+}
+
+const heldWebReasons = new Set<HydrationPendingReason>([
+  ...assignmentGaps,
+  'evidence_changed',
+])
 
 async function verifyWeb(
   context: RunContext,
   candidate: Unverified,
   local: LocalEvidence,
+  historicalOwner: string,
 ): Promise<Candidate> {
   const { db, scope, signal } = context
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
     cutoff: new Date(scope.start),
     expectedSourceIds: candidate.sourceIds,
+    historicalOwner,
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -305,25 +417,27 @@ async function verifyWeb(
     throw new HistoricalLeadError('source_mismatch')
   const web = result.status === 'eligible' ? result : result.verifiedLead
   if (!web) {
-    if (
-      result.status !== 'pending' ||
-      (result.reason !== 'evidence_changed' &&
-        !assignmentGaps.has(result.reason))
-    )
+    if (result.status !== 'pending' || !heldWebReasons.has(result.reason))
       throw new HistoricalLeadError('verification_incomplete')
     return { ...candidate, reason: result.reason }
   }
   if (web.leadCreatedAt.toISOString() !== candidate.createdAt)
     throw new HistoricalLeadError('identity_mismatch')
-  registerAssignment(context, web.assignmentEventId, candidate.leadId)
-  await checkStoredAssignment(db, web.assignmentEventId, candidate.leadId)
   const verified = {
     ...candidate,
     allSourceIds: candidate.sourceIds,
     sourceIds: web.sourceIds.sort(),
     initialAssignee: web.assigneeId,
     assignmentEventId: web.assignmentEventId,
+    ...(web.reassignment && { reassignment: web.reassignment }),
   }
+  registerAssignment(context.assignmentOwners, verified)
+  await checkStoredAssignments(
+    db,
+    new Map(
+      assignmentEvents(verified).map((eventId) => [eventId, candidate.leadId]),
+    ),
+  )
   if (noticeConflicts(local, web))
     return { ...verified, reason: 'notice_conflict' }
   return {
@@ -346,13 +460,22 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   if (response.error || lead.id !== leadId)
     throw new HistoricalLeadError('identity_mismatch')
   const created = new Date(lead.createdTime)
+  if (lead.assignee?.entityType !== 'Users') return null
+  const rpcOwner = `Users:${lead.assignee.id}`
+  const restOwner = `${lead.assignee.id}-users`
   if (
-    `${lead.assignee?.entityType}:${lead.assignee?.id}` !== scope.assigneeId ||
+    rpcOwner !== scope.assigneeId ||
     created < new Date(scope.start) ||
     created >= new Date(scope.end)
   )
     return null
-  return { created, sourceIds: lead.sources.map((s) => s.id).sort() }
+  return {
+    created,
+    sourceIds: lead.sources.map((s) => s.id).sort(),
+    sources: lead.sources,
+    historicalOwner: restOwner,
+    emails: lead.assignee.emails,
+  }
 }
 
 function verifyCall(
@@ -407,9 +530,30 @@ export async function classifyHistoricalLead(
     : null
   if (call?.decision === 'verifiedCall') return call
   if (sourceIds.some(isEligibleWebSource)) {
-    return verifyWeb(context, { ...candidate, channel: 'web' }, local)
+    return verifyWeb(
+      context,
+      { ...candidate, channel: 'web' },
+      local,
+      lead.historicalOwner,
+    )
   }
   if (call) return call
+  if (
+    context.scope.legacyCallIds?.includes(leadId) &&
+    local.legacy &&
+    local.notice === 'none' &&
+    sourceIds.length === 1 &&
+    sourceIds[0] === 111 &&
+    lead.sources[0].name === 'Call (GPP2)' &&
+    lead.emails?.[0]?.toLowerCase() === local.legacy.ownerEmail
+  )
+    return {
+      ...candidate,
+      decision: 'verifiedCall',
+      channel: 'call',
+      reason: 'legacy_creation',
+      legacy: local.legacy,
+    }
   if (local.cached || local.notice !== 'none') return candidate
   return { ...candidate, decision: 'excluded', reason: 'unsupported_source' }
 }
@@ -437,5 +581,6 @@ export async function historicalCandidates(
     const decision = await classifyHistoricalLead(context, id, proof.get(id))
     if (decision) candidates.push(decision)
   }
+  await checkAssignmentClaims(context, candidates)
   return { sourceCount: ids.size, candidates }
 }

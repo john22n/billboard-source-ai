@@ -259,13 +259,8 @@ test('web preview distinguishes existing calls from unproven cached leads withou
   await pool.query(
     `INSERT INTO nutshell_leads(nutshell_lead_id,platform_created_at) VALUES (2,null),(5,'2026-09-01')`,
   )
-  const provider = fetch
-  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-    const response = await provider(input, init)
-    if (!input.endsWith('/json')) return response
-    const data = await response.json()
+  changeCrmResponse('/api/v1/json', (data) => {
     if (data.result.id !== 1) data.result.sources = []
-    return Response.json(data)
   })
   const { report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({
@@ -274,6 +269,224 @@ test('web preview distinguishes existing calls from unproven cached leads withou
     verifiedCall: 0,
     channels: { call: { alreadyEnrolled: 1, held: 1 } },
   })
+})
+
+function changeCrmResponse(
+  path: string,
+  change: (data: Awaited<ReturnType<Response['json']>>) => void,
+) {
+  const provider = fetch
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (new URL(input).pathname !== path) return response
+    const data = await response.json()
+    change(data)
+    return Response.json(data)
+  })
+}
+
+function handoffCrm(
+  ids: number[],
+  overrides: Map<
+    number,
+    {
+      replacement?: string
+      deletion?: string
+      wrongOwner?: boolean
+      lateDeletion?: boolean
+      deleteReplacement?: boolean
+    }
+  >,
+) {
+  syntheticCrm(ids)
+  changeCrmResponse('/rest/events', (data) => {
+    const root = data.payloads[0]
+    const leadId = parseInt(root.links.assignmentEntity)
+    const scenario = overrides.get(leadId) ?? {}
+    const replacementId = `${leadId}9-assignments`
+    const creation = data.events.find(
+      (event: { action: string; payloadType: string }) =>
+        event.action === 'create' && event.payloadType === 'assignments',
+    )
+    data.payloads.push({
+      ...root,
+      id: replacementId,
+      links: {
+        ...root.links,
+        assigneeEntity: scenario.wrongOwner ? '22-users' : '21-users',
+        replacedEntityAssignment: root.id,
+      },
+    })
+    data.events.unshift(
+      {
+        ...creation,
+        action: 'delete',
+        id: scenario.deletion ?? `${leadId}3-events`,
+        createdTime: created + (scenario.lateDeletion ? 61 : 60),
+        links: {
+          payloads: [scenario.deleteReplacement ? replacementId : root.id],
+        },
+      },
+      {
+        ...creation,
+        id: scenario.replacement ?? `${leadId}4-events`,
+        createdTime: created + 60,
+        links: { payloads: [replacementId] },
+      },
+    )
+  })
+}
+
+test.each(['deletion', 'replacement'] as const)(
+  'rejects a shared %s event in the preview',
+  async (kind) => {
+    handoffCrm(
+      [1, 2],
+      new Map([
+        [1, { [kind]: '99-events' }],
+        [2, { [kind]: '99-events' }],
+      ]),
+    )
+    await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+      'identity_mismatch',
+    )
+    await expect(files.stat(manifest)).rejects.toMatchObject({ code: 'ENOENT' })
+  },
+)
+
+test.each(['replacement', 'notification'])(
+  'cron rejects a conflicting %s for a handoff outside the current batch',
+  async (conflict) => {
+    const ids = Array.from({ length: 26 }, (_, i) => i + 10)
+    const nextBatchLead = ids[25]
+    const reservedEvent = '999-events'
+    const changes: Parameters<typeof handoffCrm>[1] = new Map([
+      [nextBatchLead, { deletion: reservedEvent }],
+    ])
+    handoffCrm(ids, changes)
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    if (conflict === 'replacement')
+      changes.set(ids[0], { replacement: reservedEvent })
+    else
+      await pool.query(
+        `INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('1-leads','13-users','rep@example.test',$1,'Private','https://example.test','2026-09-01')`,
+        [reservedEvent],
+      )
+    await expect(tick()).rejects.toThrow('cron failed')
+    expect((await readAudit()).failures.at(-1).reason).toBe('identity_mismatch')
+    expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  },
+)
+
+test('a handoff held for a conflicting notice still owns its events during cron', async () => {
+  const held = 1,
+    changed = 2,
+    unrelated = 5
+  const reservedEvent = '999-events'
+  const changes: Parameters<typeof handoffCrm>[1] = new Map([
+    [held, { deletion: reservedEvent }],
+  ])
+  handoffCrm([held, changed, unrelated], changes)
+  await insertConflictingNotice()
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report.reasons.notice_conflict).toBe(1)
+  changes.set(changed, { replacement: reservedEvent })
+  await expect(enrollOrReport(approvedArgs(digest))).rejects.toThrow(
+    'cron failed',
+  )
+  expect((await readAudit()).failures.at(-1).reason).toBe('identity_mismatch')
+  expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+})
+
+test.each(['held', 'enrolled', 'create-only'])(
+  'a later preview cannot reuse a %s handoff event as an initial assignment',
+  async (scenario) => {
+    handoffCrm([1], new Map([[1, { replacement: '21-events' }]]))
+    if (scenario === 'held') await insertConflictingNotice()
+    if (scenario === 'create-only')
+      changeCrmResponse('/rest/events', (data) => {
+        data.events = data.events.filter(
+          (event: { action: string }) => event.action !== 'delete',
+        )
+      })
+    const { digest } = await backfillHistoricalLeads(args)
+    const result = await enrollOrReport(approvedArgs(digest))
+    expect(result.enrolledLeadIds).toEqual(scenario === 'held' ? [] : [1])
+    if (scenario === 'held')
+      expect(result.report.reasons.notice_conflict).toBe(1)
+    syntheticCrm([2])
+    await expect(
+      backfillHistoricalLeads([...args.slice(0, 3), `${manifest}.next`]),
+    ).rejects.toThrow('identity_mismatch')
+  },
+)
+
+test('a stored conflict outside the current backfill does not block preview, approval or cron', async () => {
+  handoffCrm([1], new Map([[1, { replacement: '99-events' }]]))
+  await insertConflictingNotice()
+  const prior = await backfillHistoricalLeads(args)
+  expect(prior.report.reasons.notice_conflict).toBe(1)
+  await backfillHistoricalLeads(approvedArgs(prior.digest))
+  await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('2-leads','13-users','rep@example.test','99-events','Private','https://example.test','2026-09-01')`)
+
+  const unrelated = 5
+  syntheticCrm([unrelated])
+  const next = [...args.slice(0, 3), `${manifest}.next`]
+  const { digest, runId } = await backfillHistoricalLeads(next)
+  await backfillHistoricalLeads(approvedArgs(digest, next))
+  expect((await cron()).ok).toBe(true)
+  const result = await backfillHistoricalLeads(['--report', runId])
+  expect(result.enrolledLeadIds).toEqual([unrelated])
+})
+
+test('rejects a handoff event already stored on another lead’s notification', async () => {
+  handoffCrm([2], new Map([[2, { deletion: '11-events' }]]))
+  await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('1-leads','13-users','rep@example.test','11-events','Private','https://example.test','2026-09-01')`)
+  await expect(backfillHistoricalLeads(args)).rejects.toThrow(
+    'identity_mismatch',
+  )
+})
+
+test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
+  const cases = {
+    valid: 1,
+    late: 2,
+    wrongOwner: 5,
+    deletedReplacement: 6,
+    changed: 7,
+  }
+  const changes: Parameters<typeof handoffCrm>[1] = new Map()
+  changes.set(cases.late, { lateDeletion: true })
+  changes.set(cases.wrongOwner, { wrongOwner: true })
+  changes.set(cases.deletedReplacement, { deleteReplacement: true })
+  handoffCrm(Object.values(cases), changes)
+  const { digest } = await backfillHistoricalLeads(args)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    cases.valid,
+    cases.changed,
+  ])
+  changes.set(cases.changed, { replacement: '75-events' })
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    cases.valid,
+  ])
+  expect(
+    (
+      await pool.query(
+        'SELECT lead_id, initial_assignee, assignment_event_id FROM web_leads',
+      )
+    ).rows,
+  ).toEqual([
+    {
+      lead_id: 1,
+      initial_assignee: '13-users',
+      assignment_event_id: '11-events',
+    },
+  ])
+  expect((await pool.query('SELECT FROM lead_notifications')).rowCount).toBe(0)
 })
 
 function approvedArgs(digest: string, options = args) {
@@ -956,6 +1169,69 @@ test('enrolls once without notifying, preserves first assignment and reports pen
     pending: 0,
     captureGaps: 1,
   })
+})
+
+test('only reviewed legacy calls with matching ownership and near-creation evidence enroll at the original CRM time', async () => {
+  const cases = {
+    valid: 10,
+    unreviewed: 11,
+    cachedAfterInsert: 12,
+    noCreator: 13,
+    wrongOwner: 14,
+    mixedSources: 15,
+    cutoff: 16,
+    beforeCreation: 17,
+    lateInsert: 18,
+    reassigned: 19,
+  }
+  const ids = Object.values(cases)
+  syntheticCrm(ids)
+  changeCrmResponse('/api/v1/json', (data) => {
+    const lead = data.result
+    lead.assignee.emails = [
+      lead.id === cases.wrongOwner ? 'other@example.test' : 'rep@example.test',
+    ]
+    lead.sources = [{ id: 111, name: 'Call (GPP2)' }]
+    if (lead.id === cases.mixedSources) lead.sources.push({ id: 112 })
+    if (lead.id === cases.cutoff) lead.createdTime = '2026-12-04T00:00:00Z'
+  })
+  await pool.query(
+    `INSERT INTO "User"(id,email) VALUES ('legacy-rep','rep@example.test')`,
+  )
+  await pool.query(
+    `
+    INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
+    SELECT i::int, CASE WHEN scenario<>'noCreator' THEN 'legacy-rep' END,'rep@example.test',
+      t + CASE scenario WHEN 'cachedAfterInsert' THEN interval '3.001 seconds' WHEN 'beforeCreation' THEN interval '-1 second' ELSE interval '2 seconds' END,
+      t + CASE scenario WHEN 'lateInsert' THEN interval '4 seconds' ELSE interval '3 seconds' END
+    FROM jsonb_each_text($1) cases(scenario,i), LATERAL (SELECT CASE WHEN scenario='cutoff' THEN timestamp '2026-12-04' ELSE timestamp '2026-09-01' END AS t) times`,
+    [cases],
+  )
+  writeScope({ legacyCallIds: ids.filter((id) => id !== cases.unreviewed) })
+  const { digest } = await backfillHistoricalLeads(args)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    cases.valid,
+    cases.reassigned,
+  ])
+  await pool.query(
+    `UPDATE nutshell_leads SET assignee_email='changed@example.test' WHERE nutshell_lead_id=$1`,
+    [cases.reassigned],
+  )
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    cases.valid,
+  ])
+  expect(
+    (
+      await pool.query(
+        `SELECT platform_created_at,nutshell_created_at AT TIME ZONE 'UTC' AS cached FROM nutshell_leads WHERE platform_created_at IS NOT NULL`,
+      )
+    ).rows,
+  ).toEqual([
+    {
+      platform_created_at: new Date(start),
+      cached: new Date('2026-09-01T00:00:02Z'),
+    },
+  ])
 })
 
 async function previewVerifiedCall() {

@@ -14,7 +14,9 @@ pnpm leads:historical --scope "$SCOPE" --manifest "$MANIFEST"
 
 Review `selectedLeadIds`, reasons and existing controls privately. The default selects only verified web leads. `channels.call.alreadyEnrolled` counts existing calls. `channels.call.held` flags possible gaps, not proof that a call is missing. If there are no verified gaps, skip the next step.
 
-**Only for missing calls:** repeat the preview with a new manifest and `--receipts "$RECEIPTS"`. Pin the reviewed file’s SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. Each item in its JSON array needs `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Only independent proof matching a cached lead and its original creation time qualifies. Verified calls take precedence for duplicate IDs. A conflicting receipt cannot authorize a call or prevent independent web verification. The list puts web leads first.
+**Legacy app calls:** after reviewing the held calls, add `legacyCallIds` to a separate private scope as an array of up to 25 numeric lead IDs and preview again. The app used to save the local clock after CRM creation. For `legacy_creation`, both the cached timestamp and database insertion must follow CRM creation by at most three seconds, in that order, before December 4, 2026 UTC. The only source must be Call (GPP2), ID 111. The app creator and cached assignee must match the current Nutshell owner's single email. A notice, tracking history or queued job blocks recovery. Cron rechecks the evidence and uses the original CRM time without overwriting the local timestamp. Deploy the updated cron before approving a legacy preview.
+
+**Calls with independent receipts:** repeat the preview with a new manifest and `--receipts "$RECEIPTS"`. Pin the reviewed file’s SHA-256 in `HISTORICAL_LEADS_RECEIPTS_SHA256`. Each item in its JSON array needs `event` equal to `BillboardSourceAI.createLead.success`, unique `eventId`, `accountId`, numeric `leadId` and UTC `createdAt`. Only independent proof matching a cached lead and its original creation time qualifies. Verified receipts take precedence for duplicate IDs. A conflicting receipt blocks legacy recovery without preventing independent web verification. The list puts web leads first.
 
 ## Approve once
 
@@ -42,7 +44,11 @@ Preview and approval reject a database containing evidence for another Nutshell 
 
 Cron checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A change to any CRM source ID holds a web candidate, including a disagreement between the RPC and REST responses about a nonqualifying source. The enrollment transaction rechecks local notice evidence after the CRM requests finish. Adding, changing or removing a cached creation time holds a call candidate. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
 
-Preview and cron stop if the same initial assignment event identifies two different leads. Investigate the conflicting histories before retrying.
+For a web lead with a deleted assignment, the backfill accepts only a single handoff. Nutshell must show that it deleted the original user's assignment at the same second it created a replacement pointing to that assignment for the current scoped owner. The preview records both events and cron holds the lead if the handoff changes. Tracking preserves the original assignee and assignment event. Live notification rules stay unchanged.
+
+Duplicate checks cover **assignment events claimed by the current backfill**. Preview, approval and cron compare those event IDs with other leads in the run, stored notifications, web enrollments and earlier approved runs for the same account. They stop if another lead claims one of those IDs. This includes initial assignments, deletions and replacements, even in chains without deletions. Held leads with verified assignment evidence and leads outside today's batch still count.
+
+Conflicts involving only unrelated stored events do not block the backfill. A call-only run with no web assignment claims skips these checks. A successful preview does not certify the rest of the account as duplicate-free.
 
 Inspect `audit.results` and `audit.failures` in the restricted database record for per-lead reasons and failed attempts. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.
 
