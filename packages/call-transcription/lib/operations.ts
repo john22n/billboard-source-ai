@@ -95,25 +95,25 @@ export function reportTwilioSessions(
 export async function monitorTwilioSessions() {
   const pool = await getPgPool()
   const expired = await pool.query(`DELETE FROM call_transcription_sessions s
-    WHERE expires_at <= now() AND to_jsonb(s)->>'next_attempt_at' IS NULL`)
+    WHERE expires_at <= now() AND next_attempt_at IS NULL`)
   const { rows } = await pool.query<TwilioSessionObservation>(`WITH events AS (
-    SELECT s.session_id, s.start_failed,
+    SELECT s.session_id, s.start_failed, s.disconnected_at, s.completed_version, s.recovery_attempts,
       min(e.occurred_at) FILTER (WHERE kind='started') AS started_at,
       min(e.occurred_at) FILTER (WHERE kind='content') AS first_final,
       max(e.occurred_at) FILTER (WHERE kind='stopped') AS stopped_at,
-      count(DISTINCT e.track) FILTER (WHERE kind='content')::int AS tracks,
       count(*) FILTER (WHERE kind='error') > 0 AS failed
     FROM call_transcription_sessions s LEFT JOIN call_transcription_events e
       ON e.session_id=s.session_id AND e.account_sid=s.account_sid AND e.transcription_sid=s.transcription_sid
     WHERE s.created_at >= now()-interval '24 hours' AND (s.expires_at IS NULL OR s.expires_at>now())
     GROUP BY s.session_id
-  ) SELECT session_id AS "sessionId",start_failed AS "startFailed",failed AS "providerError",
+  ) SELECT events.session_id AS "sessionId",start_failed AS "startFailed",failed AS "providerError",
     started_at IS NOT NULL AS started,
     CASE WHEN first_final>=started_at THEN extract(epoch FROM first_final-started_at)*1000 END::float8 AS "firstFinalMs",
     CASE WHEN stopped_at>=started_at THEN extract(epoch FROM stopped_at-started_at)*1000 END::float8 AS "elapsedMs",
-    CASE WHEN stopped_at IS NOT NULL THEN 2-tracks ELSE 0 END AS "missingTracks",
-    NULL AS "finalizationMs", NULL AS "recoveryAttempts", NULL AS delivery, NULL AS "actualUsdMicros"
-    FROM events`)
+    (SELECT count(*)::int FROM jsonb_array_elements(v.capture_gaps) gap WHERE gap->>'reason'='track-unavailable') AS "missingTracks",
+    extract(epoch FROM v.finalized_at-disconnected_at)::float8*1000 AS "finalizationMs",
+    greatest(recovery_attempts-1,0) AS "recoveryAttempts", NULL AS delivery, NULL AS "actualUsdMicros"
+    FROM events LEFT JOIN call_transcription_versions v ON v.session_id=events.session_id AND v.version=events.completed_version`)
   return {
     expired: expired.rowCount,
     ...reportTwilioSessions(

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Pool } from 'pg'
 import twilio from 'twilio'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { startTwilioTranscription } from '@/packages/call-transcription/server'
 import { GET as finalize } from '../cron/finalize-transcriptions/route'
 import { POST as disconnect } from '../taskrouter/client-status/route'
@@ -39,9 +39,11 @@ vi.mock('twilio', async (original) => {
 
 const origin = 'https://example.test'
 const start = new Date('2026-01-01T12:00:00Z')
-const directory = mkdtempSync(join(tmpdir(), 'finalization-'))
+const it = test.runIf(process.env.BILLBOARD_DB_TEST === '1')
+let directory: string
 let pool: Pool
 beforeAll(async () => {
+  directory = mkdtempSync(join(tmpdir(), 'finalization-'))
   vi.stubEnv('TWILIO_ACCOUNT_SID', 'ACtest')
   vi.stubEnv('TWILIO_AUTH_TOKEN', 'token')
   vi.stubEnv('TWILIO_INTELLIGENCE_SERVICE_SID', 'GAservice')
