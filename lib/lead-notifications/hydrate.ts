@@ -99,11 +99,20 @@ const historyResponse = z.object({
     .default([]),
 })
 
+export type HistoricalReassignment = {
+  originalId: string
+  replacementId: string
+  replacementEventId: string
+  deletionEventId: string
+  transferredAt: number
+}
+
 type VerifiedWebLead = {
   sourceIds: number[]
   leadCreatedAt: Date
   assigneeId: string
   assignmentEventId: string
+  reassignment?: HistoricalReassignment
 }
 export type HydrationResult =
   | (VerifiedWebLead & {
@@ -122,6 +131,7 @@ export type HydrationResult =
 type HydrationOptions = {
   cutoff: Date
   expectedSourceIds?: number[]
+  historicalOwner?: string
   email: string
   apiKey: string
   fetcher?: typeof fetch
@@ -385,13 +395,15 @@ function joinAssignments(
   history: History,
   leadId: string,
   createdTime: number,
+  historicalOwner?: string,
 ): JoinedAssignment[] {
   const assignments = [...history.events.values()].filter(
     (event) => event.payloadType === 'assignments',
   )
   return assignments.map((event) => {
     if (
-      event.action !== 'create' ||
+      (event.action !== 'create' &&
+        !(historicalOwner && event.action === 'delete')) ||
       event.createdTime < createdTime ||
       event.links.payloads.length !== 1
     )
@@ -434,11 +446,16 @@ function resolveInitialAssignment(
   history: History,
   leadId: string,
   createdTime: number,
+  historicalOwner?: string,
 ) {
   const anchors = creationAnchors(history, leadId)
   if (anchors.length !== 1 || anchors[0].createdTime !== createdTime)
     throw new PendingEvidence('creation_anchor_missing')
-  const assignments = joinAssignments(history, leadId, createdTime)
+  const joined = joinAssignments(history, leadId, createdTime, historicalOwner)
+  const assignments = joined.filter(({ event }) => event.action === 'create')
+  const deletion = joined.find(({ event }) => event.action === 'delete')
+  if (deletion && (joined.length !== 3 || assignments.length !== 2))
+    throw new PendingEvidence('assignment_unsupported')
   const roots = assignments.filter(
     ({ payload }) => payload.links.replacedEntityAssignment === null,
   )
@@ -449,7 +466,37 @@ function resolveInitialAssignment(
   if (!/^[1-9]\d{0,19}-users$/.test(assigneeId))
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
-  return { assigneeId, assignmentEventId: root.event.id }
+  const initial = { assigneeId, assignmentEventId: root.event.id }
+  if (!deletion) return initial
+  return {
+    ...initial,
+    reassignment: verifyHandoff(assignments, root, deletion, historicalOwner),
+  }
+}
+
+function verifyHandoff(
+  assignments: JoinedAssignment[],
+  root: JoinedAssignment,
+  deletion: JoinedAssignment,
+  historicalOwner?: string,
+): HistoricalReassignment {
+  const replacement = assignments.find((item) => item !== root)
+  if (
+    !replacement ||
+    deletion.payload.id !== root.payload.id ||
+    replacement.payload.links.replacedEntityAssignment !== root.payload.id ||
+    replacement.event.createdTime !== deletion.event.createdTime ||
+    replacement.payload.links.assigneeEntity !== historicalOwner ||
+    root.payload.links.assigneeEntity === historicalOwner
+  )
+    throw new PendingEvidence('assignment_unsupported')
+  return {
+    originalId: root.payload.id,
+    replacementId: replacement.payload.id,
+    replacementEventId: replacement.event.id,
+    deletionEventId: deletion.event.id,
+    transferredAt: replacement.event.createdTime,
+  }
 }
 
 function resolveAssigneeEmail(history: History, assigneeId: string) {
@@ -486,6 +533,7 @@ export async function hydrateLead(
       history,
       leadId,
       leadCreatedAt.getTime() / 1000,
+      options.historicalOwner,
     )
     const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
     const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)

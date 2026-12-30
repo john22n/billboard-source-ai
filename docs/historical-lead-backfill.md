@@ -44,6 +44,8 @@ Preview and approval reject a database containing evidence for another Nutshell 
 
 Cron checks the whole unfinished batch before enrollment, then checks each candidate again immediately before writing. A change to any CRM source ID holds a web candidate, including a disagreement between the RPC and REST responses about a nonqualifying source. The enrollment transaction rechecks local notice evidence after the CRM requests finish. Adding, changing or removing a cached creation time holds a call candidate. Each changed candidate stays held on replay even if another enrollment fails. If a fifth assignment history page still points to older history and the creation event is missing, the batch stops. A complete history without that event holds only the affected lead.
 
+For a web lead with a deleted assignment, the backfill accepts only a single handoff. Nutshell must show that it deleted the original user's assignment at the same second it created a replacement pointing to that assignment for the current scoped owner. The preview records both events and cron holds the lead if the handoff changes. Tracking preserves the original assignee and assignment event. Live notification rules stay unchanged.
+
 Preview and cron stop if the same initial assignment event identifies two different leads. Investigate the conflicting histories before retrying.
 
 Inspect `audit.results` and `audit.failures` in the restricted database record for per-lead reasons and failed attempts. A reconciliation failure does not replace a prior enrollment or hold. A failure before candidate selection belongs to the run. The audit does not retain raw provider or database errors.

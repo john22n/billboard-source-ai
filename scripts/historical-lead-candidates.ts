@@ -7,6 +7,7 @@ import {
   assignmentGaps,
   hydrateLead,
   isEligibleWebSource,
+  type HistoricalReassignment,
   type HydrationPendingReason,
 } from '../lib/lead-notifications/hydrate'
 import {
@@ -105,6 +106,7 @@ export type VerifiedCandidate = LeadEvidence &
         allSourceIds: number[]
         initialAssignee: string
         assignmentEventId: string
+        reassignment?: HistoricalReassignment
       }
     | {
         decision: 'verifiedCall'
@@ -317,6 +319,11 @@ export function registerAssignment(
   assignmentOwners.set(eventId, leadId)
 }
 
+const heldWebReasons = new Set<HydrationPendingReason>([
+  ...assignmentGaps,
+  'evidence_changed',
+])
+
 async function verifyWeb(
   context: RunContext,
   candidate: Unverified,
@@ -327,6 +334,7 @@ async function verifyWeb(
     ...credentials(),
     cutoff: new Date(scope.start),
     expectedSourceIds: candidate.sourceIds,
+    historicalOwner: `${scope.assigneeId.slice('Users:'.length)}-users`,
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -341,11 +349,7 @@ async function verifyWeb(
     throw new HistoricalLeadError('source_mismatch')
   const web = result.status === 'eligible' ? result : result.verifiedLead
   if (!web) {
-    if (
-      result.status !== 'pending' ||
-      (result.reason !== 'evidence_changed' &&
-        !assignmentGaps.has(result.reason))
-    )
+    if (result.status !== 'pending' || !heldWebReasons.has(result.reason))
       throw new HistoricalLeadError('verification_incomplete')
     return { ...candidate, reason: result.reason }
   }
@@ -359,6 +363,7 @@ async function verifyWeb(
     sourceIds: web.sourceIds.sort(),
     initialAssignee: web.assigneeId,
     assignmentEventId: web.assignmentEventId,
+    ...(web.reassignment && { reassignment: web.reassignment }),
   }
   if (noticeConflicts(local, web))
     return { ...verified, reason: 'notice_conflict' }
