@@ -189,6 +189,11 @@ function syntheticCrm(
   })
 }
 
+const teamScope = {
+  assigneeId: undefined,
+  assigneeIds: ['Users:21', 'Users:22'],
+}
+
 function writeScope(overrides: Record<string, unknown> = {}) {
   writeFileSync(args[1], JSON.stringify({ ...scope, ...overrides }), {
     mode: 0o600,
@@ -451,6 +456,21 @@ test('rejects a handoff event already stored on another lead’s notification', 
   )
 })
 
+test('a one-second gap is allowed only after deletion and frozen during approval', async () => {
+  handoffCrm([1, 2, 5], new Map())
+  let gap = 1
+  changeCrmResponse('/rest/events', (data) => {
+    const id = parseInt(data.payloads[0].links.assignmentEntity)
+    data.events[1].createdTime += id === 1 ? 1 : id === 2 ? 2 : gap
+  })
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({ verifiedWeb: 2, held: 1 })
+  gap = 0
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    1,
+  ])
+})
+
 test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
   const cases = {
     valid: 1,
@@ -585,6 +605,67 @@ test('a database pause during provider checks prevents the pending enrollment an
   expect(
     (await pool.query('SELECT status FROM historical_lead_runs')).rows,
   ).toEqual([{ status: 'paused' }])
+})
+
+test('a reviewed exclusion stays out of team enrollment even with unreadable history', async () => {
+  syntheticCrm([1, 3])
+  writeScope({ ...teamScope, excludedLeadIds: [1] })
+  changeCrmResponse('/rest/events', (data) => {
+    if (data.events[0].links.payloads[0] === '1-leads') data.events = null
+  })
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({
+    previewed: 2,
+    selected: 1,
+    excluded: 1,
+    reasons: { reviewed_exclusion: 1 },
+  })
+  syntheticCrm([1, 3])
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    3,
+  ])
+})
+
+test('team approval freezes current owners and shares 75 daily slots across reps', async () => {
+  const ids = Array.from({ length: 78 }, (_, i) => i + 1)
+  writeScope(teamScope)
+  syntheticCrm(ids)
+  let transferred = false
+  changeCrmResponse('/api/v1/json', (data) => {
+    if (data.result.id === 2) data.result.assignee.id = 23
+    if (transferred && data.result.id === 1) data.result.assignee.id = 22
+  })
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({
+    selected: 76,
+    byAssignee: {
+      'Users:21': { verifiedWeb: 75 },
+      'Users:22': { verifiedWeb: 1 },
+    },
+  })
+  transferred = true
+  await backfillHistoricalLeads(approvedArgs(digest))
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  try {
+    const first = await tick()
+    expect(first.report).toMatchObject({
+      held: 1,
+      newlyEnrolled: 74,
+      unfinished: 1,
+    })
+    expect(first.enrolledLeadIds).toEqual(
+      ids.filter((id) => ![1, 2, 4, 78].includes(id)),
+    )
+    expect((await tick()).report.newlyEnrolled).toBe(74)
+    clock.mockReturnValue(Date.now() + 86400000)
+    expect((await tick()).report).toMatchObject({
+      schedule: 'completed',
+      held: 1,
+      newlyEnrolled: 75,
+    })
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 test('one approval freezes the full list, runs once per UTC day and stops after the final partial batch', async () => {
@@ -1051,22 +1132,23 @@ test('holds a lead reassigned while preflighting another candidate without promo
   ).toEqual([{ lead_id: 2 }])
 })
 
-test.each(['preview', 'cron'])(
-  'rejects a shared assignment event during %s before enrollment',
-  async (phase) => {
-    syntheticCrm([1, 2])
+test.each([
+  ['preview', 'same owner', 2],
+  ['cron', 'same owner', 2],
+  ['preview', 'different owners', 3],
+  ['cron', 'different owners', 3],
+] as const)(
+  'rejects a shared assignment event during %s before enrollment (%s)',
+  async (phase, owners, secondLead) => {
+    if (owners === 'different owners') writeScope(teamScope)
+    syntheticCrm([1, secondLead])
     const command =
       phase === 'cron'
         ? approvedArgs((await backfillHistoricalLeads(args)).digest)
         : args
-    const provider = fetch
-    vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-      const response = await provider(input, init)
-      if (new URL(input).searchParams.get('entity_id') !== '2-leads')
-        return response
-      const history = await response.json()
-      history.events[1].id = '11-events'
-      return Response.json(history)
+    changeCrmResponse('/rest/events', (history) => {
+      if (history.events[0].links.payloads[0] === `${secondLead}-leads`)
+        history.events[1].id = '11-events'
     })
     await expect(
       phase === 'cron'
@@ -1169,6 +1251,29 @@ test('enrolls once without notifying, preserves first assignment and reports pen
     pending: 0,
     captureGaps: 1,
   })
+})
+
+test('team recovery accepts reviewed calls through December 4 within ten seconds only', async () => {
+  const ids = Array.from({ length: 27 }, (_, i) => i + 10)
+  syntheticCrm(ids)
+  changeCrmResponse('/api/v1/json', (data) => {
+    data.result.assignee.emails = ['team@example.test']
+    data.result.sources = [{ id: 111, name: 'Call (GPP2)' }]
+    data.result.createdTime =
+      data.result.id === 12 ? '2026-12-05T00:00:00Z' : '2026-12-04T12:00:00Z'
+  })
+  await pool.query(
+    `INSERT INTO "User"(id,email) VALUES ('team-rep','team@example.test')`,
+  )
+  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
+    SELECT i,'team-rep','team@example.test',t+interval '4 seconds',t+CASE WHEN i=11 THEN interval '10.001 seconds' ELSE interval '10 seconds' END
+    FROM generate_series(10,36) i, LATERAL (SELECT CASE WHEN i=12 THEN timestamp '2026-12-05' ELSE timestamp '2026-12-04 12:00' END AS t) times`)
+  writeScope({ ...teamScope, legacyCallIds: ids.slice(0, -1) })
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report).toMatchObject({ verifiedCall: 24, held: 3 })
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual(
+    ids.filter((id) => ![11, 12, 36].includes(id)),
+  )
 })
 
 test('only reviewed legacy calls with matching ownership and near-creation evidence enroll at the original CRM time', async () => {
