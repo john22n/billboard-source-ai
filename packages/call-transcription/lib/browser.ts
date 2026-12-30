@@ -178,8 +178,11 @@ export function createLiveCallTranscription({
     }
     track.addEventListener?.('ended', replaceTrack, { signal })
     let emptyResults = 0
-    const oneSided = () => emptyResults >= 3 && unanswered[speaker] >= 3
     const watchTrack = setInterval(() => {
+      if (emptyResults >= 3 && unanswered[speaker] >= 3) {
+        unanswered[speaker] = 0
+        return replaceTrack()
+      }
       if (turns.stalled()) return replaceTrack()
       const current = liveTrack(sources?.[speaker])
       if (track.readyState === 'ended' || current?.id !== track.id)
@@ -270,10 +273,6 @@ export function createLiveCallTranscription({
         receive: (event) => {
           if (signal.aborted) return
           turns.receive(event)
-          if (oneSided() && !turns.pending() && !capture.signal.aborted) {
-            unanswered[speaker] = 0
-            return replaceTrack()
-          }
           if (capture.signal.aborted && !turns.pending()) channel.abort()
         },
       })

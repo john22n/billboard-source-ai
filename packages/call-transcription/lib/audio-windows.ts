@@ -90,8 +90,7 @@ export function trackAudioWindows(
   function commitWindow() {
     const eventId = `commit-${++sequence}`
     const window = current()
-    if (speechStartedAt !== undefined || missingSamples)
-      awaitingResponseSince.set(window, Date.now())
+    awaitingResponseSince.set(window, Date.now())
     pending.set(eventId, window)
     reset()
     commit(eventId)
@@ -114,8 +113,6 @@ export function trackAudioWindows(
 
   function acknowledge(id: string) {
     const window = takePending()
-    if (window && window.trailingSilenceMs === undefined)
-      awaitingResponseSince.delete(window)
     acknowledged.set(id, window ?? current())
     if (!window) reset()
   }
