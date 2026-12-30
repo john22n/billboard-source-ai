@@ -276,6 +276,67 @@ test('web preview distinguishes existing calls from unproven cached leads withou
   })
 })
 
+test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
+  syntheticCrm([1, 2, 5, 6, 7])
+  const provider = fetch
+  let changed = false
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const response = await provider(input, init)
+    if (new URL(input).pathname !== '/rest/events') return response
+    const data = await response.json()
+    const root = data.payloads[0]
+    const leadId = parseInt(root.links.assignmentEntity)
+    const next = `${leadId}9-assignments`
+    data.payloads.push({
+      ...root,
+      id: next,
+      links: {
+        ...root.links,
+        assigneeEntity: leadId === 5 ? '22-users' : '21-users',
+        replacedEntityAssignment: root.id,
+      },
+    })
+    data.events.unshift(
+      {
+        ...data.events[1],
+        action: 'delete',
+        id: `${leadId}3-events`,
+        createdTime: created + (leadId === 2 ? 61 : 60),
+        links: { payloads: [leadId === 6 ? next : root.id] },
+      },
+      {
+        ...data.events[1],
+        id: `${leadId}${changed && leadId === 7 ? 5 : 4}-events`,
+        createdTime: created + 60,
+        links: { payloads: [next] },
+      },
+    )
+    return Response.json(data)
+  })
+  const { digest } = await backfillHistoricalLeads(args)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
+    1, 7,
+  ])
+  changed = true
+  expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
+    1,
+  ])
+  expect(
+    (
+      await pool.query(
+        'SELECT lead_id, initial_assignee, assignment_event_id FROM web_leads',
+      )
+    ).rows,
+  ).toEqual([
+    {
+      lead_id: 1,
+      initial_assignee: '13-users',
+      assignment_event_id: '11-events',
+    },
+  ])
+  expect((await pool.query('SELECT FROM lead_notifications')).rowCount).toBe(0)
+})
+
 function approvedArgs(digest: string, options = args) {
   return [...options, '--approve', digest]
 }
