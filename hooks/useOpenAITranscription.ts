@@ -27,12 +27,15 @@ export function useOpenAITranscription({
     if (snapshot.status) notifyStatus(snapshot.status)
   }, [snapshot.status])
   const startTranscription = useCallback(
-    (call: Call) =>
-      controller.start({
+    (call: Call) => {
+      const sessionId = call.customParameters?.get('transcriptionSession')
+      if (sessionId) return controller.start({ provider: 'twilio', sessionId })
+      return controller.start({
         sessionId: call.parameters?.CallSid,
         caller: call.getRemoteStream(),
         agent: call.getLocalStream(),
-      }),
+      })
+    },
     [controller],
   )
   return {

@@ -3,7 +3,10 @@ import 'server-only'
 import twilio from 'twilio'
 import { serverConfig } from '@/lib/config'
 
-export async function isValidTwilioWebhook(req: Request): Promise<boolean> {
+export async function isValidTwilioWebhook(
+  req: Request,
+  externalUrl = req.url,
+): Promise<boolean> {
   const authToken = serverConfig.twilio.authToken
   const signature = req.headers.get('X-Twilio-Signature')
 
@@ -24,7 +27,7 @@ export async function isValidTwilioWebhook(req: Request): Promise<boolean> {
       }
     }
 
-    return twilio.validateRequest(authToken, signature, req.url, params)
+    return twilio.validateRequest(authToken, signature, externalUrl, params)
   } catch {
     return false
   }

@@ -117,6 +117,8 @@ export interface ServerConfig {
   twilio: {
     accountSid: string | null
     authToken: string | null
+    liveTranscriptionEnabled: boolean
+    intelligenceServiceSid: string | null
     apiKeySid: string | null
     apiKeySecret: string | null
     mainNumber: string | null
@@ -341,6 +343,12 @@ export function createServerConfig(env: EnvSource): ServerConfig {
   const twilio = {
     get accountSid() {
       return optionalString(env, 'TWILIO_ACCOUNT_SID')
+    },
+    get liveTranscriptionEnabled() {
+      return optionalString(env, 'TWILIO_LIVE_TRANSCRIPTION_ENABLED') === 'true'
+    },
+    get intelligenceServiceSid() {
+      return optionalString(env, 'TWILIO_INTELLIGENCE_SERVICE_SID')
     },
     get authToken() {
       return optionalString(env, 'TWILIO_AUTH_TOKEN')

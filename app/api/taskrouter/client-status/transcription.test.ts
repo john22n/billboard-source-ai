@@ -170,6 +170,15 @@ it.skipIf(!enabled)(
       callback = options.statusCallbackUrl
       early.push(
         (await POST(event(1, 'started'))).status,
+        (
+          await POST(
+            event(2, 'content', {
+              Final: 'true',
+              Track: 'inbound_track',
+              TranscriptionData: JSON.stringify({ transcript: 'Good morning' }),
+            }),
+          )
+        ).status,
         (await read()).status,
       )
       return { sid: 'GTtest' }
@@ -187,7 +196,10 @@ it.skipIf(!enabled)(
         intelligenceService: 'GAtest',
       }),
     )
-    expect(early).toEqual([204, 404])
+    expect(early).toEqual([204, 204, 404])
+    expect((await (await read()).json()).turns).toMatchObject([
+      { speaker: 'agent', text: 'Good morning' },
+    ])
     const forged = event(2, 'stopped')
     forged.headers.set('X-Twilio-Signature', 'invalid')
     expect((await POST(forged)).status).toBe(403)
@@ -232,6 +244,15 @@ it.skipIf(!enabled)(
       ),
     ).toEqual(dialogue)
     expect((await read(`&after=${snapshot.revision}`)).status).toBe(204)
+    vi.stubEnv(
+      'LEAD_CAPTURE_ENCRYPTION_KEY',
+      Buffer.alloc(32, 2).toString('base64'),
+    )
+    expect((await read()).status).toBe(503)
+    vi.stubEnv(
+      'LEAD_CAPTURE_ENCRYPTION_KEY',
+      Buffer.alloc(32, 1).toString('base64'),
+    )
     expect((await POST(event(8, 'error'))).status).toBe(204)
     expect(
       (await (await read(`&after=${snapshot.revision}`)).json()).status,

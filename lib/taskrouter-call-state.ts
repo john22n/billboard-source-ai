@@ -2,6 +2,7 @@ import twilio from 'twilio'
 import type { TaskContext } from 'twilio/lib/rest/taskrouter/v1/workspace/task'
 import { z } from 'zod'
 import { serverConfig } from '@/lib/config'
+import { startTwilioTranscription } from '@/packages/call-transcription/server'
 
 export type CallChannel = 'browser' | 'cell'
 
@@ -148,6 +149,34 @@ export async function recordConferenceAnswer(
   }
 }
 
+async function captureBrowserAnswer(
+  task: TaskContext,
+  offer: z.infer<typeof offerSchema>,
+  query: URLSearchParams,
+  form: FormData,
+  channel: CallChannel,
+  etag?: string,
+) {
+  if (channel !== 'browser' || !etag || offer.mode !== 'simultaneous') return
+  if (query.get('transcriptionSession') !== offer.reservationSid) return
+  const bridge = z
+    .object({
+      AccountSid: z.literal(serverConfig.twilio.accountSid),
+      ParentCallSid: z.string().min(1),
+      CallSid: z.string().min(1),
+    })
+    .safeParse(Object.fromEntries(form)).data
+  if (!bridge || !(await hasAcceptedReservation(task, offer))) return
+  await startTwilioTranscription({
+    taskSid: query.get('taskSid')!,
+    legSid: bridge.CallSid,
+    parentCallSid: bridge.ParentCallSid,
+    workerSid: offer.workerSid,
+    reservationSid: offer.reservationSid,
+    inboundSpeaker: 'agent',
+  })
+}
+
 export async function recordCallAnswer(
   req: Request,
   formData: FormData,
@@ -184,6 +213,16 @@ export async function recordCallAnswer(
           ...attributes,
           call_offer: { ...offer, status: 'answered', channel },
         }),
+      })
+      await captureBrowserAnswer(
+        task,
+        offer,
+        query,
+        formData,
+        channel,
+        etag,
+      ).catch(() => {
+        console.error('Browser transcription unavailable')
       })
       return
     } catch (error) {

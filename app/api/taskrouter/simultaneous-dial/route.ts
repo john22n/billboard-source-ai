@@ -7,15 +7,15 @@ export async function POST(req: Request) {
     return new Response('Forbidden', { status: 403 })
 
   try {
-    const url = new URL(req.url)
-
-    const taskSid = url.searchParams.get('taskSid') ?? ''
-    const workspaceSid = url.searchParams.get('workspaceSid') ?? ''
-    const clientIdentity = url.searchParams.get('clientIdentity') ?? ''
-    const cellPhone = url.searchParams.get('cellPhone') ?? ''
-    const callerFrom = url.searchParams.get('callerFrom') ?? ''
-    const workerSid = url.searchParams.get('workerSid') ?? ''
-    const reservationSid = url.searchParams.get('reservationSid') ?? ''
+    const query = new URL(req.url).searchParams
+    const parameter = (key: string) => query.get(key) ?? ''
+    const taskSid = parameter('taskSid')
+    const workspaceSid = parameter('workspaceSid')
+    const clientIdentity = parameter('clientIdentity')
+    const cellPhone = parameter('cellPhone')
+    const callerFrom = parameter('callerFrom')
+    const workerSid = parameter('workerSid')
+    const reservationSid = parameter('reservationSid')
 
     console.log('═══════════════════════════════════════════')
     console.log('📱 SIMULTANEOUS RING')
@@ -49,6 +49,14 @@ export async function POST(req: Request) {
     clientStatusUrl.searchParams.set('workspaceSid', workspaceSid)
     clientStatusUrl.searchParams.set('workerSid', workerSid)
     clientStatusUrl.searchParams.set('reservationSid', reservationSid)
+    const transcriptionSession = serverConfig.twilio.liveTranscriptionEnabled
+      ? reservationSid
+      : ''
+    if (transcriptionSession)
+      clientStatusUrl.searchParams.set(
+        'transcriptionSession',
+        transcriptionSession,
+      )
     serverConfig.app.addVercelBypassToken(clientStatusUrl)
 
     const cellStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
@@ -82,6 +90,7 @@ export async function POST(req: Request) {
             statusCallbackMethod="POST">
       <Identity>${escapeXml(clientIdentity)}</Identity>
       <Parameter name="callerFrom" value="${escapeXml(callerFrom)}"/>
+      ${transcriptionSession ? `<Parameter name="transcriptionSession" value="${escapeXml(transcriptionSession)}"/>` : ''}
     </Client>
     <Number url="${escapeXml(cellScreenUrl.toString())}"
             statusCallback="${escapeXml(cellStatusUrl.toString())}"

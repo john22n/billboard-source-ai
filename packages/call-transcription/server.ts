@@ -4,3 +4,8 @@ export {
   createLiveTranscriptionToken,
   transcribeRecordedCall,
 } from './lib/server'
+export {
+  startTwilioTranscription,
+  recordTwilioEvent,
+  readTwilioSnapshot,
+} from './lib/twilio'
