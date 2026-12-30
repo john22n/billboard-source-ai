@@ -172,6 +172,7 @@ export function createLiveCallTranscription({
     })
     function replaceTrack() {
       if (capture.signal.aborted) return
+      gap(speaker, 'channel-failed')
       session.drain()
       retry(0)
     }
@@ -179,14 +180,7 @@ export function createLiveCallTranscription({
     let emptyResults = 0
     const oneSided = () => emptyResults >= 3 && unanswered[speaker] >= 3
     const watchTrack = setInterval(() => {
-      if (turns.stalled()) {
-        gap(speaker, 'channel-failed')
-        return replaceTrack()
-      }
-      if (oneSided() && !turns.pending()) {
-        unanswered[speaker] = 0
-        return disconnected()
-      }
+      if (turns.stalled()) return replaceTrack()
       const current = liveTrack(sources?.[speaker])
       if (track.readyState === 'ended' || current?.id !== track.id)
         replaceTrack()
@@ -219,7 +213,10 @@ export function createLiveCallTranscription({
             unanswered[speaker] = 0
             unanswered[speaker === 'agent' ? 'caller' : 'agent']++
             attempt = 0
-          } else {
+          } else if (
+            window.trailingSilenceMs !== undefined ||
+            window.peakRms === undefined
+          ) {
             emptyResults++
             if (window.trailingSilenceMs !== undefined || oneSided())
               gap(speaker, 'transcription-failed')
@@ -259,6 +256,12 @@ export function createLiveCallTranscription({
         once: true,
       })
     }
+    const setupTimer = setInterval(() => {
+      if (turns.setupSpeech()) gap(speaker, 'turn-interrupted')
+    }, 40)
+    capture.signal.addEventListener('abort', () => clearInterval(setupTimer), {
+      once: true,
+    })
     let send: Awaited<ReturnType<typeof connect>>
     try {
       send = await connect({
@@ -271,10 +274,15 @@ export function createLiveCallTranscription({
         receive: (event) => {
           if (signal.aborted) return
           turns.receive(event)
+          if (oneSided() && !turns.pending() && !capture.signal.aborted) {
+            unanswered[speaker] = 0
+            return replaceTrack()
+          }
           if (capture.signal.aborted && !turns.pending()) channel.abort()
         },
       })
       if (signal.aborted) return
+      clearInterval(setupTimer)
       clearTimeout(timeout)
       send({ type: 'session.update', session: liveSession(speaker) })
       session.drain = drain

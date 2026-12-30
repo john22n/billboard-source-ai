@@ -111,6 +111,7 @@ type NutshellResult = {
 type PendingNote = {
   draft: number
   leadId: number
+  copied?: boolean
   text: string
   action: 'Retry note' | 'Check note' | null
 }
@@ -1123,7 +1124,7 @@ function useNutshellSubmission(
   const additionalContacts = useFormStore((s) => s.additionalContacts)
   const draftEpoch = useFormStore((s) => s.draftEpoch)
   const [pendingNotes, setPendingNotes] = useState<PendingNote[]>([])
-  const [checking, setChecking] = useState<number | null>(null)
+  const [checkingLeadId, setCheckingLeadId] = useState<number | null>(null)
   const notePending = pendingNotes.some((note) => note.draft === draftEpoch)
   const [isSubmittingNutshell, setIsSubmittingNutshell] = useState(false)
   const [nutshellStatus, setNutshellStatus] = useState<
@@ -1149,10 +1150,23 @@ function useNutshellSubmission(
     }, 10000)
     return () => clearTimeout(timer)
   }, [nutshellStatus])
+  async function copyNote(note: PendingNote) {
+    try {
+      await navigator.clipboard.writeText(note.text)
+      setPendingNotes((notes) =>
+        notes.map((item) =>
+          item.leadId === note.leadId ? { ...item, copied: true } : item,
+        ),
+      )
+      showSuccessToast('Note copied')
+    } catch {
+      showErrorToast('Allow clipboard access to copy this note.')
+    }
+  }
   async function recoverNote(note: PendingNote) {
-    if (checking !== null || !note.action) return
+    if (checkingLeadId !== null || !note.action) return
     dismissToasts()
-    setChecking(note.leadId)
+    setCheckingLeadId(note.leadId)
     try {
       const response = await fetch('/api/nutshell/recover-note', {
         method: 'POST',
@@ -1165,23 +1179,26 @@ function useNutshellSubmission(
       const pending = pendingNote(result, note.draft, note.text)
       if (pending) {
         setPendingNotes((notes) =>
-          notes.map((item) => (item === note ? pending : item)),
+          notes.map((item) =>
+            item.leadId === note.leadId ? { ...item, ...pending } : item,
+          ),
         )
         showErrorToast(
           'Note still unverified. Check the existing lead in Nutshell.',
         )
         return
       }
-      setPendingNotes((notes) => notes.filter((item) => item !== note))
+      setPendingNotes((notes) =>
+        notes.filter((item) => item.leadId !== note.leadId),
+      )
       if (useFormStore.getState().draftEpoch === note.draft) {
         clearAllWithValidation()
-        onSuccess()
       }
       showSuccessToast(`Note verified for lead ${note.leadId}`)
     } catch {
       showErrorToast('Could not verify the note. The lead already exists.')
     } finally {
-      setChecking(null)
+      setCheckingLeadId(null)
     }
   }
   const submit = useCallback(async () => {
@@ -1199,7 +1216,7 @@ function useNutshellSubmission(
     const formData = getFormData()
     const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
-    const payload = {
+    const nutshellLeadRequest = {
       ...buildNutshellPayload(
         formData,
         ballpark,
@@ -1212,10 +1229,14 @@ function useNutshellSubmission(
       const response = await fetch('/api/nutshell/create-lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(nutshellLeadRequest),
       })
       const result: NutshellResult = await response.json()
-      const stillCurrent = useFormStore.getState().draftEpoch === draft
+      const finishSubmission = (keepDraft: boolean) => {
+        if (useFormStore.getState().draftEpoch !== draft) return
+        if (!keepDraft) clearAll()
+        onSuccess()
+      }
       if (response.ok && useMockupStore.getState().epoch === mockupEpoch) {
         useMockupStore
           .getState()
@@ -1224,12 +1245,13 @@ function useNutshellSubmission(
             formData.entityName,
             !!result.imageAttachmentFailed,
             result.imageAttachmentReceipt,
-            payload.mockupImage,
+            nutshellLeadRequest.mockupImage,
           )
       }
       const pending = response.ok && pendingNote(result, draft, formatted)
       if (pending) {
         setPendingNotes((notes) => [...notes, pending])
+        finishSubmission(true)
         if (result.imageAttachmentFailed)
           showErrorToast(
             'Image attachment failed. Retry the image in Creative Studio.',
@@ -1240,12 +1262,7 @@ function useNutshellSubmission(
         updateSubmissionStatus: setNutshellStatus,
         updateSubmissionMessage: setNutshellMessage,
         setValidationErrors,
-        clearAll: () => {
-          if (stillCurrent) {
-            clearAll()
-            onSuccess()
-          }
-        },
+        clearAll: () => finishSubmission(false),
       })
     } catch {
       setNutshellStatus('error')
@@ -1267,8 +1284,9 @@ function useNutshellSubmission(
   ])
   return {
     pendingNotes,
+    copyNote,
     recoverNote,
-    checking,
+    checkingLeadId,
     notePending,
     isSubmittingNutshell,
     nutshellStatus,
@@ -1438,26 +1456,17 @@ function TranscriberContent({
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(note.text)
-                        showSuccessToast('Note copied')
-                      } catch {
-                        showErrorToast(
-                          'Allow clipboard access to copy this note.',
-                        )
-                      }
-                    }}
+                    onClick={() => nutshell.copyNote(note)}
                   >
                     Copy note
                   </Button>
                   {note.action && (
                     <Button
                       size="sm"
-                      disabled={nutshell.checking !== null}
+                      disabled={nutshell.checkingLeadId !== null}
                       onClick={() => nutshell.recoverNote(note)}
                     >
-                      {nutshell.checking === note.leadId
+                      {nutshell.checkingLeadId === note.leadId
                         ? 'Checking…'
                         : note.action}
                     </Button>
@@ -1529,6 +1538,7 @@ export default function SalesCallTranscriber({
     sessionIssuedAt,
     callSession.hasActiveCall ||
       callSession.hasPendingSubmission ||
+      nutshell.pendingNotes.some((note) => !note.copied) ||
       nutshell.isSubmittingNutshell,
   )
   const isProcessing = isTranscriberProcessing(

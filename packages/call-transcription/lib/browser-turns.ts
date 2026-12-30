@@ -105,6 +105,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
 
   return {
     tick: audio.tick,
+    setupSpeech: audio.setupSpeech,
     stalled: audio.stalled,
     receive,
     finish,

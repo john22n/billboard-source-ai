@@ -129,6 +129,12 @@ export function trackAudioWindows(
 
   return {
     tick,
+    setupSpeech() {
+      measure()
+      const heardSpeech = speechStartedAt !== undefined
+      reset()
+      return heardSpeech
+    },
     stalled() {
       const cutoff = Date.now() - 20000
       return [...pending.values(), ...acknowledged.values()].some(

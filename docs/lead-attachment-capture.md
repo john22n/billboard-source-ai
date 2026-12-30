@@ -43,7 +43,7 @@ The creation route persists an `attempting` record before sending the note, chec
 
 The signed-in creator can recover only the original text on that same lead through `POST /api/nutshell/recover-note`. The stored hash must match. Concurrent retries claim a rejected attempt atomically; a read-back first checks for an already-present copy. Unknown/interrupted writes are **read-only reconciliation**, because absence from a delayed listing does not justify another write. No recovery creates a new lead.
 
-The dashboard keeps unverified notes in memory while the page stays open. Use **Retry note** for a rejection or **Check note** for an uncertain result. If local persistence failed, only **Copy note** is available. Copy unresolved notes before leaving the page and check the existing lead in Nutshell. The stored hash cannot reconstruct the original text. There is no background delivery retry.
+The dashboard keeps unverified notes in memory while the page stays open. Use **Retry note** for a rejection or **Check note** for an uncertain result. If initial local persistence failed, only **Copy note** is available. Successful copying releases the note’s automatic logout hold without marking delivery verified. Copy unresolved notes before leaving the page and check the existing lead in Nutshell. The stored hash cannot reconstruct the original text. There is no background delivery retry.
 
 After hangup, capture stops immediately and outstanding results have up to ten seconds to arrive. Known gaps appear above the transcript, outside the dialogue. A warning without speech does not enroll the note for transcript capture. A reconnect cannot restore audio that was never received.
 
