@@ -7,6 +7,7 @@ import {
   assignmentGaps,
   hydrateLead,
   isEligibleWebSource,
+  type BackfillOwner,
   type HistoricalReassignment,
   type HydrationPendingReason,
 } from '../lib/lead-notifications/hydrate'
@@ -22,38 +23,45 @@ const sourceCountSchema = z.int().nonnegative().max(10000)
 const start = '2026-09-01T00:00:00Z'
 const end = '2026-12-29T00:00:00Z'
 const assignee = z.string().regex(/^Users:[1-9]\d{0,9}$/)
-export const scopeSchema = z
-  .strictObject({
-    environment: label,
-    accountId: label,
-    assigneeId: assignee.optional(),
+const target = { environment: label, accountId: label }
+const windowFields = {
+  operator: label,
+  start: z.literal(start).default(start),
+  end: z.literal(end).default(end),
+  expectedSourceCount: sourceCountSchema.optional(),
+}
+export const scopeSchema = z.union([
+  z.strictObject({
+    ...target,
+    assigneeId: assignee,
+    ...windowFields,
+    legacyCallIds: z.array(id).min(1).max(25).optional(),
+  }),
+  z.strictObject({
+    ...target,
     assigneeIds: z
       .array(assignee)
       .min(2)
-      .refine((ids) => new Set(ids).size === ids.length)
-      .optional(),
-    operator: label,
-    start: z.literal(start).default(start),
-    end: z.literal(end).default(end),
-    expectedSourceCount: sourceCountSchema.optional(),
+      .refine((ids) => new Set(ids).size === ids.length),
+    ...windowFields,
     excludedLeadIds: z.array(id).min(1).max(10000).optional(),
     legacyCallIds: z.array(id).min(1).max(2250).optional(),
-  })
-  .refine(
-    (scope) =>
-      Boolean(scope.assigneeIds) !== Boolean(scope.assigneeId) &&
-      (scope.assigneeIds !== undefined ||
-        (!scope.excludedLeadIds && (scope.legacyCallIds?.length ?? 0) <= 25)),
-  )
+  }),
+])
 type Scope = z.infer<typeof scopeSchema>
 export function backfillPolicy(scope: Scope) {
-  return scope.assigneeIds
+  return 'assigneeIds' in scope
     ? {
+        mode: 'team' as const,
+        owners: scope.assigneeIds,
+        excludedLeadIds: scope.excludedLeadIds ?? [],
         dailyLimit: 75,
         legacyDelay: '10 seconds',
         legacyEndExclusive: '2026-12-05',
       }
     : {
+        mode: 'single' as const,
+        owners: [scope.assigneeId],
         dailyLimit: 25,
         legacyDelay: '3 seconds',
         legacyEndExclusive: '2026-12-04',
@@ -438,15 +446,14 @@ async function verifyWeb(
   context: RunContext,
   candidate: Unverified,
   local: LocalEvidence,
-  historicalOwner: string,
+  backfill: BackfillOwner,
 ): Promise<Candidate> {
   const { db, scope, signal } = context
   const result = await hydrateLead(`${candidate.leadId}-leads`, {
     ...credentials(),
     cutoff: new Date(scope.start),
     expectedSourceIds: candidate.sourceIds,
-    historicalOwner,
-    teamBackfill: Boolean(scope.assigneeIds),
+    backfill,
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -506,9 +513,9 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   const created = new Date(lead.createdTime)
   if (lead.assignee?.entityType !== 'Users') return null
   const rpcOwner = `Users:${lead.assignee.id}`
-  const owners = scope.assigneeIds ?? [scope.assigneeId]
+  const policy = backfillPolicy(scope)
   if (
-    !owners.includes(rpcOwner) ||
+    !policy.owners.includes(rpcOwner) ||
     created < new Date(scope.start) ||
     created >= new Date(scope.end)
   )
@@ -516,8 +523,9 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   return {
     created,
     rpcOwner,
+    excluded: policy.mode === 'team' && policy.excludedLeadIds.includes(leadId),
     sourceIds: lead.sources.map((s) => s.id).sort(),
-    historicalOwner: `${lead.assignee.id}-users`,
+    backfill: { mode: policy.mode, owner: `${lead.assignee.id}-users` },
     callSourceOnly: isDeepStrictEqual(lead.sources, [
       { id: 111, name: 'Call (GPP2)' },
     ]),
@@ -558,7 +566,7 @@ export async function classifyHistoricalLead(
   const local = await readLocal(context, leadId, created.toISOString())
   const candidate: Unverified = {
     leadId,
-    ...(context.scope.assigneeIds && { currentAssignee: lead.rpcOwner }),
+    ...(lead.backfill.mode === 'team' && { currentAssignee: lead.rpcOwner }),
     createdAt: created.toISOString(),
     sourceIds,
     notice: local.notice,
@@ -574,7 +582,7 @@ export async function classifyHistoricalLead(
       reason: 'existing_enrollment',
     }
   const hasWebSource = sourceIds.some(isEligibleWebSource)
-  if (context.scope.excludedLeadIds?.includes(leadId))
+  if (lead.excluded)
     return {
       ...candidate,
       channel: hasWebSource ? 'web' : candidate.channel,
@@ -590,7 +598,7 @@ export async function classifyHistoricalLead(
       context,
       { ...candidate, channel: 'web' },
       local,
-      lead.historicalOwner,
+      lead.backfill,
     )
   }
   if (call) return call

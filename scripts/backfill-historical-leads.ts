@@ -9,6 +9,7 @@ import { closeDb, getPgPool } from '../db'
 import { NutshellHttpError } from '../lib/nutshell'
 import { approvedBatch } from './historical-lead-schedule'
 import {
+  backfillPolicy,
   historicalCandidates,
   HistoricalLeadError,
   receiptSchema,
@@ -259,6 +260,7 @@ export async function backfillHistoricalLeads(
       scope,
       selectedLeadIds: batch,
     } = manifest
+    const policy = backfillPolicy(scope)
     const latest = new Map(
       audit?.results.map((result) => [result.leadId, result]),
     )
@@ -292,8 +294,9 @@ export async function backfillHistoricalLeads(
       previewed: candidates.length,
       selected: batch.length,
       byAssignee:
-        scope.assigneeIds &&
-        groupedCounts('currentAssignee', scope.assigneeIds),
+        policy.mode === 'team'
+          ? groupedCounts('currentAssignee', policy.owners)
+          : undefined,
       ...counts(candidates, latest),
       channels: groupedCounts('channel', ['web', 'call', 'other']),
       controls: await retainedEvidence(db, scope.accountId, controls),

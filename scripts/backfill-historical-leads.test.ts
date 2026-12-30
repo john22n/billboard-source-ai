@@ -626,6 +626,11 @@ test('a database pause during provider checks prevents the pending enrollment an
   ).toEqual([{ status: 'paused' }])
 })
 
+function setupTeamExclusions(excludedLeadIds: readonly number[] | undefined) {
+  syntheticCrm([...reviewedExclusions, 3])
+  writeScope({ ...teamScope, excludedLeadIds })
+}
+
 test.each([
   ['missing', undefined],
   ['too few', reviewedExclusions.slice(1)],
@@ -636,13 +641,12 @@ test.each([
 ] as const)(
   'rejects team approval with %s exclusions',
   async (scenario, excludedLeadIds) => {
-    syntheticCrm([...reviewedExclusions, 3])
+    setupTeamExclusions(excludedLeadIds)
     if (scenario === 'non-web')
       changeCrmResponse('/api/v1/json', (data) => {
         if (data.result.id === reviewedExclusions[0])
           data.result.sources = [{ id: 111 }]
       })
-    writeScope({ ...teamScope, excludedLeadIds })
     const { digest } = await backfillHistoricalLeads(args)
     await expect(backfillHistoricalLeads(approvedArgs(digest))).rejects.toThrow(
       'approval_mismatch',
@@ -654,8 +658,7 @@ test.each([
 )
 
 test('cron pauses a stored team run when its six exclusions differ from the preview despite a matching digest', async () => {
-  syntheticCrm([...reviewedExclusions, 3])
-  writeScope(teamScope)
+  setupTeamExclusions(reviewedExclusions)
   const { digest } = await backfillHistoricalLeads(args)
   await backfillHistoricalLeads(approvedArgs(digest))
   const saved = JSON.parse(readFileSync(manifest, 'utf8'))
@@ -674,8 +677,7 @@ test('cron pauses a stored team run when its six exclusions differ from the prev
 })
 
 test('reviewed exclusions stay out of team enrollment even with unreadable history', async () => {
-  syntheticCrm([...reviewedExclusions, 3])
-  writeScope(teamScope)
+  setupTeamExclusions(reviewedExclusions)
   changeCrmResponse('/rest/events', (data) => {
     if (data.events[0].links.payloads[0] !== '3-leads') data.events = null
   })
@@ -1208,16 +1210,17 @@ test('holds a lead reassigned while preflighting another candidate without promo
 })
 
 test.each([
-  ['preview', 'same owner', 2],
-  ['cron', 'same owner', 2],
-  ['preview', 'different owners', 3],
-  ['cron', 'different owners', 3],
+  ['preview', 'same owner', 2, scope],
+  ['cron', 'same owner', 2, scope],
+  ['preview', 'different owners', 3, teamScope],
+  ['cron', 'different owners', 3, teamScope],
 ] as const)(
   'rejects a shared assignment event during %s before enrollment (%s)',
-  async (phase, owners, secondLead) => {
-    const team = owners === 'different owners'
-    if (team) writeScope(teamScope)
-    syntheticCrm([1, secondLead, ...(team ? reviewedExclusions : [])])
+  async (phase, _owners, secondLead, selection) => {
+    writeScope(selection)
+    const excluded =
+      'excludedLeadIds' in selection ? selection.excludedLeadIds : []
+    syntheticCrm([1, secondLead, ...excluded])
     const command =
       phase === 'cron'
         ? approvedArgs((await backfillHistoricalLeads(args)).digest)

@@ -148,11 +148,15 @@ export type HydrationResult =
     }
   | { status: 'excluded'; reason: HydrationExclusionReason }
 
+export type BackfillOwner =
+  | { mode: 'single'; owner: string }
+  | { mode: 'team'; owner: string }
+type Verification = { mode: 'live' } | BackfillOwner
+
 type HydrationOptions = {
   cutoff: Date
   expectedSourceIds?: number[]
-  historicalOwner?: string
-  teamBackfill?: boolean
+  backfill?: BackfillOwner
   email: string
   apiKey: string
   fetcher?: typeof fetch
@@ -439,15 +443,14 @@ type AssignmentContext = {
   history: History
   leadId: string
   createdTime: number
-  historicalOwner?: string
-  allowedHandoffDelays: number[]
+  verification: Verification
 }
 
 function joinAssignments({
   history,
   leadId,
   createdTime,
-  historicalOwner,
+  verification,
 }: AssignmentContext): JoinedAssignment[] {
   const assignments = [...history.events.values()].filter(
     (event) => event.payloadType === 'assignments',
@@ -455,7 +458,7 @@ function joinAssignments({
   return assignments.map((event) => {
     if (
       (event.action !== 'create' &&
-        !(historicalOwner && event.action === 'delete')) ||
+        !(verification.mode !== 'live' && event.action === 'delete')) ||
       event.createdTime < createdTime ||
       event.links.payloads.length !== 1 ||
       typeof event.links.payloads[0] !== 'string'
@@ -501,7 +504,7 @@ function validateReplacementChains(
 }
 
 function resolveInitialAssignment(context: AssignmentContext) {
-  const { history, leadId, createdTime, historicalOwner } = context
+  const { history, leadId, createdTime, verification } = context
   const anchors = creationAnchors(history, leadId)
   if (anchors.length !== 1 || anchors[0].createdTime !== createdTime)
     throw new PendingEvidence('creation_anchor_missing')
@@ -517,13 +520,14 @@ function resolveInitialAssignment(context: AssignmentContext) {
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
   const initial = { assigneeId, assignmentEventId: root.event.id }
+  if (verification.mode === 'live') return initial
   if (deletion) {
     return {
       ...initial,
-      reassignment: verifyHandoff(joined, root, deletion, context),
+      reassignment: verifyHandoff(joined, root, deletion, verification),
     }
   }
-  if (historicalOwner && assignments.length > 1) {
+  if (assignments.length > 1) {
     const replacementEventIds = assignments
       .filter((item) => item !== root)
       .map((item) => item.event.id)
@@ -533,11 +537,13 @@ function resolveInitialAssignment(context: AssignmentContext) {
   return initial
 }
 
+const handoffDelays = { single: [0], team: [0, 1] }
+
 function verifyHandoff(
   joined: JoinedAssignment[],
   root: JoinedAssignment,
   deletion: JoinedAssignment,
-  { historicalOwner, allowedHandoffDelays }: AssignmentContext,
+  { mode, owner }: BackfillOwner,
 ): HistoricalReassignment {
   const replacement = joined.find(
     (item) => item.replaces === root.id && item.event.action === 'create',
@@ -547,11 +553,11 @@ function verifyHandoff(
     !replacement ||
     deletion.id !== root.id ||
     deletion.event.createdTime < root.event.createdTime ||
-    !allowedHandoffDelays.includes(
+    !handoffDelays[mode].includes(
       replacement.event.createdTime - deletion.event.createdTime,
     ) ||
-    replacement.assignee !== historicalOwner ||
-    root.assignee === historicalOwner
+    replacement.assignee !== owner ||
+    root.assignee === owner
   )
     throw new PendingEvidence('assignment_unsupported')
   return {
@@ -595,16 +601,17 @@ export async function hydrateLead(
     )
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate
-    const teamBackfill = Boolean(
-      options.historicalOwner && options.teamBackfill,
+    const verification: Verification = options.backfill ?? { mode: 'live' }
+    const history = await retrieveHistory(
+      read,
+      leadId,
+      verification.mode === 'team',
     )
-    const history = await retrieveHistory(read, leadId, teamBackfill)
     const assignment = resolveInitialAssignment({
       history,
       leadId,
       createdTime: leadCreatedAt.getTime() / 1000,
-      historicalOwner: options.historicalOwner,
-      allowedHandoffDelays: teamBackfill ? [0, 1] : [0],
+      verification,
     })
     const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
     const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)

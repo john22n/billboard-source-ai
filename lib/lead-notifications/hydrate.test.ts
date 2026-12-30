@@ -258,6 +258,19 @@ it('keeps delayed assignment pending even when a current owner is present', asyn
 const olderCursor =
   'https://app.nutshell.com/rest/events?entity_id=101-leads&events=assignments&limit=30&max_id=502-events&max_time=1800000001'
 
+function hydrateHistory(
+  mode: 'live' | 'single' | 'team',
+  fetcher: typeof fetch,
+) {
+  return hydrateLead('101-leads', {
+    cutoff: new Date('2026-01-01Z'),
+    email: 'sky@example.test',
+    apiKey: 'key',
+    fetcher,
+    backfill: mode === 'live' ? undefined : { mode, owner: '301-users' },
+  })
+}
+
 it.each([
   ['leads', 'action', 'team', 'eligible'],
   ['leads', 'action', 'single', 'pending'],
@@ -280,20 +293,11 @@ it.each([
       .mockResolvedValueOnce(
         Response.json({ ...history, events: [extra, ...history.events] }),
       )
-    expect(
-      await hydrateLead('101-leads', {
-        cutoff: new Date('2026-01-01Z'),
-        email: 'sky@example.test',
-        apiKey: 'key',
-        fetcher,
-        historicalOwner: mode === 'live' ? undefined : '301-users',
-        ...(mode === 'team' && { teamBackfill: true }),
-      }),
-    ).toMatchObject({ status })
+    expect(await hydrateHistory(mode, fetcher)).toMatchObject({ status })
   },
 )
 
-it.each(['single', 'team'])(
+it.each(['single', 'team'] as const)(
   'checks a higher-ID, strictly older cursor in %s mode',
   async (mode) => {
     const previous = olderCursor
@@ -310,14 +314,7 @@ it.each(['single', 'team'])(
         }),
       )
       .mockResolvedValueOnce(Response.json(history))
-    const result = await hydrateLead('101-leads', {
-      cutoff: new Date('2026-01-01Z'),
-      email: 'sky@example.test',
-      apiKey: 'key',
-      fetcher,
-      historicalOwner: '301-users',
-      ...(mode === 'team' && { teamBackfill: true }),
-    })
+    const result = await hydrateHistory(mode, fetcher)
     if (mode === 'single') {
       expect(result).toMatchObject({
         status: 'pending',
