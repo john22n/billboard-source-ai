@@ -423,6 +423,25 @@ test.each(['held', 'enrolled', 'create-only'])(
   },
 )
 
+test('a stored conflict outside the current backfill does not block preview, approval or cron', async () => {
+  handoffCrm([1], new Map([[1, { replacement: '99-events' }]]))
+  await insertConflictingNotice()
+  const prior = await backfillHistoricalLeads(args)
+  expect(prior.report.reasons.notice_conflict).toBe(1)
+  await backfillHistoricalLeads(approvedArgs(prior.digest))
+  await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('2-leads','13-users','rep@example.test','99-events','Private','https://example.test','2026-09-01')`)
+
+  const unrelated = 5
+  syntheticCrm([unrelated])
+  const next = [...args.slice(0, 3), `${manifest}.next`]
+  const { digest, runId } = await backfillHistoricalLeads(next)
+  await backfillHistoricalLeads(approvedArgs(digest, next))
+  expect((await cron()).ok).toBe(true)
+  const result = await backfillHistoricalLeads(['--report', runId])
+  expect(result.enrolledLeadIds).toEqual([unrelated])
+})
+
 test('rejects a handoff event already stored on another lead’s notification', async () => {
   handoffCrm([2], new Map([[2, { deletion: '11-events' }]]))
   await pool.query(`INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
