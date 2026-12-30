@@ -1,1 +1,1 @@
-export { createLiveCallTranscription } from './lib/browser'
+export { createLiveCallTranscription } from './lib/session'

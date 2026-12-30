@@ -29,6 +29,7 @@ export function useOpenAITranscription({
   const startTranscription = useCallback(
     (call: Call) =>
       controller.start({
+        sessionId: call.parameters?.CallSid,
         caller: call.getRemoteStream(),
         agent: call.getLocalStream(),
       }),
