@@ -799,13 +799,27 @@ it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
   },
 )
 
-it.each([true, false])(
-  'recovers rejected speech but not rejected silence (event ID: %s)',
-  async (identified) => {
-    const call = harness({ monitor: monitorRep })
+it.each([
+  { identified: true, intermittent: false },
+  { identified: false, intermittent: false },
+  { identified: true, intermittent: true },
+  { identified: false, intermittent: true },
+])(
+  'recovers rejected speech but not rejected silence (event ID: $identified, intermittent: $intermittent)',
+  async ({ identified, intermittent }) => {
+    let missing = false
+    const call = harness({
+      monitor: (source, signal) => {
+        const sample = monitorRep(source, signal)
+        return () => (missing ? undefined : sample())
+      },
+    })
     await call.start({ caller: stream, agent: microphone })
     for (let i = 0; i < 3; i++) {
-      await vi.advanceTimersByTimeAsync(15000)
+      await vi.advanceTimersByTimeAsync(intermittent ? 3960 : 14960)
+      missing = intermittent
+      await vi.advanceTimersByTimeAsync(40)
+      missing = false
       const event_id = identified
         ? call.send.mock.lastCall?.[0].event_id
         : undefined
