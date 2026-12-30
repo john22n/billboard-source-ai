@@ -486,8 +486,9 @@ async function createLeadAndPersist(options: PreparedLead) {
   if (!leadId) {
     return NextResponse.json(
       {
-        error:
-          'Creation could not be confirmed. Check Nutshell before resubmitting.',
+        error: options.transcriptionSessionId
+          ? 'Creation could not be confirmed. This call is held for review.'
+          : 'Creation could not be confirmed. Check Nutshell before resubmitting.',
       },
       { status: 502 },
     )
@@ -506,25 +507,28 @@ async function persistCreatedLead(options: PreparedLead, leadId: number) {
     accountId,
   } = options
   const noteText = options.transcriptionSessionId ? '' : noteParts.join('\n')
-  const { noteDelivery, recoverable } = await deliverInitialLeadNote({
-    lead: {
-      ...options.capture,
-      nutshellLeadId: leadId,
-      description,
-      status: 0,
-      assigneeEmail: userEmail,
-      createdByUserId: session.userId,
-      nutshellCreatedAt: new Date(),
-      platformCreatedAt: new Date(),
-    },
-    text: noteText,
-    credentials,
-    hasTranscript: options.hasTranscript,
-  })
-  if (options.transcriptionSessionId) {
-    if (!recoverable) throw new Error('Live submission not persisted')
-    await linkSubmission(options.transcriptionSessionId, session.userId, leadId)
+  const lead = {
+    ...options.capture,
+    nutshellLeadId: leadId,
+    description,
+    status: 0,
+    assigneeEmail: userEmail,
+    createdByUserId: session.userId,
+    nutshellCreatedAt: new Date(),
+    platformCreatedAt: new Date(),
   }
+  const { noteDelivery, recoverable } = options.transcriptionSessionId
+    ? await linkSubmission(options.transcriptionSessionId, {
+        email: userEmail,
+        details: noteParts,
+        lead,
+      })
+    : await deliverInitialLeadNote({
+        lead,
+        text: noteText,
+        credentials,
+        hasTranscript: options.hasTranscript,
+      })
   const { imageAttachmentFailed, imageAttachmentReceipt } =
     await attachLeadImage(options, leadId)
   return NextResponse.json({

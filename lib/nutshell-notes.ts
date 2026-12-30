@@ -16,7 +16,7 @@ async function reconcileLeadNote(
   leadId: number,
   text: string,
   credentials: string,
-  result: NoteDelivery,
+  result: NoteDelivery & { conflict?: boolean },
 ) {
   const response = await nutshellRequest('getLead', { leadId }, credentials)
   const lead = response.result
@@ -33,7 +33,8 @@ async function reconcileLeadNote(
   if (matches.length === 1) {
     result.noteId = matches[0].id
     result.state = 'verified'
-  }
+  } else if (lead.notes.length && result.conflict === false)
+    result.conflict = true
   return matches.length
 }
 
@@ -66,9 +67,11 @@ export async function deliverLeadNote(
   credentials: string,
   previous?: NoteDelivery,
   allowWrite = false,
-): Promise<NoteDelivery> {
-  const result: NoteDelivery = {
+  mode: 'standard' | 'live' = 'standard',
+): Promise<NoteDelivery & { conflict?: boolean }> {
+  const result: NoteDelivery & { conflict?: boolean } = {
     state: 'unknown',
+    conflict: mode === 'live' ? false : undefined,
     noteId: previous?.noteId ?? null,
     contentHash: noteHash(text),
     checkedAt: new Date().toISOString(),
@@ -76,8 +79,11 @@ export async function deliverLeadNote(
   try {
     if (previous) {
       if (previous.contentHash !== result.contentHash) return result
+      if (previous.state === 'rejected') result.state = 'rejected'
       if (await reconcileLeadNote(leadId, text, credentials, result))
         return result
+      result.state = 'unknown'
+      if (result.conflict) return result
     }
     if (!allowWrite) return result
     await createAndVerifyNote(leadId, text, credentials, result)

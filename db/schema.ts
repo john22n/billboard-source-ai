@@ -101,6 +101,8 @@ export const callTranscriptionSessions = pgTable(
     encryptedSubmission: text('encrypted_submission'),
     deliveryState: text('delivery_state'),
     deliveryVersion: integer('delivery_version'),
+    deliveryAttempts: integer('delivery_attempts').notNull().default(0),
+    deliveryResult: jsonb('delivery_result').$type<NoteDelivery>(),
     deliveryUpdatedAt: timestamp('delivery_updated_at', { withTimezone: true }),
     revision: integer('revision').notNull().default(1),
     encryptedProvider: text('encrypted_provider'),
