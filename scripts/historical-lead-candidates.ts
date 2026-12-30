@@ -499,7 +499,10 @@ async function verifyWeb(
   }
 }
 
-async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
+export async function scopedLead(
+  { db, scope, signal }: RunContext,
+  leadId: number,
+) {
   await checkCooldown(db)
   const response = await nutshellRequest(
     'getLead',
@@ -521,6 +524,7 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   )
     return null
   return {
+    leadId,
     created,
     rpcOwner,
     excluded: policy.mode === 'team' && policy.excludedLeadIds.includes(leadId),
@@ -557,12 +561,10 @@ function verifyCall(
 
 export async function classifyHistoricalLead(
   context: RunContext,
-  leadId: number,
+  lead: NonNullable<Awaited<ReturnType<typeof scopedLead>>>,
   receipt: Receipt | undefined,
-): Promise<Candidate | null> {
-  const lead = await scopedLead(context, leadId)
-  if (!lead) return null
-  const { created, sourceIds } = lead
+): Promise<Candidate> {
+  const { leadId, created, sourceIds } = lead
   const local = await readLocal(context, leadId, created.toISOString())
   const candidate: Unverified = {
     leadId,
@@ -640,8 +642,11 @@ export async function historicalCandidates(
   const candidates: Candidate[] = []
   for (const id of [...ids].sort((a, b) => a - b)) {
     signal.throwIfAborted()
-    const decision = await classifyHistoricalLead(context, id, proof.get(id))
-    if (decision) candidates.push(decision)
+    const lead = await scopedLead(context, id)
+    if (lead)
+      candidates.push(
+        await classifyHistoricalLead(context, lead, proof.get(id)),
+      )
   }
   await checkAssignmentClaims(context, candidates)
   return { sourceCount: ids.size, candidates }

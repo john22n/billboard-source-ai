@@ -258,17 +258,22 @@ it('keeps delayed assignment pending even when a current owner is present', asyn
 const olderCursor =
   'https://app.nutshell.com/rest/events?entity_id=101-leads&events=assignments&limit=30&max_id=502-events&max_time=1800000001'
 
-function hydrateHistory(
+async function hydrateHistory(
   mode: 'live' | 'single' | 'team',
-  fetcher: typeof fetch,
+  ...pages: unknown[]
 ) {
-  return hydrateLead('101-leads', {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(lead))
+  for (const page of pages) fetcher.mockResolvedValueOnce(Response.json(page))
+  const result = await hydrateLead('101-leads', {
     cutoff: new Date('2026-01-01Z'),
     email: 'sky@example.test',
     apiKey: 'key',
     fetcher,
     backfill: mode === 'live' ? undefined : { mode, owner: '301-users' },
   })
+  return { result, fetcher }
 }
 
 it.each([
@@ -287,13 +292,11 @@ it.each([
       payloadType,
       links: { payloads: [{}] },
     }
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(lead))
-      .mockResolvedValueOnce(
-        Response.json({ ...history, events: [extra, ...history.events] }),
-      )
-    expect(await hydrateHistory(mode, fetcher)).toMatchObject({ status })
+    const { result } = await hydrateHistory(mode, {
+      ...history,
+      events: [extra, ...history.events],
+    })
+    expect(result).toMatchObject({ status })
   },
 )
 
@@ -303,18 +306,11 @@ it.each(['single', 'team'] as const)(
     const previous = olderCursor
       .replace('502-events', '540-events')
       .replace('1800000001', '1800000000')
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(lead))
-      .mockResolvedValueOnce(
-        Response.json({
-          ...history,
-          events: history.events.slice(1),
-          meta: { previous },
-        }),
-      )
-      .mockResolvedValueOnce(Response.json(history))
-    const result = await hydrateHistory(mode, fetcher)
+    const { result, fetcher } = await hydrateHistory(
+      mode,
+      { ...history, events: history.events.slice(1), meta: { previous } },
+      history,
+    )
     if (mode === 'single') {
       expect(result).toMatchObject({
         status: 'pending',

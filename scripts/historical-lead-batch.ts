@@ -17,6 +17,7 @@ import {
   enumerateHistoricalLeads,
   HistoricalLeadError,
   checkAssignmentClaims,
+  scopedLead,
   scopeSchema,
   type verifiedReceipts,
   type Candidate,
@@ -303,27 +304,25 @@ function failureReason(error: unknown) {
     : 'operation_failed'
 }
 
-function changeReason(
-  approved: VerifiedCandidate,
-  current: Candidate | null | undefined,
-) {
-  if (!current) return 'outside_scope'
-  if (current.decision !== 'verifiedWeb' && current.decision !== 'verifiedCall')
-    return current.reason
-  if (!isDeepStrictEqual(approved, current)) return 'evidence_changed'
-  return null
-}
-
 async function revalidate(
   context: CommandContext,
   candidate: VerifiedCandidate,
 ) {
+  const lead = await scopedLead(context, candidate.leadId)
+  if (!lead) return 'outside_scope'
+  if (
+    lead.backfill.mode === 'team' &&
+    lead.rpcOwner !== candidate.currentAssignee
+  )
+    return 'evidence_changed'
   const fresh = await classifyHistoricalLead(
     context,
-    candidate.leadId,
+    lead,
     context.receipts.get(candidate.leadId),
   )
-  return changeReason(candidate, fresh)
+  if (fresh.decision !== 'verifiedWeb' && fresh.decision !== 'verifiedCall')
+    return fresh.reason
+  return isDeepStrictEqual(candidate, fresh) ? null : 'evidence_changed'
 }
 
 async function persistFailure(

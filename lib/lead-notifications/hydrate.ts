@@ -313,14 +313,14 @@ function olderHistoryPath(
   previous: string,
   leadId: string,
   oldest: HistoryBoundary,
-  teamBackfill: boolean,
+  mode: Verification['mode'],
 ) {
   const { params, values } = parseHistoryCursor(previous)
   if (values.entity_id !== leadId)
     throw new PendingEvidence('unsafe_history_cursor')
   if (values.max_id && parseNumericPrefix(values.max_id) > oldest.id) {
     if (
-      !teamBackfill ||
+      mode !== 'team' ||
       !values.max_time ||
       Number(values.max_time) >= oldest.time
     )
@@ -389,7 +389,7 @@ function creationAnchors(history: History, leadId: string) {
 async function retrieveHistory(
   read: RestReader,
   leadId: string,
-  teamBackfill: boolean,
+  mode: Verification['mode'],
 ): Promise<History> {
   const history: History = {
     events: new Map(),
@@ -402,7 +402,7 @@ async function retrieveHistory(
   for (let page = 0; page < 5; page++) {
     if (cursors.has(path)) throw new PendingEvidence('history_cursor_loop')
     cursors.add(path)
-    const parsed = (teamBackfill ? teamPage : historyResponse).safeParse(
+    const parsed = (mode === 'team' ? teamPage : historyResponse).safeParse(
       await read(path),
     )
     if (!parsed.success) throw new PendingEvidence('history_incomplete')
@@ -410,12 +410,7 @@ async function retrieveHistory(
     if (creationAnchors(history, leadId).length) return history
     if (!parsed.data.meta.previous)
       throw new PendingEvidence('creation_anchor_missing')
-    path = olderHistoryPath(
-      parsed.data.meta.previous,
-      leadId,
-      oldest,
-      teamBackfill,
-    )
+    path = olderHistoryPath(parsed.data.meta.previous, leadId, oldest, mode)
   }
   throw new PendingEvidence('history_incomplete')
 }
@@ -602,11 +597,7 @@ export async function hydrateLead(
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate
     const verification: Verification = options.backfill ?? { mode: 'live' }
-    const history = await retrieveHistory(
-      read,
-      leadId,
-      verification.mode === 'team',
-    )
+    const history = await retrieveHistory(read, leadId, verification.mode)
     const assignment = resolveInitialAssignment({
       history,
       leadId,
