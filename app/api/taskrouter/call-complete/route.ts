@@ -1,4 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
+import { disconnectTwilioTranscription } from '@/packages/call-transcription/server'
 
 import twilio from 'twilio'
 import { z } from 'zod'
@@ -310,6 +311,13 @@ export async function POST(req: Request) {
       await recordConferenceAnswer(workspaceSid, taskSid, { conferenceSid })
     }
     if (statusCallbackEvent === 'conference-end') {
+      await disconnectTwilioTranscription(
+        taskSid,
+        formData,
+        reservationSid,
+      ).catch(() =>
+        console.error('Conference transcription finalization unavailable'),
+      )
       await handleConferenceEnd({
         client,
         conferenceSid,

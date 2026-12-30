@@ -11,7 +11,7 @@ export function evidenceKey() {
   return key
 }
 
-function encrypt(text: string, id: string) {
+export function encrypt(text: string, id: string) {
   const nonce = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', evidenceKey(), nonce)
   cipher.setAAD(Buffer.from(id))
@@ -100,8 +100,10 @@ export function parseEvent(form: FormData, sessionId: string) {
     encryptedText: null,
     speechAt: null,
   }
-  if (kind !== 'content') return base
   const track = form.get('Track')
+  if (kind === 'started')
+    return { ...base, track: typeof track === 'string' ? track : null }
+  if (kind !== 'content') return base
   if (track !== 'inbound_track' && track !== 'outbound_track') return null
   if (form.get('Final') === 'false') return { ...base, track, kind: 'partial' }
   const content = z

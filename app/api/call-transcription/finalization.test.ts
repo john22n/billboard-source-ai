@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import twilio from 'twilio'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import { startTwilioTranscription } from '@/packages/call-transcription/server'
+import { GET as finalize } from '../cron/finalize-transcriptions/route'
 import { POST as disconnect } from '../taskrouter/client-status/route'
 import { POST } from './events/route'
 import { GET } from './route'
@@ -103,9 +104,7 @@ function signed(path: string, fields: Record<string, string>) {
 }
 
 async function runWorker() {
-  const route = '../cron/finalize-transcriptions/route'
-  const worker = await import(route)
-  const response = await worker.GET(
+  const response = await finalize(
     new Request(`${origin}/api/cron/finalize-transcriptions`, {
       headers: { authorization: 'Bearer secret' },
     }),
@@ -255,6 +254,35 @@ it('waits for disconnect and reconciles overlapping, repeated and late finals ex
     speaker: 'caller',
     text: 'Thank you',
   })
+})
+
+it('does not let anonymous requests advance the queue', async () => {
+  expect(
+    (await finalize(new Request(`${origin}/api/cron/finalize-transcriptions`)))
+      .status,
+  ).toBe(401)
+})
+
+it('does not duplicate a split sentence when a later final is available only in the stream', async () => {
+  const { send, hangup, read } = await call('WRsplit')
+  provider.list.mockResolvedValue(
+    ['Good morning.', 'Who is calling?'].map((transcript, sentenceIndex) => ({
+      transcript,
+      sentenceIndex,
+      mediaChannel: 1,
+      startTime: String(sentenceIndex),
+      sid: `GX${sentenceIndex}`,
+    })),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'Good morning. Who is calling?')
+  await send(3, 'content', 'inbound_track', 'Hello?')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(
+    (await read()).turns.map(({ text }: { text: string }) => text),
+  ).toEqual(['Good morning.', 'Who is calling?', 'Hello?'])
 })
 
 it('accepts a quiet participant when both tracks were captured', async () => {

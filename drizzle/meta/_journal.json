@@ -246,6 +246,13 @@
       "when": 1798651669399,
       "tag": "0034_call_transcription",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1798653168860,
+      "tag": "0035_finalize_transcriptions",
+      "breakpoints": true
     }
   ]
 }

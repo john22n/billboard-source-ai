@@ -9,3 +9,7 @@ export {
   recordTwilioEvent,
   readTwilioSnapshot,
 } from './lib/twilio'
+export {
+  disconnectTwilioTranscription,
+  finalizeTwilioTranscriptions,
+} from './lib/twilio-finalization'

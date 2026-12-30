@@ -90,6 +90,13 @@ export const callTranscriptionSessions = pgTable(
     inboundSpeaker: text('inbound_speaker').notNull(),
     transcriptionSid: text('transcription_sid').unique(),
     startFailed: boolean('start_failed').notNull().default(false),
+    disconnectedAt: timestamp('disconnected_at', { withTimezone: true }),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+    recoveryAttempts: integer('recovery_attempts').notNull().default(0),
+    finalizationClaim: uuid('finalization_claim'),
+    completedVersion: integer('completed_version'),
+    revision: integer('revision').notNull().default(1),
+    encryptedProvider: text('encrypted_provider'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -99,11 +106,30 @@ export const callTranscriptionSessions = pgTable(
   },
   (table) => [
     index('call_transcription_expiry').on(table.expiresAt),
+    index('call_transcription_due').on(table.nextAttemptAt),
     check(
       'call_transcription_speaker',
       sql`${table.inboundSpeaker} IN ('agent','caller')`,
     ),
   ],
+)
+
+export const callTranscriptionVersions = pgTable(
+  'call_transcription_versions',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => callTranscriptionSessions.sessionId, {
+        onDelete: 'cascade',
+      }),
+    version: integer('version').notNull(),
+    finalizedAt: timestamp('finalized_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    encryptedEvidence: text('encrypted_evidence').notNull(),
+    captureGaps: jsonb('capture_gaps').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.version] })],
 )
 
 export const callTranscriptionEvents = pgTable(

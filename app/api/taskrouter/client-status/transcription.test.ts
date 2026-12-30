@@ -141,6 +141,9 @@ it.skipIf(!enabled)(
     await pool.query(
       readFileSync('drizzle/0034_call_transcription.sql', 'utf8'),
     )
+    await pool.query(
+      readFileSync('drizzle/0035_finalize_transcriptions.sql', 'utf8'),
+    )
     const { GET } = await import(snapshotEntry)
     const { POST } = await import(eventEntry)
     const read = (suffix = '') =>
