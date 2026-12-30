@@ -9,6 +9,7 @@ import {
 } from '../lib/lead-tracking-jobs'
 import { NutshellHttpError } from '../lib/nutshell'
 import {
+  backfillPolicy,
   callEvidence,
   checkCooldown,
   checkEnrollmentEvidence,
@@ -360,8 +361,9 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
     await checkAssignmentClaims(context, manifest.candidates)
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
+    const { dailyLimit } = backfillPolicy(scope)
     for (const candidate of selected(manifest.candidates)) {
-      if (unfinished.length === 25) break
+      if (unfinished.length === dailyLimit) break
       checkingLeadId = candidate.leadId
       if ((await reconcileCandidate(db, run, candidate)) === 'unfinished')
         unfinished.push(candidate)

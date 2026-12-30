@@ -99,6 +99,22 @@ const historyResponse = z.object({
     .default([]),
 })
 
+const historyEvent = historyResponse.shape.events.element
+const historicalPage = historyResponse.extend({
+  events: z
+    .array(
+      z.union([
+        historyEvent,
+        historyEvent.extend({
+          payloadType: z.literal('leads'),
+          action: z.literal('action'),
+          links: z.looseObject({ payloads: z.tuple([z.strictObject({})]) }),
+        }),
+      ]),
+    )
+    .max(30),
+})
+
 export type HistoricalReassignment =
   | { replacementEventIds: string[] }
   | {
@@ -107,6 +123,7 @@ export type HistoricalReassignment =
       replacementEventId: string
       deletionEventId: string
       transferredAt: number
+      deletedAt?: number
     }
 
 type VerifiedWebLead = {
@@ -139,7 +156,7 @@ type HydrationOptions = {
   fetcher?: typeof fetch
   signal?: AbortSignal
 }
-type HistoryPage = z.infer<typeof historyResponse>
+type HistoryPage = z.infer<typeof historicalPage>
 type HistoryEvent = HistoryPage['events'][number]
 type History = {
   events: Map<string, HistoryEvent>
@@ -262,6 +279,7 @@ const cursorParameters = z
       .optional(),
   })
   .strict()
+  .refine(({ max_id, max_time }) => max_id || max_time)
 
 function parseHistoryCursor(previous: string) {
   const cursor = new URL(previous, 'https://app.nutshell.com/rest/events')
@@ -286,12 +304,21 @@ function olderHistoryPath(
   previous: string,
   leadId: string,
   oldest: HistoryBoundary,
+  historical: boolean,
 ) {
   const { params, values } = parseHistoryCursor(previous)
-  if (values.entity_id !== leadId || (!values.max_id && !values.max_time))
+  if (values.entity_id !== leadId)
     throw new PendingEvidence('unsafe_history_cursor')
-  if (values.max_id && parseNumericPrefix(values.max_id) > oldest.id)
-    throw new PendingEvidence('unsafe_history_cursor')
+  if (values.max_id && parseNumericPrefix(values.max_id) > oldest.id) {
+    if (
+      !historical ||
+      !values.max_time ||
+      Number(values.max_time) >= oldest.time
+    )
+      throw new PendingEvidence('unsafe_history_cursor')
+    params.set('max_id', String(oldest.id))
+    params.set('max_time', String(oldest.time))
+  }
   if (values.max_time && Number(values.max_time) > oldest.time)
     throw new PendingEvidence('unsafe_history_cursor')
   params.sort()
@@ -346,13 +373,14 @@ function creationAnchors(history: History, leadId: string) {
     (event) =>
       event.payloadType === 'leads' &&
       event.action === 'create' &&
-      event.links.payloads.includes(leadId),
+      event.links.payloads.some((payload) => payload === leadId),
   )
 }
 
 async function retrieveHistory(
   read: RestReader,
   leadId: string,
+  historical: boolean,
 ): Promise<History> {
   const history: History = {
     events: new Map(),
@@ -365,13 +393,20 @@ async function retrieveHistory(
   for (let page = 0; page < 5; page++) {
     if (cursors.has(path)) throw new PendingEvidence('history_cursor_loop')
     cursors.add(path)
-    const parsed = historyResponse.safeParse(await read(path))
+    const parsed = (historical ? historicalPage : historyResponse).safeParse(
+      await read(path),
+    )
     if (!parsed.success) throw new PendingEvidence('history_incomplete')
     oldest = mergeHistoryPage(history, parsed.data, oldest)
     if (creationAnchors(history, leadId).length) return history
     if (!parsed.data.meta.previous)
       throw new PendingEvidence('creation_anchor_missing')
-    path = olderHistoryPath(parsed.data.meta.previous, leadId, oldest)
+    path = olderHistoryPath(
+      parsed.data.meta.previous,
+      leadId,
+      oldest,
+      historical,
+    )
   }
   throw new PendingEvidence('history_incomplete')
 }
@@ -416,7 +451,8 @@ function joinAssignments({
       (event.action !== 'create' &&
         !(historicalOwner && event.action === 'delete')) ||
       event.createdTime < createdTime ||
-      event.links.payloads.length !== 1
+      event.links.payloads.length !== 1 ||
+      typeof event.links.payloads[0] !== 'string'
     )
       throw new PendingEvidence('assignment_unsupported')
     const parsed = assignmentPayload.safeParse(
@@ -498,14 +534,16 @@ function verifyHandoff(
   historicalOwner?: string,
 ): HistoricalReassignment {
   const replacement = joined.find(
-    (item) => item !== root && item.event.action === 'create',
+    (item) => item.replaces === root.id && item.event.action === 'create',
   )
   if (
     joined.length !== 3 ||
     !replacement ||
     deletion.id !== root.id ||
-    replacement.replaces !== root.id ||
-    replacement.event.createdTime !== deletion.event.createdTime ||
+    deletion.event.createdTime < root.event.createdTime ||
+    ![0, 1].includes(
+      replacement.event.createdTime - deletion.event.createdTime,
+    ) ||
     replacement.assignee !== historicalOwner ||
     root.assignee === historicalOwner
   )
@@ -516,6 +554,9 @@ function verifyHandoff(
     replacementEventId: replacement.event.id,
     deletionEventId: deletion.event.id,
     transferredAt: replacement.event.createdTime,
+    ...(deletion.event.createdTime !== replacement.event.createdTime && {
+      deletedAt: deletion.event.createdTime,
+    }),
   }
 }
 
@@ -548,7 +589,11 @@ export async function hydrateLead(
     )
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate
-    const history = await retrieveHistory(read, leadId)
+    const history = await retrieveHistory(
+      read,
+      leadId,
+      Boolean(options.historicalOwner),
+    )
     const assignment = resolveInitialAssignment({
       history,
       leadId,

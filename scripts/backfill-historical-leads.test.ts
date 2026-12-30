@@ -1254,25 +1254,35 @@ test('enrolls once without notifying, preserves first assignment and reports pen
 })
 
 test('team recovery accepts reviewed calls through December 4 within ten seconds only', async () => {
-  const ids = Array.from({ length: 27 }, (_, i) => i + 10)
+  const lateInsert = 11
+  const atCutoff = 12
+  const unreviewed = 10
+  const eligible = Array.from({ length: 24 }, (_, i) => i + 13)
+  const reviewed = [...eligible, lateInsert, atCutoff]
+  const ids = [...reviewed, unreviewed]
   syntheticCrm(ids)
   changeCrmResponse('/api/v1/json', (data) => {
     data.result.assignee.emails = ['team@example.test']
     data.result.sources = [{ id: 111, name: 'Call (GPP2)' }]
     data.result.createdTime =
-      data.result.id === 12 ? '2026-12-05T00:00:00Z' : '2026-12-04T12:00:00Z'
+      data.result.id === atCutoff
+        ? '2026-12-05T00:00:00Z'
+        : '2026-12-04T12:00:00Z'
   })
   await pool.query(
     `INSERT INTO "User"(id,email) VALUES ('team-rep','team@example.test')`,
   )
-  await pool.query(`INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
-    SELECT i,'team-rep','team@example.test',t+interval '4 seconds',t+CASE WHEN i=11 THEN interval '10.001 seconds' ELSE interval '10 seconds' END
-    FROM generate_series(10,36) i, LATERAL (SELECT CASE WHEN i=12 THEN timestamp '2026-12-05' ELSE timestamp '2026-12-04 12:00' END AS t) times`)
-  writeScope({ ...teamScope, legacyCallIds: ids.slice(0, -1) })
+  await pool.query(
+    `INSERT INTO nutshell_leads(nutshell_lead_id,created_by_user_id,assignee_email,nutshell_created_at,created_at)
+    SELECT i,'team-rep','team@example.test',t+interval '4 seconds',t+CASE WHEN i=$2 THEN interval '10.001 seconds' ELSE interval '10 seconds' END
+    FROM unnest($1::int[]) i, LATERAL (SELECT CASE WHEN i=$3 THEN timestamp '2026-12-05' ELSE timestamp '2026-12-04 12:00' END AS t) times`,
+    [ids, lateInsert, atCutoff],
+  )
+  writeScope({ ...teamScope, legacyCallIds: reviewed })
   const { digest, report } = await backfillHistoricalLeads(args)
   expect(report).toMatchObject({ verifiedCall: 24, held: 3 })
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual(
-    ids.filter((id) => ![11, 12, 36].includes(id)),
+    eligible,
   )
 })
 

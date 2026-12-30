@@ -21,17 +21,45 @@ const label = z.string().regex(/^[a-zA-Z0-9._@:-]{1,100}$/)
 const sourceCountSchema = z.int().nonnegative().max(10000)
 const start = '2026-09-01T00:00:00Z'
 const end = '2026-12-29T00:00:00Z'
-export const scopeSchema = z.strictObject({
-  environment: label,
-  accountId: label,
-  assigneeId: z.string().regex(/^Users:[1-9]\d{0,9}$/),
-  operator: label,
-  start: z.literal(start).default(start),
-  end: z.literal(end).default(end),
-  expectedSourceCount: sourceCountSchema.optional(),
-  legacyCallIds: z.array(id).min(1).max(25).optional(),
-})
+const assignee = z.string().regex(/^Users:[1-9]\d{0,9}$/)
+export const scopeSchema = z
+  .strictObject({
+    environment: label,
+    accountId: label,
+    assigneeId: assignee.optional(),
+    assigneeIds: z
+      .array(assignee)
+      .min(2)
+      .refine((ids) => new Set(ids).size === ids.length)
+      .optional(),
+    operator: label,
+    start: z.literal(start).default(start),
+    end: z.literal(end).default(end),
+    expectedSourceCount: sourceCountSchema.optional(),
+    excludedLeadIds: z.array(id).min(1).max(10000).optional(),
+    legacyCallIds: z.array(id).min(1).max(2250).optional(),
+  })
+  .refine(
+    (scope) =>
+      Boolean(scope.assigneeIds) !== Boolean(scope.assigneeId) &&
+      (scope.assigneeIds !== undefined ||
+        (!scope.excludedLeadIds && (scope.legacyCallIds?.length ?? 0) <= 25)),
+  )
 type Scope = z.infer<typeof scopeSchema>
+export function backfillPolicy(scope: Scope) {
+  return scope.assigneeIds
+    ? {
+        dailyLimit: 75,
+        legacyDelay: '10 seconds',
+        legacyEndExclusive: '2026-12-05',
+      }
+    : {
+        dailyLimit: 25,
+        legacyDelay: '3 seconds',
+        legacyEndExclusive: '2026-12-04',
+      }
+}
+
 export type RunContext = {
   db: PoolClient
   scope: Scope
@@ -79,6 +107,7 @@ type LegacyCreation = {
 
 type LeadEvidence = {
   leadId: number
+  currentAssignee?: string
   createdAt: string
   reason:
     | HydrationPendingReason
@@ -89,6 +118,7 @@ type LeadEvidence = {
     | 'legacy_creation'
     | 'creation_unverified'
     | 'existing_enrollment'
+    | 'reviewed_exclusion'
     | 'unsupported_source'
   notice: 'active' | 'cleared' | 'expired' | 'none'
   sourceIds: number[]
@@ -223,14 +253,19 @@ type LocalEvidence = {
   lead_created_at: Date | null
 }
 
-async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
+async function readLocal(
+  { db, scope }: RunContext,
+  leadId: number,
+  createdAt: string,
+) {
+  const { legacyDelay, legacyEndExclusive } = backfillPolicy(scope)
   const { rows } = await db.query<LocalEvidence>(
     `SELECT c.channel, l.id AS cached, l.nutshell_created_at AT TIME ZONE 'UTC' = $4::timestamptz AS "cachedCreationMatches",
     CASE WHEN lower(u.email)=lower(l.assignee_email)
       AND l.nutshell_created_at AT TIME ZONE 'UTC' > $4::timestamptz
       AND l.nutshell_created_at <= l.created_at
-      AND l.created_at AT TIME ZONE 'UTC' <= $4::timestamptz + interval '3 seconds'
-      AND l.created_at < timestamp '2026-12-04'
+      AND l.created_at AT TIME ZONE 'UTC' <= $4::timestamptz + $5::interval
+      AND l.created_at < $6::timestamp
       AND NOT EXISTS (SELECT FROM lead_tracking_history WHERE lead_id=requested.id)
       AND NOT EXISTS (SELECT FROM lead_tracking_inbox WHERE lead_id=requested.id)
       THEN json_build_object('creatorId',u.id,'ownerEmail',lower(u.email),
@@ -244,7 +279,14 @@ async function readLocal(db: PoolClient, leadId: number, createdAt: string) {
     LEFT JOIN nutshell_leads l ON l.nutshell_lead_id=requested.id
     LEFT JOIN "User" u ON u.id=l.created_by_user_id
     LEFT JOIN lead_notifications n ON n.id=$2`,
-    [leadId, `${leadId}-leads`, clearedEventId, createdAt],
+    [
+      leadId,
+      `${leadId}-leads`,
+      clearedEventId,
+      createdAt,
+      legacyDelay,
+      legacyEndExclusive,
+    ],
   )
   return rows[0]
 }
@@ -318,10 +360,11 @@ export function callEvidence(
 }
 
 export async function checkEnrollmentEvidence(
-  { db, assignmentOwners }: RunContext,
+  context: RunContext,
   candidate: VerifiedCandidate,
 ) {
-  const local = await readLocal(db, candidate.leadId, candidate.createdAt)
+  const { db, assignmentOwners } = context
+  const local = await readLocal(context, candidate.leadId, candidate.createdAt)
   if (local.channel) throw new HistoricalLeadError('concurrent_enrollment')
   if (
     candidate.decision === 'verifiedCall' &&
@@ -462,19 +505,22 @@ async function scopedLead({ db, scope, signal }: RunContext, leadId: number) {
   const created = new Date(lead.createdTime)
   if (lead.assignee?.entityType !== 'Users') return null
   const rpcOwner = `Users:${lead.assignee.id}`
-  const restOwner = `${lead.assignee.id}-users`
+  const owners = scope.assigneeIds ?? [scope.assigneeId]
   if (
-    rpcOwner !== scope.assigneeId ||
+    !owners.includes(rpcOwner) ||
     created < new Date(scope.start) ||
     created >= new Date(scope.end)
   )
     return null
   return {
     created,
+    rpcOwner,
     sourceIds: lead.sources.map((s) => s.id).sort(),
-    sources: lead.sources,
-    historicalOwner: restOwner,
-    emails: lead.assignee.emails,
+    historicalOwner: `${lead.assignee.id}-users`,
+    callSourceOnly: isDeepStrictEqual(lead.sources, [
+      { id: 111, name: 'Call (GPP2)' },
+    ]),
+    ownerEmail: lead.assignee.emails[0]?.toLowerCase(),
   }
 }
 
@@ -508,9 +554,10 @@ export async function classifyHistoricalLead(
   const lead = await scopedLead(context, leadId)
   if (!lead) return null
   const { created, sourceIds } = lead
-  const local = await readLocal(context.db, leadId, created.toISOString())
+  const local = await readLocal(context, leadId, created.toISOString())
   const candidate: Unverified = {
     leadId,
+    ...(context.scope.assigneeIds && { currentAssignee: lead.rpcOwner }),
     createdAt: created.toISOString(),
     sourceIds,
     notice: local.notice,
@@ -524,6 +571,13 @@ export async function classifyHistoricalLead(
       channel: local.channel,
       decision: 'alreadyEnrolled',
       reason: 'existing_enrollment',
+    }
+  if (context.scope.excludedLeadIds?.includes(leadId))
+    return {
+      ...candidate,
+      channel: sourceIds.some(isEligibleWebSource) ? 'web' : candidate.channel,
+      decision: 'excluded',
+      reason: 'reviewed_exclusion',
     }
   const call = receipt
     ? verifyCall({ ...candidate, channel: 'call' }, local, receipt)
@@ -542,10 +596,8 @@ export async function classifyHistoricalLead(
     context.scope.legacyCallIds?.includes(leadId) &&
     local.legacy &&
     local.notice === 'none' &&
-    sourceIds.length === 1 &&
-    sourceIds[0] === 111 &&
-    lead.sources[0].name === 'Call (GPP2)' &&
-    lead.emails?.[0]?.toLowerCase() === local.legacy.ownerEmail
+    lead.callSourceOnly &&
+    lead.ownerEmail === local.legacy.ownerEmail
   )
     return {
       ...candidate,
