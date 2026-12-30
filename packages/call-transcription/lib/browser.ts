@@ -176,15 +176,18 @@ export function createLiveCallTranscription({
     }
     track.addEventListener?.('ended', replaceTrack, { signal })
     let failedTurns = 0
-    const watchTrack = setInterval(() => {
+    function whileCapturing(callback: () => void, interval: number) {
+      const timer = setInterval(callback, interval)
+      capture.signal.addEventListener('abort', () => clearInterval(timer), {
+        once: true,
+      })
+    }
+    whileCapturing(() => {
       if (failedTurns >= 3 || turns.stalled()) return replaceTrack()
       const current = liveTrack(sources?.[speaker])
       if (track.readyState === 'ended' || current?.id !== track.id)
         replaceTrack()
     }, 250)
-    capture.signal.addEventListener('abort', () => clearInterval(watchTrack), {
-      once: true,
-    })
     let sample: ReturnType<typeof monitor>
     try {
       sample = monitor(stream, capture.signal)
@@ -194,7 +197,10 @@ export function createLiveCallTranscription({
     }
     const turns = trackTurns({
       sample,
-      gap: (reason) => gap(speaker, reason),
+      gap: (reason) => {
+        if (reason === 'transcription-failed') failedTurns++
+        gap(speaker, reason)
+      },
       commit: (eventId) => {
         try {
           send({ type: 'input_audio_buffer.commit', event_id: eventId })
@@ -207,12 +213,6 @@ export function createLiveCallTranscription({
         if (state === 'final' && rawText.trim()) {
           failedTurns = 0
           attempt = 0
-        } else if (
-          state === 'interrupted' ||
-          (state === 'final' && window.trailingSilenceMs !== undefined)
-        ) {
-          failedTurns++
-          gap(speaker, 'transcription-failed')
         }
         partials.delete(id)
         if (state !== 'partial')
@@ -249,13 +249,10 @@ export function createLiveCallTranscription({
       })
     }
     let ready = false
-    const timer = setInterval(() => {
+    whileCapturing(() => {
       if (ready) turns.tick()
       else if (turns.setupSpeech()) gap(speaker, 'turn-interrupted')
     }, 40)
-    capture.signal.addEventListener('abort', () => clearInterval(timer), {
-      once: true,
-    })
     let send: Awaited<ReturnType<typeof connect>>
     try {
       send = await connect({

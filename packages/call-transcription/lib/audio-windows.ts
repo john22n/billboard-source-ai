@@ -107,8 +107,12 @@ export function trackAudioWindows(
   function reject(
     error?: { event_id?: string | null; code?: string | null } | null,
   ) {
-    if (error?.event_id) pending.delete(error.event_id)
-    else if (error?.code === 'input_audio_buffer_commit_empty') takePending()
+    if (error?.event_id) {
+      const window = pending.get(error.event_id)
+      pending.delete(error.event_id)
+      return window
+    }
+    if (error?.code === 'input_audio_buffer_commit_empty') return takePending()
   }
 
   function acknowledge(id: string) {
