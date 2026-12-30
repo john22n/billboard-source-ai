@@ -306,9 +306,14 @@ export async function POST(req: Request) {
 
     if (
       statusCallbackEvent === 'conference-start' ||
+      statusCallbackEvent === 'participant-join' ||
       statusCallbackEvent === 'conference-end'
     ) {
-      await recordConferenceAnswer(workspaceSid, taskSid, { conferenceSid })
+      await recordConferenceAnswer(workspaceSid, taskSid, {
+        conferenceSid,
+        event: statusCallbackEvent,
+        accountSid: formData.get('AccountSid'),
+      })
     }
     if (statusCallbackEvent === 'conference-end') {
       await disconnectTwilioTranscription(

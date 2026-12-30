@@ -69,6 +69,11 @@ export async function POST(req: Request) {
     cellScreenUrl.searchParams.set('workspaceSid', workspaceSid)
     cellScreenUrl.searchParams.set('workerSid', workerSid)
     cellScreenUrl.searchParams.set('reservationSid', reservationSid)
+    if (transcriptionSession)
+      cellScreenUrl.searchParams.set(
+        'transcriptionSession',
+        transcriptionSession,
+      )
     serverConfig.app.addVercelBypassToken(cellScreenUrl)
 
     const escapeXml = (s: string): string =>

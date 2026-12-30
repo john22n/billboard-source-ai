@@ -16,6 +16,7 @@ export async function POST(req: Request) {
       'workspaceSid',
       'workerSid',
       'reservationSid',
+      'transcriptionSession',
     ]) {
       const value = query.get(key)
       if (value) acceptUrl.searchParams.set(key, value)
