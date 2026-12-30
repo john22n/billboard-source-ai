@@ -302,7 +302,7 @@ it('commits the last words on hangup and closes on the final without waiting for
   expect(call.channels[0].signal.aborted).toBe(true)
   expect(call.getSnapshot().formatted).toBe('Caller: My number is 555-1234.')
   expect(call.getSnapshot().captureGaps).toEqual([])
-  call.sample(0, 3000)
+  call.sample(0, 10000)
   expect(call.channels[1].signal.aborted).toBe(true)
   expect(call.getSnapshot().captureGaps).toEqual([
     { speaker: 'agent', reason: 'turn-interrupted' },
@@ -317,6 +317,7 @@ it('keeps both speakers when acknowledged and streaming turns finish late after 
   call.emit(1, completed, 'hello', 'Welcome.')
   call.sample(0.1, 160)
   call.stop()
+  call.sample(0, 2500)
   call.emit(0, 'input_audio_buffer.committed', 'question')
   call.sample(0, 1500)
   call.emit(1, delta, 'answer', 'For how')
@@ -655,15 +656,62 @@ it('continues the surviving speaker and rejects events from stopped and restarte
   expect(call.getSnapshot().turns).toEqual([])
 })
 
-it.each(['agent', 'caller'] as const)(
-  'recovers a dropped %s without restarting the other speaker',
-  async (speaker) => {
+it('recovers stalled speech but leaves a quiet listener and completed speech connected', async () => {
+  const microphone = { ...stream } as MediaStream
+  const call = harness({
+    monitor: (source) => () => (source === microphone ? 0.1 : 0),
+  })
+  await call.start({ caller: stream, agent: microphone })
+  await vi.advanceTimersByTimeAsync(16000)
+  call.emit(1, completed, 'hello', 'Welcome.')
+  await vi.advanceTimersByTimeAsync(21000)
+  expect(call.channels).toHaveLength(2)
+  await vi.advanceTimersByTimeAsync(15000)
+  expect(call.channels.map((c) => c.speaker)).toEqual([
+    'caller',
+    'agent',
+    'agent',
+  ])
+  call.stop()
+})
+
+it('detects a silent rep after the greeting and resumes without losing caller turns', async () => {
+  const call = harness()
+  await call.start({ caller: stream, agent: stream })
+  call.emit(1, completed, 'hello', 'Welcome.')
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(8000)
+    call.emit(0, completed, String(i), 'What are the rates?')
+    call.emit(1, completed, String(i), '')
+  }
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(call.channels.map((c) => c.speaker)).toEqual([
+    'caller',
+    'agent',
+    'agent',
+  ])
+  call.emit(2, completed, 'answer', 'For how many days?')
+  call.stop()
+  expect(call.getSnapshot().turns).toHaveLength(8)
+  expect(call.getSnapshot().formatted).toContain(
+    'Sales Rep: For how many days?',
+  )
+  expect(call.getSnapshot().captureGaps).toContainEqual(
+    expect.objectContaining({ speaker: 'agent' }),
+  )
+})
+
+it.each([
+  { speaker: 'agent', lost: 1, survivor: 0, other: 'caller' },
+  { speaker: 'caller', lost: 0, survivor: 1, other: 'agent' },
+])(
+  'recovers a dropped $speaker without restarting the other speaker',
+  async ({ speaker, lost, survivor, other }) => {
     const call = harness()
     await call.start({ caller: stream, agent: stream })
-    const lost = speaker === 'agent' ? 1 : 0
     call.emit(1, completed, 'one', 'Welcome.')
     call.channels[lost].disconnected()
-    call.emit(0, completed, 'two', 'Pricing?')
+    call.emit(survivor, completed, 'two', 'Pricing?')
     await vi.advanceTimersByTimeAsync(1500)
     expect(call.channels.map((c) => c.speaker)).toEqual([
       'caller',
@@ -671,12 +719,12 @@ it.each(['agent', 'caller'] as const)(
       speaker,
     ])
     call.emit(2, completed, 'one', 'Akron.')
-    call.emit(1 - lost, completed, 'three', 'Which street?')
+    call.emit(survivor, completed, 'three', 'Which street?')
     expect(call.getSnapshot().turns.map((t) => [t.speaker, t.text])).toEqual([
       ['agent', 'Welcome.'],
-      ...(lost === 1 ? [['caller', 'Pricing?']] : []),
+      [other, 'Pricing?'],
       [speaker, 'Akron.'],
-      [lost === 1 ? 'caller' : 'agent', 'Which street?'],
+      [other, 'Which street?'],
     ])
     call.channels[2].disconnected()
     call.stop()

@@ -493,6 +493,35 @@ test.each([
   },
 )
 
+test('keeps missing audio warnings outside the verified dialogue and skips capture without speech', async () => {
+  const source = transcriptFixture()
+  const response = await submitTranscript('', {
+    affectedSpeakers: ['Sales Rep', 'Caller'],
+  })
+  expect((await response.json()).noteDelivery.state).toBe('verified')
+  expect(source.text).toContain('Sales Rep and Caller audio may be missing')
+  expect(source.text).not.toContain('--- CALL TRANSCRIPT ---')
+  expect(
+    (await pool.query('SELECT transcript_capture FROM nutshell_leads')).rows[0]
+      .transcript_capture,
+  ).toBeNull()
+})
+
+test('verifies every alternating turn even with a capture warning', async () => {
+  const source = transcriptFixture()
+  const spoken = Array.from(
+    { length: 56 },
+    (_, i) =>
+      `Caller: What about board ${i}?\nSales Rep: It costs $${500 + i}.`,
+  ).join('\n')
+  const response = await submitTranscript(spoken, {
+    affectedSpeakers: ['Sales Rep'],
+  })
+  expect((await response.json()).noteDelivery.state).toBe('verified')
+  expect(source.text).toContain('Sales Rep audio may be missing')
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
 test('keeps a spoken budget separate from Ballpark without copying the conversation', async () => {
   const source = transcriptFixture()
   await submitTranscript(

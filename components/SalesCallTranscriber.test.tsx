@@ -255,14 +255,38 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     expect(mocks.submit).toHaveBeenCalledTimes(2)
     await act(async () => submit.click())
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
-    expect(JSON.parse(fetcher.mock.lastCall?.[1].body).transcript).toContain(
-      '[Incomplete transcript: Sales Rep audio may be missing.]',
-    )
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
       notes: budget,
-      transcript: expect.stringContaining(budget),
+      affectedSpeakers: ['Sales Rep'],
+      transcript: `Sales Rep: Which city are you interested in?\nCaller: I need a digital billboard in Dallas, Texas for three months.\nSales Rep: What is your monthly budget?\nCaller: ${budget}`,
       marketInquiries: [{ receipt: 'dallas' }],
     })
+    const original = {
+      leadId: 42,
+      text: `Goals: Dallas\n\n--- CALL TRANSCRIPT ---\n\nCaller: ${budget}`,
+    }
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        leadId: 42,
+        noteDelivery: { state: 'rejected' },
+        noteRecovery: original,
+      }),
+    )
+    await act(async () => submit.click())
+    expect(call.getSnapshot().formatted).toContain(budget)
+    const retry = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Retry note',
+    )!
+    const requests = fetcher.mock.calls.length
+    await act(async () => submit.click())
+    expect(fetcher.mock.calls).toHaveLength(requests)
+    fetcher.mockResolvedValueOnce(
+      Response.json({ leadId: 42, noteDelivery: { state: 'verified' } }),
+    )
+    await act(async () => retry.click())
+    expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/recover-note')
+    expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toEqual(original)
+    expect(call.getSnapshot().formatted).toBe('')
   } finally {
     await act(async () => root.unmount())
     container.remove()
