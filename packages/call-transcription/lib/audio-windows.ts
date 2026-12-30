@@ -24,11 +24,12 @@ function createSpeechDetector() {
 
 export function trackAudioWindows(
   sample: () => number | undefined,
-  commit: (eventId: string, hasSpeech: boolean) => void,
+  commit: (eventId: string) => void,
   unavailable: () => void,
 ) {
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
+  const speechCommittedAt = new WeakMap<AudioWindow, number>()
   const isSpeech = createSpeechDetector()
   let sequence = 0
   let windowStartedAt = Date.now()
@@ -88,10 +89,11 @@ export function trackAudioWindows(
 
   function commitWindow() {
     const eventId = `commit-${++sequence}`
-    const hasSpeech = speechStartedAt !== undefined
-    pending.set(eventId, current())
+    const window = current()
+    if (speechStartedAt !== undefined) speechCommittedAt.set(window, Date.now())
+    pending.set(eventId, window)
     reset()
-    commit(eventId, hasSpeech)
+    commit(eventId)
   }
 
   function takePending() {
@@ -127,6 +129,12 @@ export function trackAudioWindows(
 
   return {
     tick,
+    stalled() {
+      const cutoff = Date.now() - 20000
+      return [...pending.values(), ...acknowledged.values()].some(
+        (window) => (speechCommittedAt.get(window) ?? Infinity) <= cutoff,
+      )
+    },
     flush() {
       capturing = false
       if (speechStartedAt !== undefined || missingSamples) commitWindow()

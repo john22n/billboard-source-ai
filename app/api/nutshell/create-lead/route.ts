@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import { sanitizeCallTranscript } from '@/packages/call-transcription/server'
+import {
+  sanitizeCallTranscript,
+  speakerNames,
+} from '@/packages/call-transcription/server'
 import { nutshellRequest } from '@/lib/nutshell'
 import {
   deliverInitialLeadNote,
@@ -77,7 +80,7 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
-  affectedSpeakers?: string[]
+  affectedSpeakers?: (typeof speakerNames)[keyof typeof speakerNames][]
 }
 
 function validationError(data: NutshellLeadRequest) {
@@ -404,7 +407,7 @@ function buildNoteDetails(data: NutshellLeadRequest) {
 
 function buildNote(data: NutshellLeadRequest) {
   const parts = buildNoteDetails(data)
-  const affected = ['Sales Rep', 'Caller'].filter(
+  const affected = Object.values(speakerNames).filter(
     (label) =>
       Array.isArray(data.affectedSpeakers) &&
       data.affectedSpeakers.includes(label),

@@ -142,7 +142,13 @@ export function createLiveCallTranscription({
     const capture = new AbortController()
     const sessionId = ++connectionId
     const { signal } = channel
-    const session = { capture: capture.signal, drain: () => channel.abort() }
+    const session = {
+      capture: capture.signal,
+      drain() {
+        channel.abort()
+        gap(speaker, 'channel-failed')
+      },
+    }
     channels.set(channel, session)
     signal.addEventListener(
       'abort',
@@ -170,15 +176,13 @@ export function createLiveCallTranscription({
       retry(0)
     }
     track.addEventListener?.('ended', replaceTrack, { signal })
-    let awaitingFinalTranscriptSince: number | undefined
     let emptyResults = 0
     const oneSided = () => emptyResults >= 3 && unanswered[speaker] >= 3
     const watchTrack = setInterval(() => {
-      if (
-        awaitingFinalTranscriptSince !== undefined &&
-        Date.now() - awaitingFinalTranscriptSince >= 20000
-      )
-        return disconnected()
+      if (turns.stalled()) {
+        gap(speaker, 'channel-failed')
+        return replaceTrack()
+      }
       if (oneSided() && !turns.pending()) {
         unanswered[speaker] = 0
         return disconnected()
@@ -200,8 +204,7 @@ export function createLiveCallTranscription({
     const turns = trackTurns({
       sample,
       gap: (reason) => gap(speaker, reason),
-      commit: (eventId, hasSpeech) => {
-        if (hasSpeech) awaitingFinalTranscriptSince ??= Date.now()
+      commit: (eventId) => {
         try {
           send({ type: 'input_audio_buffer.commit', event_id: eventId })
         } catch {
@@ -212,7 +215,6 @@ export function createLiveCallTranscription({
         const id = `${sessionId}:${speaker}:${item}`
         if (state === 'final') {
           if (rawText.trim()) {
-            awaitingFinalTranscriptSince = undefined
             emptyResults = 0
             unanswered[speaker] = 0
             unanswered[speaker === 'agent' ? 'caller' : 'agent']++

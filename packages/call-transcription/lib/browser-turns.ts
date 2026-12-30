@@ -42,7 +42,7 @@ type TurnUpdate = {
 
 type Options = {
   sample: () => number | undefined
-  commit: (eventId: string, hasSpeech: boolean) => void
+  commit: (eventId: string) => void
   gap: (reason: CaptureGap['reason']) => void
   update: (turn: TurnUpdate) => void
 }
@@ -105,6 +105,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
 
   return {
     tick: audio.tick,
+    stalled: audio.stalled,
     receive,
     finish,
     flush: audio.flush,
