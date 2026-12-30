@@ -2,10 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { PoolClient } from 'pg'
 import { z } from 'zod'
 import { serverConfig } from '../lib/config'
-import {
-  historicalCooldown,
-  historicalJobPrefix,
-} from '../lib/lead-tracking-jobs'
+import { historicalCooldown } from '../lib/lead-tracking-jobs'
 import {
   assignmentGaps,
   hydrateLead,
@@ -274,13 +271,14 @@ function assignmentEvents({
   assignmentEventId,
   reassignment,
 }: AssignmentEvidence) {
-  return reassignment
-    ? [
-        assignmentEventId,
-        reassignment.deletionEventId,
-        reassignment.replacementEventId,
-      ]
-    : [assignmentEventId]
+  if (!reassignment) return [assignmentEventId]
+  if ('replacementEventIds' in reassignment)
+    return [assignmentEventId, ...reassignment.replacementEventIds]
+  return [
+    assignmentEventId,
+    reassignment.deletionEventId,
+    reassignment.replacementEventId,
+  ]
 }
 
 async function checkStoredAssignments(
@@ -369,9 +367,8 @@ export async function checkAssignmentClaims(
   const { rows } = await db.query<{ evidence: AssignmentEvidence }>(
     `SELECT evidence FROM historical_lead_runs r
      CROSS JOIN LATERAL jsonb_array_elements(r.manifest::jsonb->'candidates') AS entries(evidence)
-     JOIN web_leads w ON w.event_id = $2 || r.run_id::text || ':' || (evidence->>'leadId')
-     WHERE r.account_id=$1 AND evidence ? 'reassignment' AND evidence->>'decision'='verifiedWeb'`,
-    [scope.accountId, historicalJobPrefix],
+     WHERE r.account_id=$1 AND evidence ? 'assignmentEventId'`,
+    [scope.accountId],
   )
   for (const { evidence } of rows)
     registerAssignment(assignmentOwners, evidence)

@@ -99,13 +99,15 @@ const historyResponse = z.object({
     .default([]),
 })
 
-export type HistoricalReassignment = {
-  originalId: string
-  replacementId: string
-  replacementEventId: string
-  deletionEventId: string
-  transferredAt: number
-}
+export type HistoricalReassignment =
+  | { replacementEventIds: string[] }
+  | {
+      originalId: string
+      replacementId: string
+      replacementEventId: string
+      deletionEventId: string
+      transferredAt: number
+    }
 
 type VerifiedWebLead = {
   sourceIds: number[]
@@ -464,8 +466,6 @@ function resolveInitialAssignment(context: AssignmentContext) {
   const joined = joinAssignments(context)
   const assignments = joined.filter(({ event }) => event.action === 'create')
   const deletion = joined.find(({ event }) => event.action === 'delete')
-  if (deletion && (joined.length !== 3 || assignments.length !== 2))
-    throw new PendingEvidence('assignment_unsupported')
   const roots = assignments.filter(({ replaces }) => replaces === null)
   if (roots.length !== 1)
     throw new PendingEvidence('assignment_ambiguous_or_missing')
@@ -475,21 +475,33 @@ function resolveInitialAssignment(context: AssignmentContext) {
     throw new PendingEvidence('assignment_unsupported')
   validateReplacementChains(assignments, root)
   const initial = { assigneeId, assignmentEventId: root.event.id }
-  if (!deletion) return initial
-  return {
-    ...initial,
-    reassignment: verifyHandoff(assignments, root, deletion, historicalOwner),
+  if (deletion) {
+    return {
+      ...initial,
+      reassignment: verifyHandoff(joined, root, deletion, historicalOwner),
+    }
   }
+  if (historicalOwner && assignments.length > 1) {
+    const replacementEventIds = assignments
+      .filter((item) => item !== root)
+      .map((item) => item.event.id)
+      .sort()
+    return { ...initial, reassignment: { replacementEventIds } }
+  }
+  return initial
 }
 
 function verifyHandoff(
-  assignments: JoinedAssignment[],
+  joined: JoinedAssignment[],
   root: JoinedAssignment,
   deletion: JoinedAssignment,
   historicalOwner?: string,
 ): HistoricalReassignment {
-  const replacement = assignments.find((item) => item !== root)
+  const replacement = joined.find(
+    (item) => item !== root && item.event.action === 'create',
+  )
   if (
+    joined.length !== 3 ||
     !replacement ||
     deletion.id !== root.id ||
     replacement.replaces !== root.id ||
