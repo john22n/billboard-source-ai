@@ -9,12 +9,13 @@ import {
 } from '../lib/lead-tracking-jobs'
 import { NutshellHttpError } from '../lib/nutshell'
 import {
+  callEvidence,
   checkCooldown,
   checkEnrollmentEvidence,
   classifyHistoricalLead,
   enumerateHistoricalLeads,
   HistoricalLeadError,
-  registerAssignment,
+  checkAssignmentClaims,
   scopeSchema,
   type verifiedReceipts,
   type Candidate,
@@ -125,13 +126,11 @@ export async function checkDatabaseAccount(db: PoolClient, accountId: string) {
 }
 
 function trackingJob(candidate: VerifiedCandidate, runId: string) {
-  return {
-    key: `${historicalJobPrefix}${runId}:${candidate.leadId}`,
-    eventId:
-      candidate.decision === 'verifiedCall'
-        ? candidate.receipt
-        : candidate.assignmentEventId,
-  }
+  const key = `${historicalJobPrefix}${runId}:${candidate.leadId}`
+  if (candidate.decision === 'verifiedWeb')
+    return { key, eventId: candidate.assignmentEventId }
+  const { eventId, cachedCreatedAt } = callEvidence(candidate)
+  return { key, eventId, cachedCreatedAt }
 }
 
 async function enroll(
@@ -140,13 +139,16 @@ async function enroll(
   { manifest, audit }: ApprovedRun,
 ) {
   const { db, signal } = context
-  const { key, eventId } = trackingJob(candidate, manifest.runId)
+  const { key, eventId, cachedCreatedAt } = trackingJob(
+    candidate,
+    manifest.runId,
+  )
   await db.query('BEGIN ISOLATION LEVEL SERIALIZABLE')
   try {
     await db.query(`SET LOCAL lock_timeout='1s'`)
     await checkDatabaseAccount(db, manifest.scope.accountId)
     await checkCooldown(db)
-    const changed = await checkEnrollmentEvidence(db, candidate)
+    const changed = await checkEnrollmentEvidence(context, candidate)
     if (changed) {
       await db.query('ROLLBACK')
       return changed
@@ -158,7 +160,7 @@ async function enroll(
             `UPDATE nutshell_leads SET platform_created_at=$2
       WHERE nutshell_lead_id=$1 AND platform_created_at IS NULL
         AND nutshell_created_at AT TIME ZONE 'UTC' IS NOT DISTINCT FROM $3::timestamptz`,
-            [candidate.leadId, candidate.createdAt, candidate.cachedCreatedAt],
+            [candidate.leadId, candidate.createdAt, cachedCreatedAt],
           )
         : await db.query(
             `INSERT INTO web_leads(lead_id,created_at,event_id,source_ids,initial_assignee,assignment_event_id)
@@ -355,6 +357,7 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
   let checkingLeadId: number | undefined
   try {
     await checkDatabaseAccount(db, scope.accountId)
+    await checkAssignmentClaims(context, manifest.candidates)
     const prior = audit.results.length
     const unfinished: VerifiedCandidate[] = []
     for (const candidate of selected(manifest.candidates)) {
@@ -387,10 +390,6 @@ async function preflight(context: CommandContext, run: ApprovedRun) {
 export async function runBatch(context: CommandContext, run: ApprovedRun) {
   const { signal } = context
   const { audit, manifest } = run
-  for (const candidate of manifest.candidates) {
-    if (candidate.decision === 'verifiedWeb')
-      registerAssignment(context, candidate.assignmentEventId, candidate.leadId)
-  }
   const ready = await preflight(context, run)
   for (const candidate of ready) {
     if (signal.aborted) break
