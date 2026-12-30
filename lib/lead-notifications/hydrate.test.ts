@@ -258,6 +258,73 @@ it('keeps delayed assignment pending even when a current owner is present', asyn
 const olderCursor =
   'https://app.nutshell.com/rest/events?entity_id=101-leads&events=assignments&limit=30&max_id=502-events&max_time=1800000001'
 
+async function hydrateHistory(
+  mode: 'live' | 'single' | 'team',
+  ...pages: unknown[]
+) {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(lead))
+  for (const page of pages) fetcher.mockResolvedValueOnce(Response.json(page))
+  const result = await hydrateLead('101-leads', {
+    cutoff: new Date('2026-01-01Z'),
+    email: 'sky@example.test',
+    apiKey: 'key',
+    fetcher,
+    backfill: mode === 'live' ? undefined : { mode, owner: '301-users' },
+  })
+  return { result, fetcher }
+}
+
+it.each([
+  ['leads', 'action', 'team', 'eligible'],
+  ['leads', 'action', 'single', 'pending'],
+  ['leads', 'action', 'live', 'pending'],
+  ['leads', 'create', 'team', 'pending'],
+  ['assignments', 'create', 'team', 'pending'],
+] as const)(
+  'handles embedded %s %s payloads in %s mode',
+  async (payloadType, action, mode, status) => {
+    const extra = {
+      ...history.events[0],
+      id: '503-events',
+      action,
+      payloadType,
+      links: { payloads: [{}] },
+    }
+    const { result } = await hydrateHistory(mode, {
+      ...history,
+      events: [extra, ...history.events],
+    })
+    expect(result).toMatchObject({ status })
+  },
+)
+
+it.each(['single', 'team'] as const)(
+  'checks a higher-ID, strictly older cursor in %s mode',
+  async (mode) => {
+    const previous = olderCursor
+      .replace('502-events', '540-events')
+      .replace('1800000001', '1800000000')
+    const { result, fetcher } = await hydrateHistory(
+      mode,
+      { ...history, events: history.events.slice(1), meta: { previous } },
+      history,
+    )
+    if (mode === 'single') {
+      expect(result).toMatchObject({
+        status: 'pending',
+        reason: 'unsafe_history_cursor',
+      })
+      return
+    }
+    expect(result).toMatchObject({ status: 'eligible' })
+    const params = new URL(String(fetcher.mock.calls[2][0])).searchParams
+    expect(params.get('max_id')).toBe('502')
+    expect(params.get('max_time')).toBe('1800000001')
+  },
+)
+
 it('walks only older pages to creation and deduplicates inclusive event/payload/user IDs', async () => {
   const fetcher = vi
     .fn<typeof fetch>()
