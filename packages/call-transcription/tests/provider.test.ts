@@ -5,6 +5,66 @@ type Snapshot = ReturnType<
   ReturnType<typeof createLiveCallTranscription>['getSnapshot']
 >
 
+it('resumes from the last revision and replaces dialogue without promoting partials or losing repeated replies', async () => {
+  vi.useFakeTimers()
+  const call = createLiveCallTranscription()
+  const yes = {
+    id: '1',
+    speaker: 'caller',
+    timestamp: 1,
+    text: 'Yes.',
+    isFinal: true,
+  }
+  const turns = [
+    yes,
+    { ...yes, id: '2', timestamp: 2 },
+    { ...yes, id: '3', speaker: 'agent', text: 'How much?', isFinal: false },
+  ]
+  const sessionId = 'WRone'
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ sessionId, revision: 3, status: 'active', turns }),
+    )
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(
+      Response.json({
+        sessionId,
+        revision: 5,
+        status: 'complete',
+        completedVersion: 2,
+        turns: [{ ...yes, speaker: 'agent', text: 'Confirmed.' }],
+      }),
+    )
+    .mockResolvedValue(new Response(null, { status: 204 }))
+  vi.stubGlobal('fetch', request)
+  try {
+    await call.start({ provider: 'twilio', sessionId })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(call.getSnapshot()).toMatchObject({
+      formatted: 'Caller: Yes.\nCaller: Yes.',
+      interimText: 'How much?',
+    })
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(String(request.mock.calls[2][0])).toContain('after=3')
+    expect(call.getSnapshot()).toMatchObject({
+      formatted: 'Sales Rep: Confirmed.',
+      interimText: '',
+      completedVersion: 2,
+      sessionId,
+    })
+    call.clear()
+    const reads = request.mock.calls.length
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(request).toHaveBeenCalledTimes(reads)
+    expect(call.getSnapshot().formatted).toBe('')
+  } finally {
+    call.cancel()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('pins capture through reconnect and isolates the next call from late Twilio snapshots', async () => {
   const remote = createLiveCallTranscription()
   remote.appendTurn({
