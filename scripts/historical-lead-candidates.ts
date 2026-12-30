@@ -446,6 +446,7 @@ async function verifyWeb(
     cutoff: new Date(scope.start),
     expectedSourceIds: candidate.sourceIds,
     historicalOwner,
+    teamBackfill: Boolean(scope.assigneeIds),
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     fetcher: async (input, init) => {
       await checkCooldown(db)
@@ -572,10 +573,11 @@ export async function classifyHistoricalLead(
       decision: 'alreadyEnrolled',
       reason: 'existing_enrollment',
     }
+  const hasWebSource = sourceIds.some(isEligibleWebSource)
   if (context.scope.excludedLeadIds?.includes(leadId))
     return {
       ...candidate,
-      channel: sourceIds.some(isEligibleWebSource) ? 'web' : candidate.channel,
+      channel: hasWebSource ? 'web' : candidate.channel,
       decision: 'excluded',
       reason: 'reviewed_exclusion',
     }
@@ -583,7 +585,7 @@ export async function classifyHistoricalLead(
     ? verifyCall({ ...candidate, channel: 'call' }, local, receipt)
     : null
   if (call?.decision === 'verifiedCall') return call
-  if (sourceIds.some(isEligibleWebSource)) {
+  if (hasWebSource) {
     return verifyWeb(
       context,
       { ...candidate, channel: 'web' },

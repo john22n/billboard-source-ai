@@ -96,6 +96,29 @@ export function selectedLeadIds(candidates: Candidate[]) {
   return selected(candidates).map(({ leadId }) => leadId)
 }
 
+function matchesTeamExclusions(manifest: Manifest) {
+  const requiredExclusions = 6
+  const ids = manifest.scope.excludedLeadIds ?? []
+  const expected = new Set(ids)
+  const reviewed = manifest.candidates.filter(
+    (candidate) => candidate.reason === 'reviewed_exclusion',
+  )
+  return (
+    ids.length === requiredExclusions &&
+    expected.size === requiredExclusions &&
+    reviewed.length === requiredExclusions &&
+    reviewed.every(
+      (candidate) =>
+        candidate.decision === 'excluded' && candidate.channel === 'web',
+    ) &&
+    isDeepStrictEqual(
+      expected,
+      new Set(reviewed.map((candidate) => candidate.leadId)),
+    ) &&
+    !manifest.selectedLeadIds.some((id) => expected.has(id))
+  )
+}
+
 export function approvedManifest(
   text: string,
   approval: string,
@@ -109,6 +132,7 @@ export function approvedManifest(
     digestOf(text) !== approval ||
     manifest.receiptsDigest !== receiptsDigest ||
     !isDeepStrictEqual(scope, manifest.scope) ||
+    (scope.assigneeIds && !matchesTeamExclusions(manifest)) ||
     !isDeepStrictEqual(
       manifest.selectedLeadIds,
       selectedLeadIds(manifest.candidates),

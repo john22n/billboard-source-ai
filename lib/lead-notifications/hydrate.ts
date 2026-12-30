@@ -60,6 +60,7 @@ const leadResponse = z.object({
     .array(z.object({ id, name: z.string().max(2000).nullish() }))
     .catch([]),
 })
+const historyPageSize = 30
 const historyResponse = z.object({
   meta: z.object({ previous: z.string().nullable().optional() }),
   events: z
@@ -74,7 +75,7 @@ const historyResponse = z.object({
         })
         .passthrough(),
     )
-    .max(30),
+    .max(historyPageSize),
   payloads: z
     .array(
       z
@@ -100,7 +101,7 @@ const historyResponse = z.object({
 })
 
 const historyEvent = historyResponse.shape.events.element
-const historicalPage = historyResponse.extend({
+const teamPage = historyResponse.extend({
   events: z
     .array(
       z.union([
@@ -112,7 +113,7 @@ const historicalPage = historyResponse.extend({
         }),
       ]),
     )
-    .max(30),
+    .max(historyPageSize),
 })
 
 export type HistoricalReassignment =
@@ -151,12 +152,13 @@ type HydrationOptions = {
   cutoff: Date
   expectedSourceIds?: number[]
   historicalOwner?: string
+  teamBackfill?: boolean
   email: string
   apiKey: string
   fetcher?: typeof fetch
   signal?: AbortSignal
 }
-type HistoryPage = z.infer<typeof historicalPage>
+type HistoryPage = z.infer<typeof teamPage>
 type HistoryEvent = HistoryPage['events'][number]
 type History = {
   events: Map<string, HistoryEvent>
@@ -268,7 +270,10 @@ const cursorParameters = z
   .object({
     entity_id: z.string(),
     events: z.literal('assignments'),
-    limit: z.string().regex(/^(?:[1-9]|[12]\d|30)$/),
+    limit: z
+      .string()
+      .regex(/^[1-9]\d?$/)
+      .refine((limit) => Number(limit) <= historyPageSize),
     max_id: z
       .string()
       .regex(/^[1-9]\d{0,19}(?:-events)?$/)
@@ -304,14 +309,14 @@ function olderHistoryPath(
   previous: string,
   leadId: string,
   oldest: HistoryBoundary,
-  historical: boolean,
+  teamBackfill: boolean,
 ) {
   const { params, values } = parseHistoryCursor(previous)
   if (values.entity_id !== leadId)
     throw new PendingEvidence('unsafe_history_cursor')
   if (values.max_id && parseNumericPrefix(values.max_id) > oldest.id) {
     if (
-      !historical ||
+      !teamBackfill ||
       !values.max_time ||
       Number(values.max_time) >= oldest.time
     )
@@ -380,20 +385,20 @@ function creationAnchors(history: History, leadId: string) {
 async function retrieveHistory(
   read: RestReader,
   leadId: string,
-  historical: boolean,
+  teamBackfill: boolean,
 ): Promise<History> {
   const history: History = {
     events: new Map(),
     payloads: new Map(),
     users: new Map(),
   }
-  let path = `events?entity_id=${leadId}&events=assignments&limit=30`
+  let path = `events?entity_id=${leadId}&events=assignments&limit=${historyPageSize}`
   const cursors = new Set<string>()
   let oldest: HistoryBoundary | null = null
   for (let page = 0; page < 5; page++) {
     if (cursors.has(path)) throw new PendingEvidence('history_cursor_loop')
     cursors.add(path)
-    const parsed = (historical ? historicalPage : historyResponse).safeParse(
+    const parsed = (teamBackfill ? teamPage : historyResponse).safeParse(
       await read(path),
     )
     if (!parsed.success) throw new PendingEvidence('history_incomplete')
@@ -405,7 +410,7 @@ async function retrieveHistory(
       parsed.data.meta.previous,
       leadId,
       oldest,
-      historical,
+      teamBackfill,
     )
   }
   throw new PendingEvidence('history_incomplete')
@@ -435,6 +440,7 @@ type AssignmentContext = {
   leadId: string
   createdTime: number
   historicalOwner?: string
+  allowedHandoffDelays: number[]
 }
 
 function joinAssignments({
@@ -514,7 +520,7 @@ function resolveInitialAssignment(context: AssignmentContext) {
   if (deletion) {
     return {
       ...initial,
-      reassignment: verifyHandoff(joined, root, deletion, historicalOwner),
+      reassignment: verifyHandoff(joined, root, deletion, context),
     }
   }
   if (historicalOwner && assignments.length > 1) {
@@ -531,7 +537,7 @@ function verifyHandoff(
   joined: JoinedAssignment[],
   root: JoinedAssignment,
   deletion: JoinedAssignment,
-  historicalOwner?: string,
+  { historicalOwner, allowedHandoffDelays }: AssignmentContext,
 ): HistoricalReassignment {
   const replacement = joined.find(
     (item) => item.replaces === root.id && item.event.action === 'create',
@@ -541,7 +547,7 @@ function verifyHandoff(
     !replacement ||
     deletion.id !== root.id ||
     deletion.event.createdTime < root.event.createdTime ||
-    ![0, 1].includes(
+    !allowedHandoffDelays.includes(
       replacement.event.createdTime - deletion.event.createdTime,
     ) ||
     replacement.assignee !== historicalOwner ||
@@ -589,16 +595,16 @@ export async function hydrateLead(
     )
     if (candidate.status === 'excluded') return candidate
     const { sourceIds, leadCreatedAt } = candidate
-    const history = await retrieveHistory(
-      read,
-      leadId,
-      Boolean(options.historicalOwner),
+    const teamBackfill = Boolean(
+      options.historicalOwner && options.teamBackfill,
     )
+    const history = await retrieveHistory(read, leadId, teamBackfill)
     const assignment = resolveInitialAssignment({
       history,
       leadId,
       createdTime: leadCreatedAt.getTime() / 1000,
       historicalOwner: options.historicalOwner,
+      allowedHandoffDelays: teamBackfill ? [0, 1] : [0],
     })
     const verifiedLead = { sourceIds, leadCreatedAt, ...assignment }
     const leadUrl = leadBrowserUrl(candidate.lead.htmlUrl, leadId)
