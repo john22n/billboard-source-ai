@@ -10,7 +10,7 @@ import {
 import type { Call } from '@twilio/voice-sdk'
 import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
-export function useOpenAITranscription({
+export function useLiveTranscription({
   onStatusChange,
   sessionIssuedAt,
 }: {

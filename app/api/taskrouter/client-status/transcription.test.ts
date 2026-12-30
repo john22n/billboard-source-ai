@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
 import twilio from 'twilio'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { reserveSubmission } from '@/packages/call-transcription/delivery'
 import { POST as assign } from '../assignment/route'
 import { POST as conference } from '../call-complete/route'
 import { POST as screen } from '../cell-screen/route'
@@ -108,11 +109,11 @@ async function offer(reservationSid: string) {
       },
     }),
   })
-  return () =>
+  return (leg = `CAleg${reservationSid}`) =>
     answer(
       signed(status, {
         AccountSid: account,
-        CallSid: `CAleg${reservationSid}`,
+        CallSid: leg,
         ParentCallSid: parent,
         CallStatus: 'in-progress',
       }),
@@ -140,6 +141,13 @@ beforeAll(async () => {
   await pool.query(readFileSync('drizzle/0034_call_transcription.sql', 'utf8'))
   await pool.query(
     readFileSync('drizzle/0035_finalize_transcriptions.sql', 'utf8'),
+  )
+  await pool.query(
+    'CREATE TABLE nutshell_leads (nutshell_lead_id integer PRIMARY KEY)',
+  )
+  await pool.query(readFileSync('drizzle/0036_deliver_transcripts.sql', 'utf8'))
+  await pool.query(
+    readFileSync('drizzle/0037_recover_transcript_delivery.sql', 'utf8'),
   )
 })
 
@@ -300,8 +308,15 @@ it.skipIf(!enabled)(
       attributes = next
     })
     provider.create.mockClear().mockResolvedValue({ sid: 'GTretry' })
-    database.mockRejectedValueOnce(new Error('Temporary outage'))
+    database
+      .mockRejectedValueOnce(new Error('Temporary outage'))
+      .mockRejectedValueOnce(new Error('Temporary outage'))
     expect((await connect()).status).toBe(204)
+    expect(
+      JSON.parse(attributes).call_offer.transcriptionSession,
+    ).toBeUndefined()
+    await connect('CAloser')
+    expect(provider.create).not.toHaveBeenCalled()
     await connect()
     await connect()
     const { GET } = await import(snapshotEntry)
@@ -460,6 +475,13 @@ it.skipIf(!enabled).each([
         )
         expect(await response.json()).toMatchObject({ status: 'finalizing' })
         expect(callback).toBe('')
+        const manual = { email: 'rep@example.test', details: ['Manual intake'] }
+        expect(await reserveSubmission(id, 'other', manual)).toBe('forbidden')
+        expect(await reserveSubmission('forged', 'rep', manual)).toBe(
+          'forbidden',
+        )
+        expect(await reserveSubmission(id, 'rep', manual)).toBe('reserved')
+        expect(await reserveSubmission(id, 'rep', manual)).toBe('duplicate')
         return
       }
       if (channel === 'cell') {

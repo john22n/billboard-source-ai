@@ -1,3 +1,4 @@
+import twilio from 'twilio'
 import { getPgPool } from '@/db'
 import { serverConfig } from '@/lib/config'
 import { previousEvidence, readEvidence } from './twilio'
@@ -11,20 +12,63 @@ export async function disconnectTwilioTranscription(
 ) {
   const account = form.get('AccountSid')
   if (!taskSid || !account || account !== serverConfig.twilio.accountSid) return
+  const save = () =>
+    markDisconnected(
+      account,
+      taskSid,
+      conferenceSession,
+      form.get('CallSid'),
+      form.get('ParentCallSid'),
+    )
+  await save().catch(save)
+}
+
+async function markDisconnected(
+  account: string,
+  taskSid: string,
+  session?: string,
+  leg?: FormDataEntryValue | null,
+  parent?: FormDataEntryValue | null,
+) {
   const pool = await getPgPool()
   await pool.query(
     `UPDATE call_transcription_sessions SET disconnected_at=now(), next_attempt_at=now(),revision=revision+1,
     expires_at=CASE WHEN expires_at IS NOT NULL THEN greatest(expires_at,now()+interval '1 day') END
     WHERE account_sid=$1 AND task_sid=$2 AND disconnected_at IS NULL AND (expires_at IS NULL OR expires_at>now())
     AND (session_id=$3 OR (leg_sid=$4 AND parent_call_sid=$5))`,
-    [
-      account,
-      taskSid,
-      conferenceSession,
-      form.get('CallSid'),
-      form.get('ParentCallSid'),
-    ],
+    [account, taskSid, session, leg, parent],
   )
+}
+
+async function recoverDisconnects() {
+  const pool = await getPgPool()
+  const { rows } = await pool.query<{
+    task_sid: string
+    session_id: string
+    leg_sid: string
+  }>(
+    `SELECT task_sid,session_id,leg_sid FROM call_transcription_sessions
+     WHERE account_sid=$1 AND disconnected_at IS NULL AND created_at<=now()-interval '1 minute'
+     AND expires_at>now() ORDER BY random() LIMIT 8`,
+    [serverConfig.twilio.accountSid],
+  )
+  if (!rows.length) return
+  const { accountSid, authToken } =
+    serverConfig.twilio.requireAccountCredentials()
+  const client = twilio(accountSid, authToken, { timeout: 5000 })
+  const results = await Promise.allSettled(
+    rows.map(async (row) => {
+      const leg = await client.calls(row.leg_sid).fetch()
+      if (
+        leg.sid === row.leg_sid &&
+        leg.accountSid === accountSid &&
+        leg.status === 'completed'
+      )
+        await markDisconnected(accountSid, row.task_sid, row.session_id)
+    }),
+  )
+  if (results.some((result) => result.status === 'rejected'))
+    console.error('Transcription disconnect verification unavailable')
 }
 
 type Job = {
@@ -92,6 +136,7 @@ async function finalize(job: Job) {
 }
 
 export async function finalizeTwilioTranscriptions() {
+  await recoverDisconnects()
   const jobs = await claim()
   const results = await Promise.allSettled(jobs.map(finalize))
   if (results.some((result) => result.status === 'rejected'))

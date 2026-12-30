@@ -46,13 +46,15 @@ async function requestTranscription(bridge: Bridge) {
   return transcription.sid
 }
 
-export async function startTwilioTranscription(bridge: Bridge) {
+async function reserveBridge(bridge: Bridge) {
   const pool = await getPgPool()
   const claim = await pool.query(
-    `INSERT INTO call_transcription_sessions
-    (session_id,account_sid,parent_call_sid,leg_sid,task_sid,worker_sid,inbound_speaker,owner_id)
-    SELECT $1,$2,$3,$4,$5,$6,$7,min(id) FROM "User" WHERE taskrouter_worker_sid=$6 HAVING count(*)=1
-    ON CONFLICT DO NOTHING`,
+    `INSERT INTO call_transcription_sessions AS s
+    (session_id,account_sid,parent_call_sid,leg_sid,task_sid,worker_sid,inbound_speaker,owner_id,start_failed)
+    SELECT $1,$2,$3,$4,$5,$6,$7,min(id),true FROM "User" WHERE taskrouter_worker_sid=$6 HAVING count(*)=1
+    ON CONFLICT (session_id) DO UPDATE SET session_id=excluded.session_id
+    WHERE s.account_sid=$2 AND s.parent_call_sid=$3 AND s.leg_sid=$4 AND s.task_sid=$5
+    AND s.worker_sid=$6 AND s.inbound_speaker=$7 AND s.owner_id=excluded.owner_id AND s.expires_at>now()`,
     [
       bridge.reservationSid,
       serverConfig.twilio.accountSid,
@@ -63,14 +65,44 @@ export async function startTwilioTranscription(bridge: Bridge) {
       bridge.inboundSpeaker,
     ],
   )
+  return claim.rowCount === 1
+}
+
+export async function startTwilioTranscription(
+  bridge: Bridge,
+  schedule?: 'ended' | ((start: () => Promise<void>) => void),
+) {
+  const reserve = () => reserveBridge(bridge)
+  if (!(await reserve().catch(reserve)))
+    throw new Error('Unconfirmed transcription owner')
+  if (schedule === 'ended') return true
+  const start = async () => {
+    await activateBridge(bridge).catch(() =>
+      console.error('Transcription activation unavailable'),
+    )
+  }
+  if (schedule) schedule(start)
+  else await start()
+  return true
+}
+
+async function activateBridge(bridge: Bridge) {
+  const pool = await getPgPool()
+  const claim = await pool.query(
+    `UPDATE call_transcription_sessions SET start_failed=false WHERE session_id=$1 AND start_failed
+      AND disconnected_at IS NULL AND revision=1 AND expires_at>now()`,
+    [bridge.reservationSid],
+  )
   if (!claim.rowCount) return
   const sid = await requestTranscription(bridge).catch(() => null)
-  await pool.query(
-    `UPDATE call_transcription_sessions SET transcription_sid=$2,start_failed=$3,
+  const bind = () =>
+    pool.query(
+      `UPDATE call_transcription_sessions SET transcription_sid=$2,start_failed=$3,
     finalization_claim=NULL, next_attempt_at=CASE WHEN disconnected_at IS NOT NULL THEN now() END,
     revision=revision+1 WHERE session_id=$1`,
-    [bridge.reservationSid, sid, !sid],
-  )
+      [bridge.reservationSid, sid, !sid],
+    )
+  await bind().catch(bind)
   if (!sid) console.error('Twilio transcription start failed')
 }
 

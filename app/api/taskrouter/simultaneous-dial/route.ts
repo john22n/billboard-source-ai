@@ -34,47 +34,27 @@ export async function POST(req: Request) {
 
     const callerId = callerFrom || businessNumber
 
-    const dialCompleteUrl = new URL(
-      `${appUrl}/api/taskrouter/simultaneous-dial-complete`,
-    )
-    dialCompleteUrl.searchParams.set('taskSid', taskSid)
-    dialCompleteUrl.searchParams.set('workspaceSid', workspaceSid)
-    dialCompleteUrl.searchParams.set('workerSid', workerSid)
-    dialCompleteUrl.searchParams.set('reservationSid', reservationSid)
-    serverConfig.app.addVercelBypassToken(dialCompleteUrl)
-
-    const clientStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
-    clientStatusUrl.searchParams.set('leg', 'browser')
-    clientStatusUrl.searchParams.set('taskSid', taskSid)
-    clientStatusUrl.searchParams.set('workspaceSid', workspaceSid)
-    clientStatusUrl.searchParams.set('workerSid', workerSid)
-    clientStatusUrl.searchParams.set('reservationSid', reservationSid)
     const transcriptionSession = serverConfig.twilio.liveTranscriptionEnabled
       ? reservationSid
       : ''
-    if (transcriptionSession)
-      clientStatusUrl.searchParams.set(
-        'transcriptionSession',
+    function callback(path: string, leg?: string) {
+      const url = new URL(`${appUrl}/api/taskrouter/${path}`)
+      if (leg) url.searchParams.set('leg', leg)
+      for (const [key, value] of Object.entries({
+        taskSid,
+        workspaceSid,
+        workerSid,
+        reservationSid,
         transcriptionSession,
-      )
-    serverConfig.app.addVercelBypassToken(clientStatusUrl)
-
-    const cellStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
-    cellStatusUrl.searchParams.set('leg', 'cell')
-    cellStatusUrl.searchParams.set('taskSid', taskSid)
-    serverConfig.app.addVercelBypassToken(cellStatusUrl)
-
-    const cellScreenUrl = new URL(`${appUrl}/api/taskrouter/cell-screen`)
-    cellScreenUrl.searchParams.set('taskSid', taskSid)
-    cellScreenUrl.searchParams.set('workspaceSid', workspaceSid)
-    cellScreenUrl.searchParams.set('workerSid', workerSid)
-    cellScreenUrl.searchParams.set('reservationSid', reservationSid)
-    if (transcriptionSession)
-      cellScreenUrl.searchParams.set(
-        'transcriptionSession',
-        transcriptionSession,
-      )
-    serverConfig.app.addVercelBypassToken(cellScreenUrl)
+      }))
+        if (value) url.searchParams.set(key, value)
+      serverConfig.app.addVercelBypassToken(url)
+      return url
+    }
+    const dialCompleteUrl = callback('simultaneous-dial-complete')
+    const clientStatusUrl = callback('client-status', 'browser')
+    const cellStatusUrl = callback('client-status', 'cell')
+    const cellScreenUrl = callback('cell-screen')
 
     const escapeXml = (s: string): string =>
       s

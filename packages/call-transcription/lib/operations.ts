@@ -49,6 +49,7 @@ function usage(sessions: TwilioSessionObservation[], rate: number | null) {
 export function reportTwilioSessions(
   observations: TwilioSessionObservation[],
   rate: number | null,
+  olderFailures = 0,
 ) {
   const sessions = [
     ...new Map(observations.map((row) => [row.sessionId, row])).values(),
@@ -61,9 +62,9 @@ export function reportTwilioSessions(
     (sum, row) => sum + row.missingTracks,
     0,
   )
-  const unresolvedDeliveries = sessions.filter(
-    (row) => row.delivery === 'unresolved',
-  ).length
+  const unresolvedDeliveries =
+    olderFailures +
+    sessions.filter((row) => row.delivery === 'unresolved').length
   const alerts = []
   if (startFailures) alerts.push('start-failed')
   if (providerErrors) alerts.push('provider-error')
@@ -85,8 +86,8 @@ export function reportTwilioSessions(
     ),
     unresolvedDeliveries,
     verifiedNotes: sessions.filter((row) => row.delivery === 'verified').length,
-    deliveryObservations: sessions.filter((row) => row.delivery !== null)
-      .length,
+    deliveryObservations:
+      olderFailures + sessions.filter((row) => row.delivery !== null).length,
     usage: usage(sessions, rate),
     alerts,
   }
@@ -96,7 +97,14 @@ export async function monitorTwilioSessions() {
   const pool = await getPgPool()
   const expired = await pool.query(`DELETE FROM call_transcription_sessions s
     WHERE expires_at <= now() AND next_attempt_at IS NULL AND delivery_state IS NULL`)
-  const { rows } = await pool.query<TwilioSessionObservation>(`WITH events AS (
+  const since = new Date(Date.now() - 86400000)
+  const outstanding = await pool.query(
+    `SELECT count(*)::int AS failures FROM call_transcription_sessions
+    WHERE created_at<$1 AND (delivery_state='unresolved' OR (delivery_state='verified' AND delivery_version IS DISTINCT FROM completed_version))`,
+    [since],
+  )
+  const { rows } = await pool.query<TwilioSessionObservation>(
+    `WITH events AS (
     SELECT s.session_id, s.start_failed, s.disconnected_at, s.completed_version, s.recovery_attempts, s.delivery_state, s.delivery_version,
       min(e.occurred_at) FILTER (WHERE kind='started') AS started_at,
       min(e.occurred_at) FILTER (WHERE kind='content') AS first_final,
@@ -104,7 +112,7 @@ export async function monitorTwilioSessions() {
       count(*) FILTER (WHERE kind='error') > 0 AS failed
     FROM call_transcription_sessions s LEFT JOIN call_transcription_events e
       ON e.session_id=s.session_id AND e.account_sid=s.account_sid AND e.transcription_sid=s.transcription_sid
-    WHERE s.created_at >= now()-interval '24 hours' AND (s.expires_at IS NULL OR s.expires_at>now())
+    WHERE s.created_at >= $1 AND (s.expires_at IS NULL OR s.expires_at>now())
     GROUP BY s.session_id
   ) SELECT events.session_id AS "sessionId",start_failed AS "startFailed",failed AS "providerError",
     started_at IS NOT NULL AS started,
@@ -116,12 +124,15 @@ export async function monitorTwilioSessions() {
     CASE WHEN delivery_state='verified' AND delivery_version=completed_version THEN 'verified'
       WHEN delivery_state IN ('unresolved','verified') THEN 'unresolved'
       WHEN delivery_state IS NOT NULL THEN 'pending' END AS delivery, NULL AS "actualUsdMicros"
-    FROM events LEFT JOIN call_transcription_versions v ON v.session_id=events.session_id AND v.version=events.completed_version`)
+    FROM events LEFT JOIN call_transcription_versions v ON v.session_id=events.session_id AND v.version=events.completed_version`,
+    [since],
+  )
   return {
     expired: expired.rowCount,
     ...reportTwilioSessions(
       rows,
       serverConfig.twilio.transcriptionUsdMicrosPerMinute,
+      outstanding.rows[0].failures,
     ),
   }
 }

@@ -47,8 +47,8 @@ function extractionFixture() {
 }
 
 vi.mock('@/packages/call-transcription/live', { spy: true })
-vi.mock('@/hooks/useOpenAITranscription', () => ({
-  useOpenAITranscription: vi.fn(() => ({
+vi.mock('@/hooks/useLiveTranscription', () => ({
+  useLiveTranscription: vi.fn(() => ({
     startTranscription: vi.fn(),
     transcripts: mocks.transcripts,
     ...extractionFixture(),
@@ -142,12 +142,12 @@ import { useFormStore } from '@/stores/formStore'
 import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
-import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+import { useLiveTranscription } from '@/hooks/useLiveTranscription'
 
 it('prices a two-speaker call live and includes the late caller budget in the Nutshell draft', async () => {
   const real = await vi.importActual<
-    typeof import('@/hooks/useOpenAITranscription')
-  >('@/hooks/useOpenAITranscription')
+    typeof import('@/hooks/useLiveTranscription')
+  >('@/hooks/useLiveTranscription')
   vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const container = document.body.appendChild(document.createElement('div'))
@@ -178,9 +178,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
       })
     })
   vi.mocked(createLiveCallTranscription).mockReturnValueOnce(call)
-  vi.mocked(useOpenAITranscription).mockImplementation(
-    real.useOpenAITranscription,
-  )
+  vi.mocked(useLiveTranscription).mockImplementation(real.useLiveTranscription)
   mocks.submit.mockClear()
   useFormStore.getState().reset()
   useDashboardStore.getState().setActiveTab('form')
@@ -258,7 +256,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
   } finally {
     await act(async () => root.unmount())
     container.remove()
-    vi.mocked(useOpenAITranscription).mockReset()
+    vi.mocked(useLiveTranscription).mockReset()
     mocks.callActive = true
     useFormStore.getState().reset()
     vi.useRealTimers()

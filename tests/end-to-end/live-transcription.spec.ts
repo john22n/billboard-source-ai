@@ -150,7 +150,9 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
   await name.fill('Robyn')
   active = null
   revision = 2
-  await expect(page.getByText('Finalizing transcript')).toBeVisible()
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Finalizing transcript' }),
+  ).toBeVisible()
   if (status === 'complete') {
     revision = 3
     await expect(
@@ -193,7 +195,9 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
   ).toHaveCount(0)
   active = 'WRtwo'
   revision = 5
-  await expect(page.getByText(/Transcript unavailable/)).toBeVisible({
+  await expect(
+    page.getByRole('status').filter({ hasText: /Transcript unavailable/ }),
+  ).toBeVisible({
     timeout: 10_000,
   })
   await expect(name).toHaveValue('')

@@ -22,6 +22,7 @@ const offerSchema = z.object({
   status: z.enum(['ringing', 'answered']),
   channel: z.enum(['browser', 'cell']).nullable(),
   mode: z.enum(['conference', 'simultaneous']).optional(),
+  winningLegSid: z.string().optional(),
   transcriptionSession: z.string().optional(),
 })
 
@@ -30,19 +31,34 @@ export function readCallOffer(attributes: Record<string, unknown>) {
   return result.success ? result.data : null
 }
 
+function canRetryCapture(
+  offer: z.infer<typeof offerSchema>,
+  form: FormData,
+  channel: CallChannel,
+) {
+  return (
+    !!offer.winningLegSid &&
+    offer.channel === channel &&
+    offer.winningLegSid === form.get('CallSid') &&
+    !offer.transcriptionSession
+  )
+}
+
 function readAnswerableOffer(
   attributes: Record<string, unknown>,
   query: URLSearchParams,
-  parentCallSid: FormDataEntryValue | null,
+  form: FormData,
+  channel: CallChannel,
 ) {
   const offer = readCallOffer(attributes)
+  const parentCallSid = form.get('ParentCallSid')
   if (
     !offer ||
     offer.workerSid !== query.get('workerSid') ||
     (query.has('reservationSid') &&
       offer.reservationSid !== query.get('reservationSid')) ||
     (parentCallSid && parentCallSid !== attributes.call_sid) ||
-    offer.status === 'answered'
+    (offer.status === 'answered' && !canRetryCapture(offer, form, channel))
   )
     return null
   return offer
@@ -139,6 +155,7 @@ async function captureConference(
   attributes: Record<string, unknown>,
   offer: z.infer<typeof offerSchema>,
   accountSid: FormDataEntryValue | null,
+  ended: boolean,
 ) {
   const conference = conferenceSchema.parse(attributes.conference)
   const { customer, worker } = conference.participants
@@ -148,6 +165,15 @@ async function captureConference(
     customer === worker
   )
     throw new Error('Ambiguous conference')
+  const bridge = {
+    taskSid,
+    legSid: worker,
+    parentCallSid: customer,
+    workerSid: offer.workerSid,
+    reservationSid: offer.reservationSid,
+    inboundSpeaker: 'agent' as const,
+  }
+  if (ended) return startTwilioTranscription(bridge, 'ended')
   const participants = await client
     .conferences(conference.sid)
     .participants.list({ limit: 3 })
@@ -160,14 +186,7 @@ async function captureConference(
     !connected.includes(worker)
   )
     throw new Error('Unconfirmed conference participants')
-  await startTwilioTranscription({
-    taskSid,
-    legSid: worker,
-    parentCallSid: customer,
-    workerSid: offer.workerSid,
-    reservationSid: offer.reservationSid,
-    inboundSpeaker: 'agent',
-  })
+  await startTwilioTranscription(bridge)
 }
 
 function conferenceActions(
@@ -185,11 +204,13 @@ function conferenceActions(
   const capture =
     offer.mode === 'conference' &&
     offer.transcriptionSession === offer.reservationSid &&
-    event !== 'conference-end' &&
-    ['reserved', 'assigned'].includes(assignmentStatus)
+    (event === 'conference-end' ||
+      ['reserved', 'assigned'].includes(assignmentStatus))
   const recordAnswer =
     offer.status === 'ringing' && event !== 'participant-join'
-  return recordAnswer || capture ? { recordAnswer, capture } : null
+  return recordAnswer || capture
+    ? { recordAnswer, capture, ended: event === 'conference-end' }
+    : null
 }
 
 export async function recordConferenceAnswer(
@@ -233,6 +254,7 @@ export async function recordConferenceAnswer(
         attributes,
         offer,
         'accountSid' in identity ? identity.accountSid : current.accountSid,
+        actions.ended,
       ).catch(() => {
         console.error('Conference transcription unavailable or ambiguous')
       })
@@ -244,6 +266,7 @@ async function captureDialAnswer(
   offer: z.infer<typeof offerSchema>,
   query: URLSearchParams,
   form: FormData,
+  channel: CallChannel,
   etag?: string,
 ) {
   const bridge = z
@@ -260,14 +283,21 @@ async function captureDialAnswer(
     !(await hasAcceptedReservation(task, offer))
   )
     throw new Error('Ambiguous dial answer')
-  await startTwilioTranscription({
-    taskSid: query.get('taskSid')!,
-    legSid: bridge.CallSid,
-    parentCallSid: bridge.ParentCallSid,
-    workerSid: offer.workerSid,
-    reservationSid: offer.reservationSid,
-    inboundSpeaker: 'agent',
-  })
+  return startTwilioTranscription(
+    {
+      taskSid: query.get('taskSid')!,
+      legSid: bridge.CallSid,
+      parentCallSid: bridge.ParentCallSid,
+      workerSid: offer.workerSid,
+      reservationSid: offer.reservationSid,
+      inboundSpeaker: 'agent',
+    },
+    channel === 'cell' ? after : undefined,
+  )
+}
+
+function taskVersion(client: ReturnType<typeof twilio>) {
+  return client.httpClient?.lastResponse?.headers?.etag
 }
 
 export async function recordCallAnswer(
@@ -289,31 +319,50 @@ export async function recordCallAnswer(
 
   await withTaskRetry(async () => {
     const current = await task.fetch()
-    const etag = client.httpClient?.lastResponse?.headers?.etag
+    const etag = taskVersion(client)
     if (current.assignmentStatus !== 'assigned') return
     const attributes = JSON.parse(current.attributes || '{}')
-    const offer = readAnswerableOffer(
-      attributes,
-      query,
-      formData.get('ParentCallSid'),
-    )
+    const offer = readAnswerableOffer(attributes, query, formData, channel)
     if (!offer) return
 
     const capture = isPinnedDial(offer, query)
-    if (capture) offer.transcriptionSession = offer.reservationSid
+    if (capture)
+      offer.winningLegSid = z
+        .string()
+        .min(1)
+        .safeParse(formData.get('CallSid')).data
+    if (offer.status === 'ringing')
+      await task.update({
+        ifMatch: etag,
+        attributes: JSON.stringify({
+          ...attributes,
+          call_offer: { ...offer, status: 'answered', channel },
+        }),
+      })
+    if (!capture) return
+    const version = taskVersion(client)
+    const accepted = await captureDialAnswer(
+      task,
+      offer,
+      query,
+      formData,
+      channel,
+      etag,
+    ).catch(() => {
+      console.error('Dial transcription unavailable or ambiguous')
+    })
+    if (!accepted || !version) return
     await task.update({
-      ifMatch: etag,
+      ifMatch: version,
       attributes: JSON.stringify({
         ...attributes,
-        call_offer: { ...offer, status: 'answered', channel },
+        call_offer: {
+          ...offer,
+          status: 'answered',
+          channel,
+          transcriptionSession: offer.reservationSid,
+        },
       }),
     })
-    if (!capture) return
-    const start = () =>
-      captureDialAnswer(task, offer, query, formData, etag).catch(() => {
-        console.error('Dial transcription unavailable or ambiguous')
-      })
-    if (channel === 'cell') after(start)
-    else await start()
   })
 }

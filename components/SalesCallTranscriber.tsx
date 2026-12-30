@@ -27,7 +27,7 @@ import {
   useTwilioContext,
   type MicrophoneStatus,
 } from '@/components/providers/TwilioProvider'
-import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+import { useLiveTranscription } from '@/hooks/useLiveTranscription'
 import {
   InventoryExplorerPanel,
   LeadForm,
@@ -236,7 +236,7 @@ const GoogleMapPanel = dynamic(
 )
 
 type TwilioState = ReturnType<typeof useTwilioContext>
-type TranscriptionState = ReturnType<typeof useOpenAITranscription>
+type TranscriptionState = ReturnType<typeof useLiveTranscription>
 
 type MicrophoneIndicatorProps = {
   status: MicrophoneStatus
@@ -1331,7 +1331,7 @@ function isTranscriberProcessing(isExtracting: boolean, status: string) {
 
 type TranscriberContentProps = {
   twilio: ReturnType<typeof useTwilioContext>
-  transcription: ReturnType<typeof useOpenAITranscription>
+  transcription: TranscriptionState
   extraction: ReturnType<typeof useTranscriptExtraction>
   nutshell: ReturnType<typeof useNutshellSubmission>
   callerPhone: string
@@ -1420,7 +1420,7 @@ export default function SalesCallTranscriber({
   const primary = useFormStore((s) => s.primaryInquiry)
   const [resetTrigger, setResetTrigger] = useState(0)
   const twilio = useTwilioContext()
-  const transcription = useOpenAITranscription({
+  const transcription = useLiveTranscription({
     onStatusChange: twilio.updateStatus,
     sessionIssuedAt,
   })

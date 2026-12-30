@@ -110,16 +110,21 @@ async function persistReceipt(
   return saved
 }
 
-type Delivery = {
+type SubmissionJob = {
   session_id: string
-  nutshell_lead_id: number
   encrypted_submission: string
+  delivery_attempts: number
+}
+
+type NoteJob = SubmissionJob & {
+  previous_state: 'pending' | 'attempting'
+  nutshell_lead_id: number
   encrypted_evidence: string
   delivery_version: number
-  delivery_attempts: number
-  previous_state: 'pending' | 'attempting' | 'creating'
   delivery_result: NoteDelivery | null
 }
+
+type Delivery = NoteJob | (SubmissionJob & { previous_state: 'creating' })
 
 async function deliver(job: Delivery, key: string) {
   const id = job.session_id
@@ -144,7 +149,7 @@ async function deliver(job: Delivery, key: string) {
   await deliverNote(job, submission, key)
 }
 
-async function deliverNote(job: Delivery, submission: Submission, key: string) {
+async function deliverNote(job: NoteJob, submission: Submission, key: string) {
   const {
     session_id: id,
     nutshell_lead_id: leadId,
@@ -182,7 +187,7 @@ async function deliverNote(job: Delivery, submission: Submission, key: string) {
 }
 
 async function saveDelivery(
-  job: Delivery,
+  job: NoteJob,
   result: NoteDelivery & { conflict?: boolean },
   hasTranscript: boolean,
 ) {

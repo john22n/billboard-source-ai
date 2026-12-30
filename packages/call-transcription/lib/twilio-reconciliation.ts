@@ -99,9 +99,33 @@ function providerTurns(
 
 type Persisted = Awaited<ReturnType<typeof persistedTranscript>>
 
+const smallNumbers =
+  'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(
+    ' ',
+  )
+const tens =
+  'zero ten twenty thirty forty fifty sixty seventy eighty ninety'.split(' ')
+
+function spokenNumber(value: number): string {
+  if (value < 20) return smallNumbers[value]
+  const scale =
+    value >= 1000000 ? 1000000 : value >= 1000 ? 1000 : value >= 100 ? 100 : 10
+  const whole = Math.floor(value / scale)
+  const unit =
+    scale === 100 ? 'hundred' : scale === 1000 ? 'thousand' : 'million'
+  const prefix = scale === 10 ? tens[whole] : `${spokenNumber(whole)} ${unit}`
+  return value % scale ? `${prefix} ${spokenNumber(value % scale)}` : prefix
+}
+
 function words(turn: TwilioTurn) {
   return turn.text
     .toLowerCase()
+    .replace(/\$([\d,]+)(?![\d,]|\.\d)/g, (raw, amount: string) => {
+      const value = Number(amount.replaceAll(',', ''))
+      return Number.isSafeInteger(value)
+        ? `${spokenNumber(value)} ${value === 1 ? 'dollar' : 'dollars'}`
+        : raw
+    })
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
 }
@@ -109,7 +133,6 @@ function words(turn: TwilioTurn) {
 function matchingSpan(live: string[], saved: string[], i: number, j: number) {
   let left = live[i],
     right = saved[j]
-  const start = j
   while (left !== right) {
     if (left.startsWith(right + ' ') && j + 1 < saved.length)
       right += ' ' + saved[++j]
@@ -117,27 +140,34 @@ function matchingSpan(live: string[], saved: string[], i: number, j: number) {
       left += ' ' + live[++i]
     else return null
   }
-  return { i, j, count: j - start + 1 }
+  return { i, j }
 }
 
 function align(live: TwilioTurn[], saved: TwilioTurn[]) {
   const streamWords = live.map(words),
     savedWords = saved.map(words)
   const extras: TwilioTurn[] = []
-  let next = 0,
-    recovered = saved.length
+  const unmatched = new Set(saved)
+  const anchors = new Map<number, number>()
+  let next = 0
   for (let i = 0; i < live.length; i++) {
     let match = null
-    for (let j = next; j < saved.length && !match; j++)
-      match = matchingSpan(streamWords, savedWords, i, j)
+    for (let j = next; j < saved.length && !match; j++) {
+      if (Math.abs(live[i].timestamp - saved[j].timestamp) > 5000) continue
+      const span = matchingSpan(streamWords, savedWords, i, j)
+      if (!span) continue
+      saved.slice(j, span.j + 1).forEach((turn) => unmatched.delete(turn))
+      anchors.set(live[i].sequenceId, saved[j].timestamp)
+      anchors.set(live[span.i].sequenceId, saved[span.j].timestamp)
+      match = span
+    }
     if (!match) extras.push(live[i])
     else {
       i = match.i
       next = match.j + 1
-      recovered -= match.count
     }
   }
-  return { turns: [...saved, ...extras], recovered }
+  return { turns: [...saved, ...extras], unmatched, anchors }
 }
 
 function unavailableTracks(
@@ -160,14 +190,40 @@ function unavailableTracks(
   return gaps
 }
 
-function gapsFor(rows: Evidence[], saved: Persisted, recovered: number) {
+function missingEvents(rows: Evidence[], channels: ReturnType<typeof align>[]) {
+  const anchors = new Map(channels.flatMap((channel) => [...channel.anchors]))
+  const candidates = channels
+    .flatMap((channel) => [...channel.unmatched])
+    .filter((turn) => words(turn))
+  if (rows[0].sequence_id > 1) return true
+  for (let i = 1; i < rows.length; i++) {
+    const before = rows[i - 1],
+      after = rows[i]
+    let missing = after.sequence_id - before.sequence_id - 1
+    const from = anchors.get(before.sequence_id) ?? before.spoken_at.getTime()
+    const to = anchors.get(after.sequence_id) ?? after.spoken_at.getTime()
+    while (missing-- > 0) {
+      const index = candidates.findIndex(
+        (turn) => turn.timestamp > from && turn.timestamp < to,
+      )
+      if (index < 0) return true
+      candidates.splice(index, 1)
+    }
+  }
+  return false
+}
+
+function gapsFor(
+  rows: Evidence[],
+  saved: Persisted,
+  channels: ReturnType<typeof align>[],
+) {
   const started = rows.find((row) => row.kind === 'started')
   const gaps = unavailableTracks(rows[0], started, saved)
-  const missing = rows[rows.length - 1].sequence_id - rows.length
   if (
     !saved ||
     !started ||
-    missing > recovered ||
+    missingEvents(rows, channels) ||
     !rows.some((row) => row.kind === 'stopped')
   )
     gaps.push({ reason: 'transcription-failed' })
@@ -196,10 +252,6 @@ export function reconcile(
         a.sequenceId - b.sequenceId ||
         a.id.localeCompare(b.id),
     )
-  const gaps = gapsFor(
-    rows,
-    saved,
-    channels[0].recovered + channels[1].recovered,
-  )
+  const gaps = gapsFor(rows, saved, channels)
   return finalEvidence(turns, gaps)
 }

@@ -3,7 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { createLiveCallTranscription } from '@/packages/call-transcription/live'
-import { useOpenAITranscription } from './useOpenAITranscription'
+import { useLiveTranscription } from './useLiveTranscription'
 
 vi.mock('@/packages/call-transcription/live', { spy: true })
 
@@ -13,7 +13,7 @@ it('subscribes to the same controller across renders and stops it on unmount', a
   let transcript = ''
   const statusChanged = vi.fn()
   function Harness() {
-    transcript = useOpenAITranscription({
+    transcript = useLiveTranscription({
       onStatusChange: (status) => statusChanged(status),
     }).formatted
     return null
@@ -49,9 +49,9 @@ it('never obtains audio or requests an OpenAI token for a pinned Twilio session 
   const request = vi.fn().mockResolvedValue(new Response(null, { status: 503 }))
   vi.stubGlobal('fetch', request)
   const root = createRoot(document.createElement('div'))
-  let start!: ReturnType<typeof useOpenAITranscription>['startTranscription']
+  let start!: ReturnType<typeof useLiveTranscription>['startTranscription']
   function Harness() {
-    start = useOpenAITranscription().startTranscription
+    start = useLiveTranscription().startTranscription
     return null
   }
   const stream = vi.fn(() => ({
