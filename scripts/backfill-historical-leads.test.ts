@@ -353,12 +353,45 @@ test.each(['deletion', 'replacement'] as const)(
   },
 )
 
-test('cron checks handoffs against the frozen events of leads outside the current batch', async () => {
-  const ids = Array.from({ length: 26 }, (_, i) => i + 10)
-  const changes = new Map<number, { replacement: string }>()
-  handoffCrm(ids, changes)
-  const { digest } = await backfillHistoricalLeads(args)
-  changes.set(10, { replacement: '353-events' })
+test.each(['replacement', 'notification'])(
+  'cron rejects a conflicting %s for a handoff outside the current batch',
+  async (conflict) => {
+    const ids = Array.from({ length: 26 }, (_, i) => i + 10)
+    const nextBatchLead = ids[25]
+    const reservedEvent = '999-events'
+    const changes: Parameters<typeof handoffCrm>[1] = new Map([
+      [nextBatchLead, { deletion: reservedEvent }],
+    ])
+    handoffCrm(ids, changes)
+    const { digest } = await backfillHistoricalLeads(args)
+    await backfillHistoricalLeads(approvedArgs(digest))
+    if (conflict === 'replacement')
+      changes.set(ids[0], { replacement: reservedEvent })
+    else
+      await pool.query(
+        `INSERT INTO lead_notifications(id,assignee_id,assignee_email,assignment_event_id,company_name,lead_url,lead_created_at)
+    VALUES ('1-leads','13-users','rep@example.test',$1,'Private','https://example.test','2026-09-01')`,
+        [reservedEvent],
+      )
+    await expect(tick()).rejects.toThrow('cron failed')
+    expect((await readAudit()).failures.at(-1).reason).toBe('identity_mismatch')
+    expect((await pool.query('SELECT FROM web_leads')).rowCount).toBe(0)
+  },
+)
+
+test('a handoff held for a conflicting notice still owns its events during cron', async () => {
+  const held = 1,
+    changed = 2,
+    unrelated = 5
+  const reservedEvent = '999-events'
+  const changes: Parameters<typeof handoffCrm>[1] = new Map([
+    [held, { deletion: reservedEvent }],
+  ])
+  handoffCrm([held, changed, unrelated], changes)
+  await insertConflictingNotice()
+  const { digest, report } = await backfillHistoricalLeads(args)
+  expect(report.reasons.notice_conflict).toBe(1)
+  changes.set(changed, { replacement: reservedEvent })
   await expect(enrollOrReport(approvedArgs(digest))).rejects.toThrow(
     'cron failed',
   )
@@ -388,18 +421,26 @@ test('rejects a handoff event already stored on another lead’s notification', 
 })
 
 test('historical handoffs require a paired deletion and preserve the original assignment across cron', async () => {
+  const cases = {
+    valid: 1,
+    late: 2,
+    wrongOwner: 5,
+    deletedReplacement: 6,
+    changed: 7,
+  }
   const changes: Parameters<typeof handoffCrm>[1] = new Map()
-  changes.set(2, { lateDeletion: true })
-  changes.set(5, { wrongOwner: true })
-  changes.set(6, { deleteReplacement: true })
-  handoffCrm([1, 2, 5, 6, 7], changes)
+  changes.set(cases.late, { lateDeletion: true })
+  changes.set(cases.wrongOwner, { wrongOwner: true })
+  changes.set(cases.deletedReplacement, { deleteReplacement: true })
+  handoffCrm(Object.values(cases), changes)
   const { digest } = await backfillHistoricalLeads(args)
   expect(JSON.parse(readFileSync(manifest, 'utf8')).selectedLeadIds).toEqual([
-    1, 7,
+    cases.valid,
+    cases.changed,
   ])
-  changes.set(7, { replacement: '75-events' })
+  changes.set(cases.changed, { replacement: '75-events' })
   expect((await enrollOrReport(approvedArgs(digest))).enrolledLeadIds).toEqual([
-    1,
+    cases.valid,
   ])
   expect(
     (
