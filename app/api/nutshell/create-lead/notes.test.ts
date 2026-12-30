@@ -24,6 +24,29 @@ import {
 } from '@/packages/call-transcription/server'
 
 vi.mock('server-only', () => ({}))
+vi.mock('twilio', () => ({
+  default: () => ({
+    intelligence: {
+      v2: {
+        transcripts: (sid: string) => ({
+          fetch: async () => ({
+            sid,
+            accountSid: 'ACtest',
+            serviceSid: 'GAservice',
+            status: 'completed',
+            channel: {
+              participants: [
+                { channel_participant: 1, role: 'Agent' },
+                { channel_participant: 2, role: 'Customer' },
+              ],
+            },
+          }),
+          sentences: { list: async () => [] },
+        }),
+      },
+    },
+  }),
+}))
 
 const enabled = process.env.BILLBOARD_ATTACHMENT_TEST === '1'
 const test = it.skipIf(!enabled)
@@ -56,7 +79,11 @@ vi.mock('@/lib/auth', () => ({
 }))
 vi.mock('@/lib/config', () => ({
   serverConfig: {
-    twilio: { accountSid: 'ACtest', requireAccountCredentials: () => ({}) },
+    twilio: {
+      accountSid: 'ACtest',
+      intelligenceServiceSid: 'GAservice',
+      requireAccountCredentials: () => ({ accountSid: 'ACtest' }),
+    },
     nutshell: { requireApiKey: () => 'test-only' },
     auth: { jwtSecret: 'test-secret-that-is-long-enough-for-hs256-signing' },
     emailCapture: {
@@ -80,6 +107,7 @@ vi.mock('@/lib/config', () => ({
 import { POST } from './route'
 import { POST as recover } from '../recover-note/route'
 import { GET as retryCapture } from '../../cron/capture-transcripts/route'
+import { GET as deliver } from '../../cron/deliver-transcripts/route'
 
 beforeAll(async () => {
   if (!enabled) return
@@ -298,7 +326,7 @@ test('saves the original intake and unpriced target without copying private evid
 
 const draft = { targetCity: 'Denver', state: 'CO', marketInquiries: [denver] }
 
-async function disconnectedCall(id: string) {
+async function disconnectedCall(id: string, complete = false) {
   await pool.query(
     `INSERT INTO call_transcription_sessions
     (session_id, account_sid, parent_call_sid, leg_sid, task_sid, worker_sid, owner_id, inbound_speaker, transcription_sid, disconnected_at, next_attempt_at, recovery_attempts)
@@ -307,14 +335,16 @@ async function disconnectedCall(id: string) {
   )
   const lines = [
     'Welcome to Billboard Source.',
-    'Denver please.',
+    id === 'WRtwo' ? 'Next caller in Boston.' : 'Denver please.',
     'For how long?',
     'Three months.',
     'Yes.',
     'Actually $7,500.',
     'I will send the revised proposal.',
   ]
-  for (const [index, text] of lines.entries()) {
+  if (complete) lines.push('')
+  for (const [index, text] of ['', ...lines].entries()) {
+    const kind = index === 0 ? 'started' : text ? 'content' : 'stopped'
     const form = new FormData()
     for (const [key, value] of Object.entries({
       AccountSid: 'ACtest',
@@ -322,9 +352,13 @@ async function disconnectedCall(id: string) {
       TranscriptionSid: `GT${id}`,
       SequenceId: String(index + 1),
       Timestamp: new Date(1800000000000 + index * 1000).toISOString(),
-      TranscriptionEvent: 'transcription-content',
+      TranscriptionEvent: `transcription-${kind}`,
       Final: 'true',
-      Track: [0, 2, 6].includes(index) ? 'inbound_track' : 'outbound_track',
+      Track: !text
+        ? 'both_tracks'
+        : [1, 3, 7].includes(index)
+          ? 'inbound_track'
+          : 'outbound_track',
       TranscriptionData: JSON.stringify({ transcript: text }),
     }))
       form.set(key, value)
@@ -345,20 +379,56 @@ test('rejects another rep’s session and unknown sessions before CRM access', a
   expect(fetch).not.toHaveBeenCalled()
 })
 
+async function runDelivery() {
+  const response = await deliver(
+    new Request('http://localhost/api/cron/deliver-transcripts', {
+      headers: { authorization: 'Bearer test-cron-secret' },
+    }),
+  )
+  expect(response.status).toBe(200)
+}
+
+test('retains an unresolved delivery instead of capturing mismatched readback', async () => {
+  const crm = transcriptFixture()
+  crm.changed = true
+  await disconnectedCall('WRone')
+  await finalizeTwilioTranscriptions()
+  await runDelivery()
+  expect(crm.leads).toBe(0)
+  expect(
+    (await submitTranscript('', { transcriptionSessionId: 'WRone' })).status,
+  ).toBe(200)
+  await runDelivery()
+  expect(crm.noteTargets).toEqual([42])
+  expect(background.tasks).toHaveLength(0)
+  const { rows } = await pool.query(
+    'SELECT delivery_state,note_delivery FROM call_transcription_sessions JOIN nutshell_leads USING(nutshell_lead_id)',
+  )
+  expect(rows).toMatchObject([
+    {
+      delivery_state: 'unresolved',
+      note_delivery: { state: 'unknown', noteId: 77 },
+    },
+  ])
+})
+
 test.each([true, false])(
   'delivers exactly one verified server transcript across the next call (finalized first: %s)',
   async (first) => {
     const crm = transcriptFixture()
-    await disconnectedCall('WRone')
+    await disconnectedCall('WRone', first)
     if (first) await finalizeTwilioTranscriptions()
     const submit = () =>
-      submitTranscript('Caller: forged $99,000.', {
+      submitTranscript('Caller: My budget is $99,000.', {
         transcriptionSessionId: 'WRone',
         accomplishDetails: 'Reach commuters',
         notes: 'Separate call notes',
         hasMediaExperience: null,
       })
     const responses = await Promise.all([submit(), submit()])
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      200, 409,
+    ])
     expect(crm.leads).toBe(1)
     const accepted = responses.find((response) => response.ok)
     expect(await accepted?.json()).toMatchObject({
@@ -369,33 +439,35 @@ test.each([true, false])(
     expect(crm.fields['Notes:']).toBe('Separate call notes')
     expect(crm.noteTargets).toEqual([])
     expect(background.tasks).toHaveLength(0)
-    const route = '../../cron/deliver-transcripts/route'
-    const { GET } = await import(route)
-    const run = async () =>
-      expect(
-        (
-          await GET(
-            new Request('http://localhost/api/cron/deliver-transcripts', {
-              headers: { authorization: 'Bearer test-cron-secret' },
-            }),
-          )
-        ).status,
-      ).toBe(200)
+    const { rows } = await pool.query(
+      `SELECT s.delivery_state,s.encrypted_submission,l.intake FROM call_transcription_sessions s JOIN nutshell_leads l USING(nutshell_lead_id) WHERE s.session_id='WRone'`,
+    )
+    expect(rows[0].delivery_state).toBe('pending')
+    expect(rows[0].intake).not.toHaveProperty('budget')
+    expect(rows[0].encrypted_submission).not.toMatch(
+      /Reach commuters|rep@example|99,000/,
+    )
+    expect(
+      (
+        await deliver(
+          new Request('http://localhost/api/cron/deliver-transcripts'),
+        )
+      ).status,
+    ).toBe(401)
     if (!first) {
-      await run()
+      await runDelivery()
       expect(crm.noteTargets).toEqual([])
     }
     await disconnectedCall('WRtwo')
     await finalizeTwilioTranscriptions()
-    await run()
-    await run()
+    await Promise.all([runDelivery(), runDelivery()])
+    await runDelivery()
     expect(crm.noteTargets).toEqual([42])
     expect(crm.text).toBe(`Goals: Reach commuters
 
 --- CALL TRANSCRIPT ---
 
-[Transcript incomplete]
-Sales Rep: Welcome to Billboard Source.
+${first ? '' : '[Transcript incomplete]\n'}Sales Rep: Welcome to Billboard Source.
 Caller: Denver please.
 Sales Rep: For how long?
 Caller: Three months.
@@ -403,8 +475,8 @@ Caller: Yes.
 Caller: Actually $7,500.
 Sales Rep: I will send the revised proposal.`)
     expect(
-      (await pool.query('SELECT note_delivery, intake FROM nutshell_leads'))
-        .rows[0].note_delivery,
+      (await pool.query('SELECT note_delivery FROM nutshell_leads')).rows[0]
+        .note_delivery,
     ).toMatchObject({ state: 'verified', noteId: 77 })
     expect(
       (

@@ -95,6 +95,13 @@ export const callTranscriptionSessions = pgTable(
     recoveryAttempts: integer('recovery_attempts').notNull().default(0),
     finalizationClaim: uuid('finalization_claim'),
     completedVersion: integer('completed_version'),
+    nutshellLeadId: integer('nutshell_lead_id')
+      .unique()
+      .references(() => nutshellLeads.nutshellLeadId),
+    encryptedSubmission: text('encrypted_submission'),
+    deliveryState: text('delivery_state'),
+    deliveryVersion: integer('delivery_version'),
+    deliveryUpdatedAt: timestamp('delivery_updated_at', { withTimezone: true }),
     revision: integer('revision').notNull().default(1),
     encryptedProvider: text('encrypted_provider'),
     createdAt: timestamp('created_at', { withTimezone: true })
@@ -107,6 +114,14 @@ export const callTranscriptionSessions = pgTable(
   (table) => [
     index('call_transcription_expiry').on(table.expiresAt),
     index('call_transcription_due').on(table.nextAttemptAt),
+    index('call_transcription_delivery').on(
+      table.deliveryState,
+      table.deliveryUpdatedAt,
+    ),
+    check(
+      'call_transcription_delivery_state',
+      sql`${table.deliveryState} IN ('creating','pending','attempting','verified','unresolved')`,
+    ),
     check(
       'call_transcription_speaker',
       sql`${table.inboundSpeaker} IN ('agent','caller')`,

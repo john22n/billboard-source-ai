@@ -60,7 +60,7 @@ async function createAndVerifyNote(
   await reconcileLeadNote(leadId, text, credentials, result)
 }
 
-async function deliverLeadNote(
+export async function deliverLeadNote(
   leadId: number,
   text: string,
   credentials: string,

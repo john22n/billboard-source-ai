@@ -10,6 +10,10 @@
       "schedule": "* * * * *"
     },
     {
+      "path": "/api/cron/deliver-transcripts",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/capture-emails",
       "schedule": "55 5 * * *"
     },

@@ -1,12 +1,22 @@
 import { SignJWT } from 'jose'
-import { expect, test } from 'playwright/test'
+import { expect, test, type Page } from 'playwright/test'
 import { billboardLeadSchema } from '../../lib/schemas'
 import { baseUrl, jwtSecret, userId } from './environment'
 
 test('cell dialogue survives reload and hangup without changing confirmed intake or leaking into the next call', async ({
   page,
-  context,
 }) => {
+  await submitLiveLead(page, 'complete')
+})
+
+test('a rep can submit while finalizing and take the next call immediately', async ({
+  page,
+}) => {
+  await submitLiveLead(page, 'finalizing')
+})
+
+async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
+  const context = page.context()
   test.setTimeout(120_000)
   const token = await new SignJWT({ userId })
     .setProtectedHeader({ alg: 'HS256' })
@@ -141,27 +151,29 @@ test('cell dialogue survives reload and hangup without changing confirmed intake
   active = null
   revision = 2
   await expect(page.getByText('Finalizing transcript')).toBeVisible()
-  revision = 3
-  await expect(
-    page.getByRole('textbox', { name: 'Field details' }),
-  ).toHaveValue(correction)
-  await expect(name).toHaveValue('Robyn')
-  const dialogue = other.getByRole('tabpanel', { name: 'Transcript' })
-  await expect(dialogue.getByText(correction)).toHaveCount(1)
-  await test.info().attach('live-pricing', {
-    body: await page.screenshot({ animations: 'disabled' }),
-    contentType: 'image/png',
-  })
-  revision = 4
-  await page.waitForRequest((request) =>
-    request.url().includes('/api/call-transcription?sessionId=WRone&after=4'),
-  )
-  expect(extractions.filter((text) => text.includes(correction))).toHaveLength(
-    1,
-  )
-  expect(extractions[0]).toBe(
-    `Sales Rep: ${greeting}\nCaller: ${market}\nCaller: Yes.`,
-  )
+  if (status === 'complete') {
+    revision = 3
+    await expect(
+      page.getByRole('textbox', { name: 'Field details' }),
+    ).toHaveValue(correction)
+    await expect(name).toHaveValue('Robyn')
+    const dialogue = other.getByRole('tabpanel', { name: 'Transcript' })
+    await expect(dialogue.getByText(correction)).toHaveCount(1)
+    await test.info().attach('live-pricing', {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+    revision = 4
+    await page.waitForRequest((request) =>
+      request.url().includes('/api/call-transcription?sessionId=WRone&after=4'),
+    )
+    expect(
+      extractions.filter((text) => text.includes(correction)),
+    ).toHaveLength(1)
+    expect(extractions[0]).toBe(
+      `Sales Rep: ${greeting}\nCaller: ${market}\nCaller: Yes.`,
+    )
+  }
   await page.route('**/api/nutshell/create-lead', (route) =>
     route.fulfill({
       json: { success: true, leadId: 42, transcriptDelivery: 'pending' },
@@ -173,13 +185,14 @@ test('cell dialogue survives reload and hangup without changing confirmed intake
     transcriptionSessionId: 'WRone',
     transcript: '',
     name: 'Robyn',
-    notes: correction,
+    ...(status === 'complete' ? { notes: correction } : {}),
   })
   await expect(name).toHaveValue('')
   await expect(
     page.getByRole('button', { name: /^(Copy|Retry|Check) transcript/i }),
   ).toHaveCount(0)
   active = 'WRtwo'
+  revision = 5
   await expect(page.getByText(/Transcript unavailable/)).toBeVisible({
     timeout: 10_000,
   })
@@ -196,4 +209,4 @@ test('cell dialogue survives reload and hangup without changing confirmed intake
   await expect(other).toHaveURL(/\/login/)
   await expect(name).toHaveValue('', { timeout: 10_000 })
   await other.close()
-})
+}
