@@ -85,6 +85,14 @@ Check unchanged Call Attempt Totals and the two-attempt policy in
    | Caller    | Yes, that works.                                              |
    | Caller    | Yes, that works.                                              |
 
+   For #301, use the listed opening on call A. On call B the Caller starts
+   first: “I need a digital billboard.” Wait for the rep greeting, then finish
+   “In Phoenix for four weeks in June.” On call A speak the Phoenix request
+   continuously. On B have the rep interrupt with “Yes” during “in Phoenix,”
+   before “for four weeks.” Check both openings against the scripted timing
+   and available speech intervals, not callback arrival. Keep the interruption
+   in place; group only adjacent, touching fragments of one utterance.
+
    During “I will send a proposal tomorrow,” overlap Caller saying “Please include
    digital options.” Keep both statements and both legitimate repeated replies.
    Before hangup, verify live location, timing and pricing; confirm Phoenix in
@@ -104,7 +112,11 @@ Check unchanged Call Attempt Totals and the two-attempt policy in
    pending. CRM verifier reads the canonical note back from that same returned
    Nutshell Lead. Compare **all** spoken turns, overlap, repeated replies, final
    correction and closing phrases exactly once with correct `Caller:` /
-   `Sales Rep:` labels (allow punctuation/currency formatting only). Check full
+   `Sales Rep:` labels (allow punctuation/currency formatting only against the
+   script). Compare the finalized dashboard dialogue with the saved note's
+   dialogue exactly, normalizing only line endings. If order is uncertain,
+   verify a separate disclosure outside both dialogues, not an audio-loss
+   warning solely for uncertain timing. Check full
    surrounding details, separate Call Notes, no truncation, one lead/one note and
    current-version verification. Lead creation, provider output, HTTP success or
    a stop event alone is not success. No rep copy/check/retry/resend action.

@@ -81,12 +81,13 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
               ? 'finalizing'
               : 'complete',
         completedVersion: revision >= 3 ? 1 : null,
+        orderingUncertain: revision === 4,
         captureGaps: [],
         turns: text.map((text, index) => ({
           text,
           id: String(index),
           speaker: index ? 'caller' : 'agent',
-          timestamp: 1800000000000 + index * 1000,
+          timestamp: revision === 4 ? null : 1800000000000 + index * 1000,
           isFinal: true,
         })),
       },
@@ -161,6 +162,14 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
     await expect(name).toHaveValue('Robyn')
     const dialogue = other.getByRole('tabpanel', { name: 'Transcript' })
     await expect(dialogue.getByText(correction)).toHaveCount(1)
+    const complete = other
+      .getByRole('status')
+      .filter({ hasText: 'Transcript complete' })
+    await expect(complete).toHaveText('Transcript complete')
+    await test.info().attach('normal', {
+      body: await other.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
     await test.info().attach('live-pricing', {
       body: await page.screenshot({ animations: 'disabled' }),
       contentType: 'image/png',
@@ -169,6 +178,16 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
     await page.waitForRequest((request) =>
       request.url().includes('/api/call-transcription?sessionId=WRone&after=4'),
     )
+    await expect(complete).toHaveText(
+      'Transcript complete · Speaker order is approximate',
+    )
+    await expect(dialogue).not.toContainText('Speaker order is approximate')
+    await expect(dialogue).not.toContainText(/\d+:\d+:\d+/)
+    await expect(dialogue.getByText(correction)).toHaveCount(1)
+    await test.info().attach('uncertain', {
+      body: await other.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
     expect(
       extractions.filter((text) => text.includes(correction)),
     ).toHaveLength(1)

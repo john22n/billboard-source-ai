@@ -4,6 +4,7 @@ import type { TranscriptItem } from '@/types/sales-call'
 import type { AudioWindow } from './audio-windows'
 import { bareBrand, speechRmsFloor, type Speaker } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
+import type { SpeechTiming } from './twilio-evidence'
 
 export type RawTurn = AudioWindow & {
   id: string
@@ -99,7 +100,7 @@ function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
   })
 }
 
-function prepare(record: RawRecord) {
+function prepare(record: RawRecord, verbatim = false) {
   const fragments: Fragment[] = []
   const rejected: Quarantine[] = []
   if (record.interrupted)
@@ -109,7 +110,7 @@ function prepare(record: RawRecord) {
       fragment: record.rawText,
     })
   else
-    for (const text of sentences(record.rawText)) {
+    for (const text of sentences(record.rawText, verbatim)) {
       if (silentStub(text, record))
         rejected.push({ ...record, reason: 'silence', fragment: text })
       else fragments.push({ text, index: 0, record, speaker: record.speaker })
@@ -150,35 +151,94 @@ function formatSpeech(text: string, speaker?: Speaker) {
   return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
 }
 
-export function finalEvidence<
-  T extends {
-    id: string
-    speaker: Speaker
-    text: string
-    timestamp: number | null
-  },
->(raw: T[], gaps: CaptureGap[]) {
-  const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
-  const quarantined: Quarantine[] = []
-  const { lines } = filterTurns(records.map(prepare), quarantined)
-  const turns = raw.flatMap((turn, index) =>
-    lines[index] ? [{ ...turn, text: lines[index] }] : [],
+type FinalFragment = {
+  id: string
+  speaker: Speaker
+  text: string
+  timestamp: number | null
+  utteranceId?: string
+  orderingUncertain?: boolean
+  timing: SpeechTiming
+}
+
+function hasInterval(timing: SpeechTiming) {
+  return (
+    !!timing?.clock &&
+    timing.startMs !== null &&
+    timing.endMs !== null &&
+    timing.startMs < timing.endMs
   )
+}
+
+function continuous(left: FinalFragment, right: FinalFragment) {
+  if (!left.utteranceId || left.utteranceId !== right.utteranceId) return false
+  if (
+    left.speaker !== right.speaker ||
+    left.orderingUncertain ||
+    right.orderingUncertain
+  )
+    return false
+  const a = left.timing
+  const b = right.timing
+  return (
+    hasInterval(a) &&
+    hasInterval(b) &&
+    a.clock === b.clock &&
+    a.endMs === b.startMs
+  )
+}
+
+export function projectedEvidence<
+  T extends Pick<FinalFragment, 'id' | 'speaker' | 'text' | 'timestamp'>,
+>(
+  turns: T[],
+  records: RawRecord[] = turns.map(({ text, ...turn }) => ({
+    ...turn,
+    rawText: text,
+  })),
+  quarantined: Quarantine[] = [],
+) {
   const formatted = turns
     .map((turn) => formatSpeech(turn.text, turn.speaker))
     .join('\n')
-  const source = evidence(records, quarantined, formatted)
+  return {
+    ...evidence(records, quarantined, formatted),
+    turns: freezeItems(turns),
+    formatted,
+    extractionReady: formatted.length > 50,
+  }
+}
+
+export function finalEvidence<T extends FinalFragment>(
+  raw: T[],
+  gaps: CaptureGap[],
+) {
+  const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
+  const quarantined: Quarantine[] = []
+  const { lines } = filterTurns(
+    records.map((record) => prepare(record, true)),
+    quarantined,
+  )
+  const turns: T[] = []
+  raw.forEach((turn, index) => {
+    const text = lines[index]
+    if (!text) return
+    const previous = turns.at(-1)
+    if (previous && lines[index - 1] && continuous(previous, turn)) {
+      previous.text += ` ${text}`
+      previous.timing = { ...previous.timing, endMs: turn.timing.endMs }
+    } else turns.push({ ...turn, text })
+  })
+  const source = projectedEvidence(turns, records, quarantined)
   return {
     ...source,
-    turns,
-    formatted,
     captureGaps: [...gaps, ...source.captureGaps],
   }
 }
 
 export function createProjection(ordered: RawTurn[] = []) {
   const records = ordered.map((turn) => Object.freeze(turn))
-  const prepared = records.map(prepare)
+  const prepared = records.map((record) => prepare(record))
   const visible = new Map<RawTurn, TranscriptItem>()
   const prefixes = [sha256.create().update(encoder.encode('['))]
   let lecture: RawRecord | undefined
@@ -258,7 +318,10 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
       rawText: line.slice(label?.[0].length ?? 0),
     }
   })
-  return filterTurns(lines.map(prepare), quarantined)
+  return filterTurns(
+    lines.map((record) => prepare(record)),
+    quarantined,
+  )
     .lines.map(
       (text, index) => text && formatSpeech(text, lines[index].speaker),
     )
