@@ -20,6 +20,13 @@ import { upsertNutshellLead } from '@/lib/dal'
 import { signMarketReceipt } from '@/lib/market-receipt'
 import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 import {
+  greeting,
+  market,
+  correction,
+  interruptedDialogue,
+  mediaSentences,
+} from '@/tests/transcript-fixtures'
+import {
   finalizeTwilioTranscriptions,
   readTwilioSnapshot,
   recordTwilioEvent,
@@ -346,7 +353,7 @@ const draft = { targetCity: 'Denver', state: 'CO', marketInquiries: [denver] }
 async function disconnectedCall(
   id: string,
   complete = false,
-  dialogue?: string[],
+  dialogueWithLateFinal?: string[],
 ) {
   await pool.query(
     `INSERT INTO call_transcription_sessions
@@ -354,7 +361,7 @@ async function disconnectedCall(
     VALUES ($1,'ACtest','parent'||$1,'leg'||$1,'task'||$1,'WKrep','rep','agent','GT'||$1,now(),now(),5)`,
     [id],
   )
-  const lines = dialogue ?? [
+  const lines = dialogueWithLateFinal ?? [
     'Welcome to Billboard Source.',
     id === 'WRtwo' ? 'Next caller in Boston.' : 'Denver please.',
     'For how long?',
@@ -363,9 +370,13 @@ async function disconnectedCall(
     'Actually $7,500.',
     'I will send the revised proposal.',
   ]
-  const events = ['', ...lines, ...(complete ? [''] : [])].entries().toArray()
-  if (dialogue) events.push(...events.splice(-2, 1))
-  for (const [index, text] of events) await sendEvent(id, index, text)
+  await sendEvent(id, 0, '')
+  const onTime = dialogueWithLateFinal ? lines.slice(0, -1) : lines
+  for (const [index, text] of onTime.entries())
+    await sendEvent(id, index + 1, text)
+  if (complete) await sendEvent(id, lines.length + 1, '')
+  if (dialogueWithLateFinal)
+    await sendEvent(id, lines.length, lines[lines.length - 1])
 }
 
 async function sendEvent(id: string, index: number, text: string) {
@@ -429,29 +440,16 @@ test.each([false, true])(
   'the dashboard and one verified note agree on late speech (interrupted: %s)',
   async (interrupted) => {
     const crm = transcriptFixture()
-    const first = 'J-A-Y, L.E.D. billboards, $5,000,'
-    const last = '$5,000. Actually $7,500.'
     const fragments: [number, string, number, number][] = [
-      [1, 'Welcome.', 0, 1],
-      [2, first, 1, 2],
-      [2, last, 2, 3],
+      [1, greeting, 0, 1],
+      [2, market, 1, 2],
+      [2, correction, 2, 3],
     ]
     if (interrupted) fragments.push([1, 'Yes.', 1.5, 2.1])
-    sentences.mockResolvedValueOnce(
-      fragments.map(
-        ([mediaChannel, transcript, start, end], sentenceIndex) => ({
-          sid: `GX${sentenceIndex}`,
-          sentenceIndex,
-          mediaChannel,
-          transcript,
-          startTime: String(start),
-          endTime: String(end),
-        }),
-      ),
-    )
+    sentences.mockResolvedValueOnce(mediaSentences(fragments))
     await disconnectedCall('WRone', true, [
-      'Welcome.',
-      `${first} ${last}`,
+      greeting,
+      `${market} ${correction}`,
       ...(interrupted ? ['Yes.'] : []),
     ])
     await submitTranscript('', { transcriptionSessionId: 'WRone', ...draft })
@@ -464,7 +462,9 @@ test.each([false, true])(
       await vi.waitFor(() =>
         expect(dashboard.getSnapshot().completedVersion).toBe(1),
       )
-      const expected = `Sales Rep: Welcome.\nCaller: ${first}${interrupted ? '\nSales Rep: Yes.\nCaller: ' : ' '}${last}`
+      const expected = interrupted
+        ? interruptedDialogue
+        : `Sales Rep: ${greeting}\nCaller: ${market} ${correction}`
       expect(dashboard.getSnapshot().formatted).toBe(expected)
       await runDelivery()
       await redeliver()

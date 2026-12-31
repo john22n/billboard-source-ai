@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import twilio from 'twilio'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { startTwilioTranscription } from '@/packages/call-transcription/server'
+import { mediaSentences } from '@/tests/transcript-fixtures'
 import { GET as finalize } from '../cron/finalize-transcriptions/route'
 import { POST as disconnect } from '../taskrouter/client-status/route'
 import { POST } from './events/route'
@@ -119,7 +120,7 @@ async function runWorker() {
   expect(response.status).toBe(200)
 }
 
-async function call(id: string) {
+async function call(id: string, mediaStartTime: Date | null = start) {
   const legSid = `CA${id}`
   await startTwilioTranscription({
     legSid,
@@ -138,7 +139,7 @@ async function call(id: string) {
     accountSid: 'ACtest',
     serviceSid: 'GAservice',
     status: 'completed',
-    mediaStartTime: start,
+    mediaStartTime,
     channel: { participants },
   }))
   provider.list.mockResolvedValue([])
@@ -148,13 +149,14 @@ async function call(id: string) {
     track = 'both_tracks',
     text = '',
     timing?: { start: number; duration?: number; connected?: boolean },
+    callbackSeconds = sequence,
   ) {
     const response = await POST(
       signed(`/api/call-transcription/events?sessionId=${id}`, {
         CallSid: legSid,
         TranscriptionSid: `GT${legSid}`,
         SequenceId: String(sequence),
-        Timestamp: new Date(+start + sequence * 1000).toISOString(),
+        Timestamp: new Date(+start + callbackSeconds * 1000).toISOString(),
         TranscriptionEvent: `transcription-${kind}`,
         Track: track,
         Final: String(text !== 'draft'),
@@ -272,16 +274,112 @@ it('keeps inconsistent and unanchored speech separate without reporting lost aud
   })
 })
 
-it('retains media and stream intervals without anchoring relative offsets to callbacks', async () => {
-  const { send, read, hangup, participants } = await call('WRrelative')
-  provider.fetch.mockResolvedValue({
-    sid: 'GTCAWRrelative',
-    accountSid: 'ACtest',
-    serviceSid: 'GAservice',
-    status: 'completed',
-    channel: { participants },
-    mediaStartTime: null,
+it('retains untimed and many-to-one stream identities without copying raw text', async () => {
+  const { send, read, hangup } = await call('WRsources')
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Welcome.', 1, 2],
+      [1, 'Good morning.', 2, 4],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'WELCOME')
+  await send(3, 'content', 'inbound_track', 'GOOD', { start: 2, duration: 1 })
+  await send(4, 'content', 'inbound_track', 'MORNING', {
+    start: 3,
+    duration: 1,
   })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  const snapshot = await read()
+  expect(snapshot.turns).toMatchObject([
+    {
+      id: 'GX0',
+      utteranceId: 'GTCAWRsources:2',
+      streamTiming: { startMs: null },
+    },
+    {
+      id: 'GX1',
+      streamMatches: [
+        {
+          id: 'GTCAWRsources:3',
+          timing: { startMs: +start + 2000, endMs: +start + 3000 },
+        },
+        {
+          id: 'GTCAWRsources:4',
+          timing: { startMs: +start + 3000, endMs: +start + 4000 },
+        },
+      ],
+    },
+  ])
+  expect(JSON.stringify(snapshot)).not.toMatch(/WELCOME|GOOD|MORNING/)
+})
+
+it('orders a stream-only greeting against a matched relative sentence on shared UTC', async () => {
+  const { send, read, hangup } = await call('WRshared', null)
+  provider.list.mockResolvedValue(mediaSentences([[2, 'Maria', 0, 1]]))
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Maria', { start: 2 })
+  await send(3, 'content', 'inbound_track', 'Hello', { start: 1 })
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    { text: 'Hello' },
+    { text: 'Maria', timestamp: null },
+  ])
+})
+
+it('keeps distant untimed acknowledgements separate without repeating a long final', async () => {
+  const { send, read, hangup } = await call('WRdistant')
+  const phrase = 'Please send the proposal to my office in Denver.'
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Yes', 1, 2],
+      [2, phrase, 2, 25],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'Yes', undefined, 30)
+  await send(3, 'content', 'outbound_track', phrase, undefined, 31)
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    orderingUncertain: true,
+    turns: [
+      { text: 'Yes' },
+      { text: phrase },
+      { text: 'Yes', timestamp: null },
+    ],
+  })
+})
+
+it('keeps adjacent caller fragments separate while the rep is still talking', async () => {
+  const { send, read, hangup } = await call('WRtalkover')
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Hello', 0, 3],
+      [2, 'Near', 1, 2],
+      [2, 'Denver', 2, 4],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'Hello')
+  await send(3, 'content', 'outbound_track', 'Near Denver')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    { text: 'Hello' },
+    { text: 'Near' },
+    { text: 'Denver' },
+  ])
+})
+
+it('retains media and stream intervals without anchoring relative offsets to callbacks', async () => {
+  const { send, read, hangup } = await call('WRrelative', null)
   const greeting = {
     sid: 'GXrep',
     sentenceIndex: 1,
@@ -396,15 +494,20 @@ it('waits for disconnect and reconciles overlapping, repeated and late finals ex
   await send(11, 'content', 'inbound_track', 'I will confirm today')
   await hangup()
   await runWorker()
-  expect(await read()).toMatchObject({
+  const matched = await read()
+  expect(matched).toMatchObject({
     status: 'complete',
-    completedVersion: 1,
+    completedVersion: 2,
     turns: snapshot.turns,
   })
+  expect(matched.turns.at(-1).utteranceId).toBe('GTCAWRsales:11')
+  await send(11, 'content', 'inbound_track', 'I will confirm today')
+  await runWorker()
+  expect(await read()).toEqual(matched)
   await send(13, 'content', 'outbound_track', 'Thank you')
   await runWorker()
   const updated = await read()
-  expect(updated.completedVersion).toBe(2)
+  expect(updated.completedVersion).toBe(3)
   expect(updated.turns.at(-1)).toMatchObject({
     speaker: 'caller',
     text: 'Thank you',
@@ -420,23 +523,15 @@ it('does not let anonymous requests advance the queue', async () => {
 
 it('joins only touching intervals in one utterance without crossing gaps, overlaps or independent finals', async () => {
   const { send, hangup, read } = await call('WRboundaries')
-  const fragments: [string, number, number][] = [
-    ['Near', 0, 1],
-    ['Denver,', 1, 2],
-    ['not', 2, 3],
-    ['Boulder.', 4, 5],
-    ['Yes.', 4.5, 6],
-    ['Yes.', 6, 7],
-  ]
   provider.list.mockResolvedValue(
-    fragments.map(([transcript, from, to], sentenceIndex) => ({
-      transcript,
-      sentenceIndex,
-      mediaChannel: 2,
-      startTime: String(from),
-      endTime: String(to),
-      sid: `GX${sentenceIndex}`,
-    })),
+    mediaSentences([
+      [2, 'Near', 0, 1],
+      [2, 'Denver,', 1, 2],
+      [2, 'not', 2, 3],
+      [2, 'Boulder.', 4, 5],
+      [2, 'Yes.', 4.5, 6],
+      [2, 'Yes.', 6, 7],
+    ]),
   )
   await send(1, 'started')
   await send(2, 'content', 'outbound_track', 'Near Denver, not Boulder. Yes.')
