@@ -151,7 +151,7 @@ function formatSpeech(text: string, speaker?: Speaker) {
   return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
 }
 
-type FinalFragment = {
+export type FinalFragment = {
   id: string
   speaker: Speaker
   text: string
@@ -161,16 +161,21 @@ type FinalFragment = {
   timing: SpeechTiming
 }
 
-function hasInterval(timing: SpeechTiming) {
+function hasInterval(timing: SpeechTiming, earliestStart = 0) {
   return (
     !!timing?.clock &&
     timing.startMs !== null &&
+    timing.startMs >= earliestStart &&
     timing.endMs !== null &&
     timing.startMs < timing.endMs
   )
 }
 
-function continuous(left: FinalFragment, right: FinalFragment) {
+function continuous(
+  left: FinalFragment,
+  right: FinalFragment,
+  otherEnd: number,
+) {
   if (!left.utteranceId || left.utteranceId !== right.utteranceId) return false
   if (
     left.speaker !== right.speaker ||
@@ -181,21 +186,25 @@ function continuous(left: FinalFragment, right: FinalFragment) {
   const a = left.timing
   const b = right.timing
   return (
-    hasInterval(a) &&
+    hasInterval(a, otherEnd) &&
     hasInterval(b) &&
     a.clock === b.clock &&
     a.endMs === b.startMs
   )
 }
 
-export function projectedEvidence<
-  T extends Pick<FinalFragment, 'id' | 'speaker' | 'text' | 'timestamp'>,
->(
+type ProjectedTurn = Pick<
+  FinalFragment,
+  'id' | 'speaker' | 'text' | 'timestamp'
+>
+
+function rawRecord<T extends ProjectedTurn>({ text, ...turn }: T) {
+  return { ...turn, rawText: text }
+}
+
+export function projectedEvidence<T extends ProjectedTurn>(
   turns: T[],
-  records: RawRecord[] = turns.map(({ text, ...turn }) => ({
-    ...turn,
-    rawText: text,
-  })),
+  records: RawRecord[] = turns.map(rawRecord),
   quarantined: Quarantine[] = [],
 ) {
   const formatted = turns
@@ -213,18 +222,31 @@ export function finalEvidence<T extends FinalFragment>(
   raw: T[],
   gaps: CaptureGap[],
 ) {
-  const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
+  const records = raw.map(rawRecord)
   const quarantined: Quarantine[] = []
   const { lines } = filterTurns(
     records.map((record) => prepare(record, true)),
     quarantined,
   )
   const turns: T[] = []
+  const speakerEnds = {
+    agent: new Map<string, number>(),
+    caller: new Map<string, number>(),
+  }
+  function trackOverlap(turn: T) {
+    const { clock, endMs } = turn.timing ?? {}
+    if (!clock) return 0
+    const ends = speakerEnds[turn.speaker]
+    if (endMs !== null) ends.set(clock, Math.max(ends.get(clock) ?? 0, endMs))
+    const other = turn.speaker === 'agent' ? 'caller' : 'agent'
+    return speakerEnds[other].get(clock) ?? 0
+  }
   raw.forEach((turn, index) => {
+    const otherEnd = trackOverlap(turn)
     const text = lines[index]
     if (!text) return
     const previous = turns.at(-1)
-    if (previous && lines[index - 1] && continuous(previous, turn)) {
+    if (previous && lines[index - 1] && continuous(previous, turn, otherEnd)) {
       previous.text += ` ${text}`
       previous.timing = { ...previous.timing, endMs: turn.timing.endMs }
     } else turns.push({ ...turn, text })

@@ -152,11 +152,26 @@ function matchingSpan(live: string[], saved: string[], i: number, j: number) {
       left += ' ' + live[++i]
     else return null
   }
-  return { i, j }
+  return { i, j, phrase: left }
 }
 
-function matchedTurn(saved: TwilioTurn, stream: TwilioTurn, split: boolean) {
-  if (!split && stream.timing.startMs === null) return saved
+function matchedTurn(
+  saved: TwilioTurn,
+  streams: TwilioTurn[],
+  split: boolean,
+  index: number,
+): TwilioTurn {
+  if (streams.length > 1)
+    return {
+      ...saved,
+      streamMatches: streams.map(({ id, sequenceId, timing }) => ({
+        id,
+        sequenceId,
+        timing,
+      })),
+    }
+  const [stream] = streams
+  if (index > 0) return { ...saved, utteranceId: stream.id }
   const turn = { ...saved, utteranceId: stream.id, streamTiming: stream.timing }
   if (!split && saved.timing?.startMs == null && stream.timestamp !== null) {
     turn.timing = stream.timing
@@ -169,11 +184,17 @@ function withinMatchWindow(
   stream: TwilioTurn,
   saved: TwilioTurn,
   callback: number | undefined,
+  phrase: string,
 ) {
   if (saved.timestamp === null) return true
   if (stream.timestamp !== null)
     return Math.abs(stream.timestamp - saved.timestamp) <= 5000
-  return callback === undefined || saved.timestamp <= callback + 5000
+  if (callback === undefined) return true
+  if (saved.timestamp > callback + 5000) return false
+  const shortPhrase = phrase.split(' ', 3).length <= 2
+  return (
+    !shortPhrase || callback <= (saved.timing?.endMs ?? saved.timestamp) + 5000
+  )
 }
 
 function align(
@@ -191,16 +212,22 @@ function align(
   for (let i = 0; i < live.length; i++) {
     let match = null
     for (let j = next; j < saved.length && !match; j++) {
-      if (
-        !withinMatchWindow(live[i], saved[j], callbacks.get(live[i].sequenceId))
-      )
-        continue
       const span = matchingSpan(streamWords, savedWords, i, j)
       if (!span) continue
+      if (
+        !withinMatchWindow(
+          live[i],
+          saved[j],
+          callbacks.get(live[i].sequenceId),
+          span.phrase,
+        )
+      )
+        continue
       turns.push(...mergeSpeech(saved.slice(next, j), live.slice(pending, i)))
-      saved.slice(j, span.j + 1).forEach((turn) => {
+      const streams = live.slice(i, span.i + 1)
+      saved.slice(j, span.j + 1).forEach((turn, index) => {
         unmatched.delete(turn)
-        turns.push(i === span.i ? matchedTurn(turn, live[i], span.j > j) : turn)
+        turns.push(matchedTurn(turn, streams, span.j > j, index))
       })
       anchors.set(live[i].sequenceId, saved[j].timestamp)
       anchors.set(live[span.i].sequenceId, saved[span.j].timestamp)

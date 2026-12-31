@@ -9,7 +9,7 @@ import {
   type SpeechTiming,
 } from './twilio-evidence'
 import type { Speaker } from './config'
-import type { CaptureGap } from './integrity'
+import type { CaptureGap, FinalFragment } from './integrity'
 
 type Bridge = {
   reservationSid: string
@@ -192,18 +192,12 @@ export async function readEvidence(sessionId: string, ownerId: string) {
   return rows
 }
 
-export type TwilioTurn = {
-  id: string
-  utteranceId?: string
+export type TwilioTurn = FinalFragment & {
   sequenceId: number
   track: string
-  speaker: Speaker
-  text: string
-  timing: SpeechTiming
   streamTiming?: SpeechTiming
-  timestamp: number | null
+  streamMatches?: { id: string; sequenceId: number; timing: SpeechTiming }[]
   isFinal: true
-  orderingUncertain?: boolean
 }
 
 export function streamedTurns(
@@ -234,17 +228,15 @@ export function streamedTurns(
   })
 }
 
-function mustPrecede(track: TwilioTurn[], index: number, other: SpeechTiming) {
-  if (!other?.clock || other.startMs === null) return false
+function mustPrecede(track: TwilioTurn[], index: number, other: TwilioTurn) {
   for (; index < track.length; index++) {
-    const timing = track[index].timing
-    if (timing?.clock === other.clock && timing.startMs !== null)
-      return timing.startMs < other.startMs
+    const difference = turnDifference(track[index], other)
+    if (difference !== null) return difference < 0
   }
   return false
 }
 
-function startDifference(x: SpeechTiming, y: SpeechTiming) {
+function startDifference(x?: SpeechTiming, y?: SpeechTiming) {
   if (
     !x?.clock ||
     x.clock !== y?.clock ||
@@ -255,14 +247,27 @@ function startDifference(x: SpeechTiming, y: SpeechTiming) {
   return x.startMs - y.startMs
 }
 
+function utcTiming(turn: TwilioTurn) {
+  if (turn.timing?.clock === 'utc' && turn.timing.startMs !== null)
+    return turn.timing
+  return turn.streamTiming ?? turn.streamMatches?.[0].timing
+}
+
+function turnDifference(left: TwilioTurn, right: TwilioTurn) {
+  return (
+    startDifference(left.timing, right.timing) ??
+    startDifference(utcTiming(left), utcTiming(right))
+  )
+}
+
 function compareHeads(a: TwilioTurn[], i: number, b: TwilioTurn[], j: number) {
   const left = a[i],
     right = b[j]
-  const difference = startDifference(left.timing, right.timing)
+  const difference = turnDifference(left, right)
   if (difference === null) {
     left.orderingUncertain = right.orderingUncertain = true
-    if (mustPrecede(a, i, right.timing)) return -1
-    if (mustPrecede(b, j, left.timing)) return 1
+    if (mustPrecede(a, i + 1, right)) return -1
+    if (mustPrecede(b, j + 1, left)) return 1
   }
   return (
     difference ||
