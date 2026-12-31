@@ -147,6 +147,7 @@ async function call(id: string) {
     kind: string,
     track = 'both_tracks',
     text = '',
+    timing?: { start: number; duration?: number; connected?: boolean },
   ) {
     const response = await POST(
       signed(`/api/call-transcription/events?sessionId=${id}`, {
@@ -158,6 +159,10 @@ async function call(id: string) {
         Track: track,
         Final: String(text !== 'draft'),
         TranscriptionData: JSON.stringify({ transcript: text }),
+        TranscriptionProviderData: JSON.stringify({
+          ProviderConnectTime: timing?.connected === false ? undefined : start,
+          ProviderData: timing,
+        }),
       }),
     )
     expect(response.status).toBe(204)
@@ -186,6 +191,86 @@ async function call(id: string) {
     },
   }
 }
+
+it.each([
+  [1, ['Welcome', 'I am', 'Sam']],
+  [4, ['I am', 'Sam', 'Welcome']],
+  [2, ['I am', 'Welcome', 'Sam']],
+] as const)(
+  'orders overlapping speech with a greeting at %ss independently of delivery',
+  async (greeting, expected) => {
+    for (const order of [
+      [2, 3, 4, 5, 5],
+      [5, 3, 2, 3, 4],
+    ]) {
+      const { send, read, hangup } = await call(`WRorder${greeting}${order[0]}`)
+      await send(1, 'started')
+      const events = [
+        ['draft', 2],
+        ['I am', 2],
+        ['Sam', 3],
+        ['Welcome', greeting],
+      ] as const
+      for (const sequence of order) {
+        const [text, offset] = events[sequence - 2]
+        await send(
+          sequence,
+          'content',
+          sequence === 5 ? 'inbound_track' : 'outbound_track',
+          text,
+          { start: offset, duration: 1.5 },
+        )
+      }
+      const live = await read()
+      expect(live.turns.map(({ text }: { text: string }) => text)).toEqual(
+        expected,
+      )
+      expect(live).toMatchObject({
+        orderingUncertain: false,
+        turns: expected.map((text) => ({
+          text,
+          timing: { source: 'provider', endMs: expect.any(Number) },
+        })),
+      })
+      await send(6, 'stopped')
+      await hangup()
+      await send(8, 'content', 'outbound_track', 'Thanks', { start: 7 })
+      await send(7, 'content', 'inbound_track', 'Call back', { start: 6 })
+      await runWorker()
+      const final = await read()
+      expect(final).toMatchObject({
+        status: 'complete',
+        orderingUncertain: false,
+        turns: [...live.turns, { text: 'Call back' }, { text: 'Thanks' }],
+      })
+      expect(await read()).toEqual(final)
+    }
+  },
+)
+
+it('keeps inconsistent and unanchored speech separate without reporting lost audio', async () => {
+  const { send, read, hangup } = await call('WRunknown')
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'First', { start: 9 })
+  await send(3, 'content', 'inbound_track', 'Yes', {
+    start: 0,
+    connected: false,
+  })
+  await send(4, 'content', 'outbound_track', 'Second', { start: 2 })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    status: 'complete',
+    captureGaps: [],
+    orderingUncertain: true,
+    turns: [
+      { text: 'First', timing: { startMs: +start + 9000, endMs: null } },
+      { text: 'Yes', timing: { clock: null, startMs: 0 } },
+      { text: 'Second', timing: { startMs: +start + 2000 } },
+    ],
+  })
+})
 
 it('waits for disconnect and reconciles overlapping, repeated and late finals exactly once', async () => {
   const { send, read, hangup } = await call('WRsales')
@@ -287,9 +372,19 @@ it('does not duplicate a split sentence when a later final is available only in 
   await send(4, 'stopped')
   await hangup()
   await runWorker()
-  expect(
-    (await read()).turns.map(({ text }: { text: string }) => text),
-  ).toEqual(['Good morning.', 'Who is calling?', 'Hello?'])
+  expect((await read()).turns).toMatchObject([
+    {
+      text: 'Good morning.',
+      utteranceId: 'GTCAWRsplit:2',
+      timing: { source: 'media', startMs: +start },
+    },
+    {
+      text: 'Who is calling?',
+      utteranceId: 'GTCAWRsplit:2',
+      timing: { source: 'media', startMs: +start + 1000 },
+    },
+    { text: 'Hello?' },
+  ])
 })
 
 it('recovers a lost disconnect after confirming the leg ended with Twilio', async () => {
