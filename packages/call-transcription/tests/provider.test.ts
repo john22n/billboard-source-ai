@@ -33,6 +33,7 @@ it('resumes from the last revision and replaces dialogue without promoting parti
         revision: 5,
         status: 'complete',
         completedVersion: 2,
+        orderingUncertain: true,
         turns: [{ ...yes, speaker: 'agent', text: 'Confirmed.' }],
       }),
     )
@@ -51,6 +52,8 @@ it('resumes from the last revision and replaces dialogue without promoting parti
       formatted: 'Sales Rep: Confirmed.',
       interimText: '',
       completedVersion: 2,
+      orderingUncertain: true,
+      captureGaps: [],
       sessionId,
     })
     call.clear()

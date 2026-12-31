@@ -272,6 +272,69 @@ it('keeps inconsistent and unanchored speech separate without reporting lost aud
   })
 })
 
+it('retains media and stream intervals without anchoring relative offsets to callbacks', async () => {
+  const { send, read, hangup, participants } = await call('WRrelative')
+  provider.fetch.mockResolvedValue({
+    sid: 'GTCAWRrelative',
+    accountSid: 'ACtest',
+    serviceSid: 'GAservice',
+    status: 'completed',
+    channel: { participants },
+    mediaStartTime: null,
+  })
+  const greeting = {
+    sid: 'GXrep',
+    sentenceIndex: 1,
+    mediaChannel: 1,
+    transcript: 'Hello',
+    startTime: '00:00:01.150',
+    endTime: '2s',
+  }
+  provider.list.mockResolvedValue([
+    greeting,
+    {
+      sid: 'GXcaller',
+      sentenceIndex: 0,
+      mediaChannel: 2,
+      transcript: 'Maria',
+      startTime: '1.5',
+      endTime: '3',
+    },
+    greeting,
+  ])
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Maria', { start: 2, duration: 1 })
+  await send(3, 'content', 'inbound_track', 'Hello', { start: 1, duration: 1 })
+  await send(4, 'content', 'outbound_track', 'Here', { start: 4 })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    status: 'complete',
+    captureGaps: [],
+    orderingUncertain: true,
+    turns: [
+      {
+        id: 'GXrep',
+        text: 'Hello',
+        timestamp: null,
+        timing: { clock: 'media', startMs: 1150, endMs: 2000 },
+        streamTiming: {
+          clock: 'utc',
+          startMs: +start + 1000,
+          endMs: +start + 2000,
+        },
+      },
+      {
+        id: 'GXcaller',
+        text: 'Maria',
+        timing: { clock: 'media', startMs: 1500, endMs: 3000 },
+      },
+      { text: 'Here', timestamp: +start + 4000 },
+    ],
+  })
+})
+
 it('waits for disconnect and reconciles overlapping, repeated and late finals exactly once', async () => {
   const { send, read, hangup } = await call('WRsales')
   const dialogue: [number, string][] = [

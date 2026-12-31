@@ -69,17 +69,56 @@ function jsonField(value: FormDataEntryValue | null) {
   }
 }
 
-function speechTime(form: FormData) {
+export type SpeechTiming = {
+  source: 'provider' | 'media'
+  clock: 'utc' | 'media' | null
+  startMs: number | null
+  endMs: number | null
+}
+
+function speechTime(form: FormData): SpeechTiming {
   const data = z
     .object({
-      ProviderConnectTime: z.coerce.date(),
-      ProviderData: z.object({ start: z.number().nonnegative() }),
+      ProviderConnectTime: z
+        .string()
+        .pipe(z.coerce.date())
+        .nullable()
+        .catch(null),
+      ProviderData: z.object({
+        start: z.number().nonnegative().max(86400),
+        duration: z.number().min(-86400).max(86400).nullable().catch(null),
+      }),
     })
     .safeParse(jsonField(form.get('TranscriptionProviderData'))).data
-  if (!data) return null
-  return new Date(
-    data.ProviderConnectTime.getTime() + data.ProviderData.start * 1000,
-  )
+  if (!data)
+    return { source: 'provider', clock: null, startMs: null, endMs: null }
+  const origin = data.ProviderConnectTime?.getTime()
+  const { start, duration } = data.ProviderData
+  const startMs = (origin ?? 0) + Math.round(start * 1000)
+  return {
+    source: 'provider',
+    clock: origin === undefined ? null : 'utc',
+    startMs,
+    endMs: duration === null ? null : startMs + Math.round(duration * 1000),
+  }
+}
+
+export function readContent(
+  envelope: string,
+  id: string,
+  speechAt: Date | null,
+): { text: string; timing: SpeechTiming } {
+  if (envelope.startsWith('speech.'))
+    return JSON.parse(decrypt(envelope.slice(7), `${id}:speech`))
+  return {
+    text: decrypt(envelope, id),
+    timing: {
+      source: 'provider',
+      clock: speechAt ? 'utc' : null,
+      startMs: speechAt?.getTime() ?? null,
+      endMs: null,
+    },
+  }
 }
 
 export function parseEvent(form: FormData, sessionId: string) {
@@ -110,13 +149,15 @@ export function parseEvent(form: FormData, sessionId: string) {
     .object({ transcript: z.string() })
     .safeParse(jsonField(form.get('TranscriptionData'))).data
   if (!content || form.get('Final') !== 'true') return null
+  const timing = speechTime(form)
   return {
     ...base,
     track,
-    speechAt: speechTime(form),
-    encryptedText: encrypt(
-      content.transcript,
-      `${sessionId}:${base.transcriptionSid}:${base.sequenceId}:${track}`,
-    ),
+    speechAt:
+      timing.clock && timing.startMs !== null ? new Date(timing.startMs) : null,
+    encryptedText: `speech.${encrypt(
+      JSON.stringify({ text: content.transcript, timing }),
+      `${sessionId}:${base.transcriptionSid}:${base.sequenceId}:${track}:speech`,
+    )}`,
   }
 }

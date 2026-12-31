@@ -7,6 +7,7 @@ export type Snapshot = ReturnType<
 > & {
   sessionId?: string
   completedVersion?: number | null
+  orderingUncertain?: boolean
   revoked?: boolean
 }
 
@@ -25,6 +26,7 @@ type Revision = {
   revision: number
   status: keyof typeof labels
   completedVersion?: number | null
+  orderingUncertain?: boolean
   captureGaps?: CaptureGap[]
   turns: Required<TranscriptItem>[]
 }
@@ -47,6 +49,7 @@ function project(data: Revision): Snapshot {
     ...evidence,
     sessionId: data.sessionId,
     completedVersion: data.completedVersion ?? null,
+    orderingUncertain: data.orderingUncertain,
     partials,
     interimText: interim?.text ?? '',
     interimSpeaker: interim?.speaker ?? null,

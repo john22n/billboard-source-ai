@@ -22,7 +22,10 @@ export type CaptureGap = {
     | 'turn-interrupted'
     | 'all-quarantined'
 }
-type RawRecord = Omit<RawTurn, 'speaker'> & { speaker?: Speaker }
+type RawRecord = Omit<RawTurn, 'speaker' | 'timestamp'> & {
+  speaker?: Speaker
+  timestamp: number | null
+}
 type Quarantine = RawRecord & { reason: Reason; fragment: string }
 
 function freezeItems<T extends object>(items: T[]) {
@@ -52,7 +55,7 @@ function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
   }
 }
 
-function silentStub(text: string, { peakRms, trailingSilenceMs }: AudioWindow) {
+function silentStub(text: string, { peakRms, trailingSilenceMs }: RawRecord) {
   return (
     trailingSilenceMs === undefined &&
     peakRms !== undefined &&
@@ -148,7 +151,12 @@ function formatSpeech(text: string, speaker?: Speaker) {
 }
 
 export function finalEvidence<
-  T extends { id: string; speaker: Speaker; text: string; timestamp: number },
+  T extends {
+    id: string
+    speaker: Speaker
+    text: string
+    timestamp: number | null
+  },
 >(raw: T[], gaps: CaptureGap[]) {
   const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
   const quarantined: Quarantine[] = []
