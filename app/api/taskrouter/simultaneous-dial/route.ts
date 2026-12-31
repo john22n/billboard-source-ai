@@ -7,15 +7,15 @@ export async function POST(req: Request) {
     return new Response('Forbidden', { status: 403 })
 
   try {
-    const url = new URL(req.url)
-
-    const taskSid = url.searchParams.get('taskSid') ?? ''
-    const workspaceSid = url.searchParams.get('workspaceSid') ?? ''
-    const clientIdentity = url.searchParams.get('clientIdentity') ?? ''
-    const cellPhone = url.searchParams.get('cellPhone') ?? ''
-    const callerFrom = url.searchParams.get('callerFrom') ?? ''
-    const workerSid = url.searchParams.get('workerSid') ?? ''
-    const reservationSid = url.searchParams.get('reservationSid') ?? ''
+    const query = new URL(req.url).searchParams
+    const parameter = (key: string) => query.get(key) ?? ''
+    const taskSid = parameter('taskSid')
+    const workspaceSid = parameter('workspaceSid')
+    const clientIdentity = parameter('clientIdentity')
+    const cellPhone = parameter('cellPhone')
+    const callerFrom = parameter('callerFrom')
+    const workerSid = parameter('workerSid')
+    const reservationSid = parameter('reservationSid')
 
     console.log('═══════════════════════════════════════════')
     console.log('📱 SIMULTANEOUS RING')
@@ -34,34 +34,27 @@ export async function POST(req: Request) {
 
     const callerId = callerFrom || businessNumber
 
-    const dialCompleteUrl = new URL(
-      `${appUrl}/api/taskrouter/simultaneous-dial-complete`,
-    )
-    dialCompleteUrl.searchParams.set('taskSid', taskSid)
-    dialCompleteUrl.searchParams.set('workspaceSid', workspaceSid)
-    dialCompleteUrl.searchParams.set('workerSid', workerSid)
-    dialCompleteUrl.searchParams.set('reservationSid', reservationSid)
-    serverConfig.app.addVercelBypassToken(dialCompleteUrl)
-
-    const clientStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
-    clientStatusUrl.searchParams.set('leg', 'browser')
-    clientStatusUrl.searchParams.set('taskSid', taskSid)
-    clientStatusUrl.searchParams.set('workspaceSid', workspaceSid)
-    clientStatusUrl.searchParams.set('workerSid', workerSid)
-    clientStatusUrl.searchParams.set('reservationSid', reservationSid)
-    serverConfig.app.addVercelBypassToken(clientStatusUrl)
-
-    const cellStatusUrl = new URL(`${appUrl}/api/taskrouter/client-status`)
-    cellStatusUrl.searchParams.set('leg', 'cell')
-    cellStatusUrl.searchParams.set('taskSid', taskSid)
-    serverConfig.app.addVercelBypassToken(cellStatusUrl)
-
-    const cellScreenUrl = new URL(`${appUrl}/api/taskrouter/cell-screen`)
-    cellScreenUrl.searchParams.set('taskSid', taskSid)
-    cellScreenUrl.searchParams.set('workspaceSid', workspaceSid)
-    cellScreenUrl.searchParams.set('workerSid', workerSid)
-    cellScreenUrl.searchParams.set('reservationSid', reservationSid)
-    serverConfig.app.addVercelBypassToken(cellScreenUrl)
+    const transcriptionSession = serverConfig.twilio.liveTranscriptionEnabled
+      ? reservationSid
+      : ''
+    function callback(path: string, leg?: string) {
+      const url = new URL(`${appUrl}/api/taskrouter/${path}`)
+      if (leg) url.searchParams.set('leg', leg)
+      for (const [key, value] of Object.entries({
+        taskSid,
+        workspaceSid,
+        workerSid,
+        reservationSid,
+        transcriptionSession,
+      }))
+        if (value) url.searchParams.set(key, value)
+      serverConfig.app.addVercelBypassToken(url)
+      return url
+    }
+    const dialCompleteUrl = callback('simultaneous-dial-complete')
+    const clientStatusUrl = callback('client-status', 'browser')
+    const cellStatusUrl = callback('client-status', 'cell')
+    const cellScreenUrl = callback('cell-screen')
 
     const escapeXml = (s: string): string =>
       s
@@ -82,6 +75,7 @@ export async function POST(req: Request) {
             statusCallbackMethod="POST">
       <Identity>${escapeXml(clientIdentity)}</Identity>
       <Parameter name="callerFrom" value="${escapeXml(callerFrom)}"/>
+      ${transcriptionSession ? `<Parameter name="transcriptionSession" value="${escapeXml(transcriptionSession)}"/>` : ''}
     </Client>
     <Number url="${escapeXml(cellScreenUrl.toString())}"
             statusCallback="${escapeXml(cellStatusUrl.toString())}"

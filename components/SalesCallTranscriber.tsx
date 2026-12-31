@@ -1,6 +1,13 @@
 'use client'
 
-import { useRef, useState, useEffect, useMemo, useCallback } from 'react'
+import {
+  useRef,
+  useState,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useCallback,
+} from 'react'
 import dynamic from 'next/dynamic'
 import { Mic, MicOff, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -20,7 +27,7 @@ import {
   useTwilioContext,
   type MicrophoneStatus,
 } from '@/components/providers/TwilioProvider'
-import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+import { useLiveTranscription } from '@/hooks/useLiveTranscription'
 import {
   InventoryExplorerPanel,
   LeadForm,
@@ -229,7 +236,7 @@ const GoogleMapPanel = dynamic(
 )
 
 type TwilioState = ReturnType<typeof useTwilioContext>
-type TranscriptionState = ReturnType<typeof useOpenAITranscription>
+type TranscriptionState = ReturnType<typeof useLiveTranscription>
 
 type MicrophoneIndicatorProps = {
   status: MicrophoneStatus
@@ -340,6 +347,7 @@ function MicrophoneIndicator({
 type CallHeaderProps = {
   userEmail: TwilioState['userEmail']
   status: TwilioState['status']
+  transcriptStatus?: string
   twilioReady: TwilioState['twilioReady']
   incomingCall: TwilioState['incomingCall']
   callActive: TwilioState['callActive']
@@ -468,6 +476,12 @@ function CallHeader(props: CallHeaderProps) {
                 {routedStatus}
               </span>
             </div>
+            <span
+              role="status"
+              className="rounded-full bg-slate-950/35 px-3 py-1 text-xs font-medium empty:hidden"
+            >
+              {props.transcriptStatus}
+            </span>
             <MicrophoneIndicator
               status={microphoneStatus}
               level={microphoneLevel}
@@ -984,17 +998,47 @@ function useCallSessionProtection(
   sessionIssuedAt: number,
   twilio: TwilioState,
   clearAll: (newCall: boolean) => void,
-  transcription: Pick<
-    TranscriptionState,
-    'startTranscription' | 'stopTranscription'
-  >,
+  transcription: TranscriptionState,
 ) {
-  const { currentCall } = useAvailableWorkers()
+  const { currentCall, isLoading, error } = useAvailableWorkers()
   const [hasPendingSubmission, setHasPendingSubmission] = useState(false)
+  const routedId =
+    currentCall?.status === 'answered' &&
+    'transcriptionSession' in currentCall &&
+    typeof currentCall.transcriptionSession === 'string'
+      ? currentCall.transcriptionSession
+      : null
+  const answered =
+    currentCall?.status === 'answered' ? currentCall.callSid : null
+  const resume = useEffectEvent(() => {
+    if (twilio.callActive) return
+    if (answered && !routedId) {
+      if (transcription.sessionId) clearAll(true)
+      return
+    }
+    const sessionId = routedId ?? (!currentCall && transcription.savedSession())
+    if (!sessionId || transcription.sessionId === sessionId) return
+    clearAll(true)
+    void transcription.followSession(sessionId)
+  })
+  useEffect(() => {
+    if (!isLoading && !error) resume()
+  }, [routedId, answered, isLoading, error])
+  const revoke = useEffectEvent(() => clearAll(false))
+  useEffect(() => {
+    if (transcription.revoked || error === 'Unauthorized') revoke()
+  }, [transcription.revoked, error])
   const handleCallAccepted = useCallback(
-    (call: { parameters: { CallSid?: string } }) => {
-      clearAll(true)
-      setHasPendingSubmission(true)
+    (call: Parameters<TranscriptionState['startTranscription']>[0]) => {
+      if (
+        !transcription.sessionId ||
+        call.customParameters?.get('transcriptionSession') !==
+          transcription.sessionId
+      )
+        clearAll(true)
+      setHasPendingSubmission(
+        !call.customParameters?.get('transcriptionSession'),
+      )
       void fetch('/api/auth/extend-for-call', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1006,12 +1050,12 @@ function useCallSessionProtection(
         (error) => console.error('Failed to extend session for call:', error),
       )
     },
-    [clearAll],
+    [clearAll, transcription.sessionId],
   )
   useCallLifecycle(twilio, transcription, sessionIssuedAt, handleCallAccepted)
   const markSubmitted = useCallback(() => setHasPendingSubmission(false), [])
   return {
-    hasPendingSubmission,
+    hasPendingSubmission: hasPendingSubmission || !!transcription.sessionId,
     markSubmitted,
     hasActiveCall: twilio.callActive || !!currentCall,
   }
@@ -1043,6 +1087,8 @@ function useTranscriptExtraction(
     formatted: fullTranscript,
     extractionReady,
     isDraining,
+    sessionId,
+    completedVersion,
     interimTranscript,
   }: TranscriptionState,
   callActive: boolean,
@@ -1051,18 +1097,24 @@ function useTranscriptExtraction(
   const extraction = useBillboardFormExtraction()
   const { cleanup, clearError, extractFields, isExtracting, cancelPending } =
     extraction
-  const hasDoneFinalExtractionRef = useRef<boolean>(false)
+  const finalVersion = useRef<number | null>(null)
+  const version = sessionId ? completedVersion : callActive ? null : 0
 
   useEffect(() => {
-    if (callActive) hasDoneFinalExtractionRef.current = false
     if (isDraining) return cancelPending()
-    if (isExtracting || !extractionReady || hasDoneFinalExtractionRef.current)
-      return
-    if (callActive) extractFields(fullTranscript)
-    else
-      hasDoneFinalExtractionRef.current = extractFields(fullTranscript, 'final')
+    if (isExtracting || !extractionReady) return
+    if (version == null) {
+      if (!sessionId) finalVersion.current = null
+      if (finalVersion.current === null) extractFields(fullTranscript)
+    } else if (
+      version !== finalVersion.current &&
+      extractFields(fullTranscript, 'final')
+    ) {
+      finalVersion.current = version
+    }
   }, [
-    callActive,
+    sessionId,
+    version,
     extractFields,
     fullTranscript,
     extractionReady,
@@ -1081,13 +1133,14 @@ function useTranscriptExtraction(
     if (extractionReady) extractFields(fullTranscript)
   }, [clearError, extractFields, fullTranscript, extractionReady])
   const resetFinalExtraction = useCallback(() => {
-    hasDoneFinalExtractionRef.current = false
+    finalVersion.current = null
   }, [])
   return { ...extraction, fullTranscript, retry, resetFinalExtraction }
 }
 
 function useNutshellSubmission(
   fullTranscript: string,
+  transcriptionSessionId: string | undefined,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
@@ -1130,14 +1183,14 @@ function useNutshellSubmission(
     const payload = buildNutshellPayload(
       formData,
       ballpark,
-      fullTranscript,
+      transcriptionSessionId ? '' : fullTranscript,
       additionalContacts,
     )
     try {
       const response = await fetch('/api/nutshell/create-lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, transcriptionSessionId }),
       })
       const result: NutshellResult = await response.json()
       const stillCurrent = useFormStore.getState().draftEpoch === draft
@@ -1172,6 +1225,7 @@ function useNutshellSubmission(
     getFormData,
     ballpark,
     fullTranscript,
+    transcriptionSessionId,
     additionalContacts,
     clearAll,
     onSuccess,
@@ -1199,6 +1253,8 @@ function useClearTranscriber(
       clearTranscripts()
       resetExtraction()
       resetForm()
+      if (useDashboardStore.getState().activeTab === 'transcript')
+        useDashboardStore.getState().setActiveTab('form')
       if (!newCall) setCallerPhone('')
       setResetTrigger((previous) => previous + 1)
       resetFinalExtraction()
@@ -1275,7 +1331,7 @@ function isTranscriberProcessing(isExtracting: boolean, status: string) {
 
 type TranscriberContentProps = {
   twilio: ReturnType<typeof useTwilioContext>
-  transcription: ReturnType<typeof useOpenAITranscription>
+  transcription: TranscriptionState
   extraction: ReturnType<typeof useTranscriptExtraction>
   nutshell: ReturnType<typeof useNutshellSubmission>
   callerPhone: string
@@ -1308,6 +1364,9 @@ function TranscriberContent({
           <CallHeader
             userEmail={twilio.userEmail}
             status={twilio.status}
+            transcriptStatus={
+              transcription.sessionId ? transcription.status : undefined
+            }
             twilioReady={twilio.twilioReady}
             incomingCall={twilio.incomingCall}
             callActive={twilio.callActive}
@@ -1361,8 +1420,9 @@ export default function SalesCallTranscriber({
   const primary = useFormStore((s) => s.primaryInquiry)
   const [resetTrigger, setResetTrigger] = useState(0)
   const twilio = useTwilioContext()
-  const transcription = useOpenAITranscription({
+  const transcription = useLiveTranscription({
     onStatusChange: twilio.updateStatus,
+    sessionIssuedAt,
   })
   const { callerPhone, setCallerPhone } = useCallerPhone(twilio.incomingCall)
   const extraction = useTranscriptExtraction(
@@ -1385,6 +1445,7 @@ export default function SalesCallTranscriber({
   )
   const nutshell = useNutshellSubmission(
     extraction.fullTranscript,
+    transcription.sessionId,
     clearAll,
     callSession.markSubmitted,
   )

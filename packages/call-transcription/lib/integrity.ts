@@ -147,9 +147,30 @@ function formatSpeech(text: string, speaker?: Speaker) {
   return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
 }
 
-export function createProjection() {
-  const records: RawTurn[] = []
-  const prepared: ReturnType<typeof prepare>[] = []
+export function finalEvidence<
+  T extends { id: string; speaker: Speaker; text: string; timestamp: number },
+>(raw: T[], gaps: CaptureGap[]) {
+  const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
+  const quarantined: Quarantine[] = []
+  const { lines } = filterTurns(records.map(prepare), quarantined)
+  const turns = raw.flatMap((turn, index) =>
+    lines[index] ? [{ ...turn, text: lines[index] }] : [],
+  )
+  const formatted = turns
+    .map((turn) => formatSpeech(turn.text, turn.speaker))
+    .join('\n')
+  const source = evidence(records, quarantined, formatted)
+  return {
+    ...source,
+    turns,
+    formatted,
+    captureGaps: [...gaps, ...source.captureGaps],
+  }
+}
+
+export function createProjection(ordered: RawTurn[] = []) {
+  const records = ordered.map((turn) => Object.freeze(turn))
+  const prepared = records.map(prepare)
   const visible = new Map<RawTurn, TranscriptItem>()
   const prefixes = [sha256.create().update(encoder.encode('['))]
   let lecture: RawRecord | undefined

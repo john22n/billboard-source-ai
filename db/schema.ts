@@ -14,6 +14,7 @@ import {
   numeric,
   index,
   varchar,
+  primaryKey,
   vector,
   unique,
   uniqueIndex,
@@ -73,6 +74,105 @@ export const user = pgTable(
 )
 
 export type User = InferSelectModel<typeof user>
+
+export const callTranscriptionSessions = pgTable(
+  'call_transcription_sessions',
+  {
+    sessionId: text('session_id').primaryKey(),
+    accountSid: text('account_sid').notNull(),
+    parentCallSid: text('parent_call_sid').notNull().unique(),
+    legSid: text('leg_sid').notNull().unique(),
+    taskSid: text('task_sid').notNull(),
+    workerSid: text('worker_sid').notNull(),
+    ownerId: varchar('owner_id', { length: 21 })
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    inboundSpeaker: text('inbound_speaker').notNull(),
+    transcriptionSid: text('transcription_sid').unique(),
+    startFailed: boolean('start_failed').notNull().default(false),
+    disconnectedAt: timestamp('disconnected_at', { withTimezone: true }),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+    recoveryAttempts: integer('recovery_attempts').notNull().default(0),
+    finalizationClaim: uuid('finalization_claim'),
+    completedVersion: integer('completed_version'),
+    nutshellLeadId: integer('nutshell_lead_id')
+      .unique()
+      .references(() => nutshellLeads.nutshellLeadId),
+    encryptedSubmission: text('encrypted_submission'),
+    deliveryState: text('delivery_state'),
+    deliveryVersion: integer('delivery_version'),
+    deliveryAttempts: integer('delivery_attempts').notNull().default(0),
+    deliveryResult: jsonb('delivery_result').$type<NoteDelivery>(),
+    deliveryUpdatedAt: timestamp('delivery_updated_at', { withTimezone: true }),
+    revision: integer('revision').notNull().default(1),
+    encryptedProvider: text('encrypted_provider'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).default(
+      sql`now() + interval '7 days'`,
+    ),
+  },
+  (table) => [
+    index('call_transcription_expiry').on(table.expiresAt),
+    index('call_transcription_due').on(table.nextAttemptAt),
+    index('call_transcription_delivery').on(
+      table.deliveryState,
+      table.deliveryUpdatedAt,
+    ),
+    check(
+      'call_transcription_delivery_state',
+      sql`${table.deliveryState} IN ('creating','pending','attempting','verified','unresolved')`,
+    ),
+    check(
+      'call_transcription_speaker',
+      sql`${table.inboundSpeaker} IN ('agent','caller')`,
+    ),
+  ],
+)
+
+export const callTranscriptionVersions = pgTable(
+  'call_transcription_versions',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => callTranscriptionSessions.sessionId, {
+        onDelete: 'cascade',
+      }),
+    version: integer('version').notNull(),
+    finalizedAt: timestamp('finalized_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    encryptedEvidence: text('encrypted_evidence').notNull(),
+    captureGaps: jsonb('capture_gaps').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.version] })],
+)
+
+export const callTranscriptionEvents = pgTable(
+  'call_transcription_events',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => callTranscriptionSessions.sessionId, {
+        onDelete: 'cascade',
+      }),
+    accountSid: text('account_sid').notNull(),
+    transcriptionSid: text('transcription_sid').notNull(),
+    sequenceId: integer('sequence_id').notNull(),
+    kind: text('kind').notNull(),
+    occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+    speechAt: timestamp('speech_at', { withTimezone: true }),
+    track: text('track'),
+    encryptedText: text('encrypted_text'),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.accountSid, table.transcriptionSid, table.sequenceId],
+    }),
+    index('call_transcription_session_events').on(table.sessionId),
+  ],
+)
 
 export const passkey = pgTable('Passkey', {
   id: varchar('id', { length: 36 }).primaryKey().notNull(),
