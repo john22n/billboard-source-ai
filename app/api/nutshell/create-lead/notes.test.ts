@@ -18,11 +18,14 @@ import { createAttachmentCapture } from '@/lib/lead-attachment-capture'
 import { processEmailCapture } from '@/lib/lead-email-capture'
 import { upsertNutshellLead } from '@/lib/dal'
 import { signMarketReceipt } from '@/lib/market-receipt'
+import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 import {
   finalizeTwilioTranscriptions,
+  readTwilioSnapshot,
   recordTwilioEvent,
 } from '@/packages/call-transcription/server'
 
+const sentences = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []))
 vi.mock('server-only', () => ({}))
 vi.mock('twilio', () => ({
   default: () => ({
@@ -41,7 +44,7 @@ vi.mock('twilio', () => ({
               ],
             },
           }),
-          sentences: { list: async () => [] },
+          sentences: { list: sentences },
         }),
       },
     },
@@ -340,14 +343,18 @@ test('saves the original intake and unpriced target without copying private evid
 
 const draft = { targetCity: 'Denver', state: 'CO', marketInquiries: [denver] }
 
-async function disconnectedCall(id: string, complete = false) {
+async function disconnectedCall(
+  id: string,
+  complete = false,
+  dialogue?: string[],
+) {
   await pool.query(
     `INSERT INTO call_transcription_sessions
     (session_id, account_sid, parent_call_sid, leg_sid, task_sid, worker_sid, owner_id, inbound_speaker, transcription_sid, disconnected_at, next_attempt_at, recovery_attempts)
     VALUES ($1,'ACtest','parent'||$1,'leg'||$1,'task'||$1,'WKrep','rep','agent','GT'||$1,now(),now(),5)`,
     [id],
   )
-  const lines = [
+  const lines = dialogue ?? [
     'Welcome to Billboard Source.',
     id === 'WRtwo' ? 'Next caller in Boston.' : 'Denver please.',
     'For how long?',
@@ -356,28 +363,31 @@ async function disconnectedCall(id: string, complete = false) {
     'Actually $7,500.',
     'I will send the revised proposal.',
   ]
-  if (complete) lines.push('')
-  for (const [index, text] of ['', ...lines].entries()) {
-    const kind = index === 0 ? 'started' : text ? 'content' : 'stopped'
-    const form = new FormData()
-    for (const [key, value] of Object.entries({
-      AccountSid: 'ACtest',
-      CallSid: `leg${id}`,
-      TranscriptionSid: `GT${id}`,
-      SequenceId: String(index + 1),
-      Timestamp: new Date(1800000000000 + index * 1000).toISOString(),
-      TranscriptionEvent: `transcription-${kind}`,
-      Final: 'true',
-      Track: !text
-        ? 'both_tracks'
-        : [1, 3, 7].includes(index)
-          ? 'inbound_track'
-          : 'outbound_track',
-      TranscriptionData: JSON.stringify({ transcript: text }),
-    }))
-      form.set(key, value)
-    expect(await recordTwilioEvent(id, form)).toBe(true)
-  }
+  const events = ['', ...lines, ...(complete ? [''] : [])].entries().toArray()
+  if (dialogue) events.push(...events.splice(-2, 1))
+  for (const [index, text] of events) await sendEvent(id, index, text)
+}
+
+async function sendEvent(id: string, index: number, text: string) {
+  const kind = index === 0 ? 'started' : text ? 'content' : 'stopped'
+  const form = new FormData()
+  for (const [key, value] of Object.entries({
+    AccountSid: 'ACtest',
+    CallSid: `leg${id}`,
+    TranscriptionSid: `GT${id}`,
+    SequenceId: String(index + 1),
+    Timestamp: new Date(1800000000000 + index * 1000).toISOString(),
+    TranscriptionEvent: `transcription-${kind}`,
+    Final: 'true',
+    Track: !text
+      ? 'both_tracks'
+      : [1, 3, 7].includes(index)
+        ? 'inbound_track'
+        : 'outbound_track',
+    TranscriptionData: JSON.stringify({ transcript: text }),
+  }))
+    form.set(key, value)
+  expect(await recordTwilioEvent(id, form)).toBe(true)
 }
 
 test('rejects another rep’s session and unknown sessions before CRM access', async () => {
@@ -414,6 +424,64 @@ async function liveSubmission() {
   await finalizeTwilioTranscriptions()
   return submitTranscript('', { transcriptionSessionId: 'WRone', ...draft })
 }
+
+test.each([false, true])(
+  'the dashboard and one verified note agree on late speech (interrupted: %s)',
+  async (interrupted) => {
+    const crm = transcriptFixture()
+    const first = 'J-A-Y, L.E.D. billboards, $5,000,'
+    const last = '$5,000. Actually $7,500.'
+    const fragments: [number, string, number, number][] = [
+      [1, 'Welcome.', 0, 1],
+      [2, first, 1, 2],
+      [2, last, 2, 3],
+    ]
+    if (interrupted) fragments.push([1, 'Yes.', 1.5, 2.1])
+    sentences.mockResolvedValueOnce(
+      fragments.map(
+        ([mediaChannel, transcript, start, end], sentenceIndex) => ({
+          sid: `GX${sentenceIndex}`,
+          sentenceIndex,
+          mediaChannel,
+          transcript,
+          startTime: String(start),
+          endTime: String(end),
+        }),
+      ),
+    )
+    await disconnectedCall('WRone', true, [
+      'Welcome.',
+      `${first} ${last}`,
+      ...(interrupted ? ['Yes.'] : []),
+    ])
+    await submitTranscript('', { transcriptionSessionId: 'WRone', ...draft })
+    await finalizeTwilioTranscriptions()
+    const snapshot = await readTwilioSnapshot('WRone', 'rep')
+    const dashboard = createLiveCallTranscription()
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(snapshot))
+    try {
+      await dashboard.start({ provider: 'twilio', sessionId: 'WRone' })
+      await vi.waitFor(() =>
+        expect(dashboard.getSnapshot().completedVersion).toBe(1),
+      )
+      const expected = `Sales Rep: Welcome.\nCaller: ${first}${interrupted ? '\nSales Rep: Yes.\nCaller: ' : ' '}${last}`
+      expect(dashboard.getSnapshot().formatted).toBe(expected)
+      await runDelivery()
+      await redeliver()
+      expect(crm.noteTargets).toEqual([42])
+      expect(
+        crm.text
+          .replaceAll('\r\n', '\n')
+          .split('--- CALL TRANSCRIPT ---\n\n')[1],
+      ).toBe(dashboard.getSnapshot().formatted)
+      expect(await deliveryStatus()).toMatchObject({
+        delivery_state: 'verified',
+      })
+    } finally {
+      dashboard.cancel()
+    }
+  },
+)
 
 async function deliveryStatus() {
   const { rows } = await pool.query(
@@ -616,6 +684,8 @@ test.each([true, false])(
     await runDelivery()
     expect(crm.noteTargets).toEqual([42])
     expect(crm.text).toBe(`Goals: Reach commuters
+
+[Speaker order is approximate]
 
 --- CALL TRANSCRIPT ---
 

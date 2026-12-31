@@ -52,6 +52,7 @@ it('resumes from the last revision and replaces dialogue without promoting parti
       formatted: 'Sales Rep: Confirmed.',
       interimText: '',
       completedVersion: 2,
+      status: 'Transcript complete · Speaker order is approximate',
       orderingUncertain: true,
       captureGaps: [],
       sessionId,

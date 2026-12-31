@@ -418,6 +418,43 @@ it('does not let anonymous requests advance the queue', async () => {
   ).toBe(401)
 })
 
+it('joins only touching intervals in one utterance without crossing gaps, overlaps or independent finals', async () => {
+  const { send, hangup, read } = await call('WRboundaries')
+  const fragments: [string, number, number][] = [
+    ['Near', 0, 1],
+    ['Denver,', 1, 2],
+    ['not', 2, 3],
+    ['Boulder.', 4, 5],
+    ['Yes.', 4.5, 6],
+    ['Yes.', 6, 7],
+  ]
+  provider.list.mockResolvedValue(
+    fragments.map(([transcript, from, to], sentenceIndex) => ({
+      transcript,
+      sentenceIndex,
+      mediaChannel: 2,
+      startTime: String(from),
+      endTime: String(to),
+      sid: `GX${sentenceIndex}`,
+    })),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Near Denver, not Boulder. Yes.')
+  await send(3, 'content', 'outbound_track', 'Yes.')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    {
+      text: 'Near Denver, not',
+      timing: { startMs: +start, endMs: +start + 3000 },
+    },
+    { text: 'Boulder.' },
+    { text: 'Yes.' },
+    { text: 'Yes.' },
+  ])
+})
+
 it('does not duplicate a split sentence when a later final is available only in the stream', async () => {
   const { send, hangup, read } = await call('WRsplit')
   provider.list.mockResolvedValue(
