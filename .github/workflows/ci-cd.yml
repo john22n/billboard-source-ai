@@ -51,95 +51,9 @@ jobs:
       - run: pnpm test:db:tracking
       - run: pnpm test:db:attachments
 
-  rollback-dev:
-    name: Remove empty transcription tables from staging once
-    needs: [quality, e2e, security, migration-test]
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/staging' &&
-      github.repository == 'john22n/billboard-source-ai'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: dev
-    concurrency:
-      group: cloud-sql-billboard-dev-migrations
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        if: &rollback-push >-
-          github.event.before == 'b00d18243ab21f1f475f7c3ff49aab446324087f' &&
-          vars.DEV_MIGRATIONS_ENABLED == 'true'
-        with:
-          persist-credentials: false
-      - name: Authenticate as the existing dev schema owner
-        if: *rollback-push
-        uses: google-github-actions/auth@v3
-        with:
-          project_id: cs-poc-l0o7at4xalxqxcyxekiay2j
-          workload_identity_provider: projects/789243463553/locations/global/workloadIdentityPools/github-billboard-dev/providers/github-actions
-          service_account: amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com
-      - name: Require the reviewed OpenAI release and empty dev tables
-        if: *rollback-push
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/staging" --jq .object.sha)" = "$GITHUB_SHA"
-          tree=$(git ls-tree -r HEAD | grep -v -F $'\t.github/workflows/ci-cd.yml' | sha256sum)
-          test "${tree%% *}" = bc144c9e93288da6c1e9ec6b233d35253fac839631ee227c2376adfd44eded88
-          bash scripts/with-dev-sql-proxy.sh psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 \
-            -U amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam -d billboard_dev <<'SQL'
-          BEGIN;
-          SET LOCAL lock_timeout = '2s';
-          SET LOCAL statement_timeout = '15s';
-          SET LOCAL idle_in_transaction_session_timeout = '30s';
-          SET LOCAL search_path = pg_catalog;
-          SET LOCAL row_security = off;
-          DO $guard$
-          DECLARE
-            backup_completed CONSTANT timestamptz := '2027-01-01 00:47:50.224+00';
-            removed integer;
-          BEGIN
-            IF current_database() <> 'billboard_dev' OR current_user <> 'amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam' OR session_user <> current_user THEN
-              RAISE EXCEPTION 'Wrong staging database or identity';
-            END IF;
-            IF NOT pg_try_advisory_xact_lock(181818,15432) THEN RAISE EXCEPTION 'Migration in progress'; END IF;
-            LOCK TABLE drizzle.__drizzle_migrations IN ACCESS EXCLUSIVE MODE NOWAIT;
-            IF (SELECT count(*) FROM drizzle.__drizzle_migrations) = 34
-              AND to_regclass('public.call_transcription_sessions') IS NULL
-              AND to_regclass('public.call_transcription_events') IS NULL
-              AND to_regclass('public.call_transcription_versions') IS NULL THEN
-              RAISE NOTICE 'Already removed; normal migration verification must still pass';
-              RETURN;
-            END IF;
-            IF now() < backup_completed OR now() >= backup_completed + interval '24 hours' THEN
-              RAISE EXCEPTION 'Backup 1798764429567 outside approved window';
-            END IF;
-            IF (SELECT count(*) <> 38 OR count(hash) <> 38 OR count(created_at) <> 38 OR
-                encode(sha256(convert_to(string_agg(hash || ':' || created_at || chr(10), '' ORDER BY id), 'UTF8')), 'hex')
-                  IS DISTINCT FROM 'ecf4b1b5d46aa835f5ee86e052a948997c3b58ec93bfde7661b18dd86b5d4041'
-                FROM drizzle.__drizzle_migrations) THEN
-              RAISE EXCEPTION 'Unexpected migration history';
-            END IF;
-            LOCK TABLE public.call_transcription_sessions, public.call_transcription_events, public.call_transcription_versions IN ACCESS EXCLUSIVE MODE NOWAIT;
-            IF EXISTS (SELECT FROM public.call_transcription_sessions) OR EXISTS (SELECT FROM public.call_transcription_events) OR EXISTS (SELECT FROM public.call_transcription_versions) THEN
-              RAISE EXCEPTION 'Transcript data exists';
-            END IF;
-            RAISE NOTICE 'Verified zero sessions, events and versions under lock';
-            DROP TABLE public.call_transcription_events, public.call_transcription_versions, public.call_transcription_sessions RESTRICT;
-            DELETE FROM drizzle.__drizzle_migrations WHERE created_at IN (1798651669399,1798653168860,1798656219839,1798658396420);
-            GET DIAGNOSTICS removed = ROW_COUNT;
-            IF removed <> 4 OR (SELECT count(*) FROM drizzle.__drizzle_migrations) <> 34 THEN RAISE EXCEPTION 'Unexpected journal count'; END IF;
-          END $guard$;
-          COMMIT;
-          SQL
-
   verify-dev:
     name: Verify Cloud SQL dev identity (read-only)
-    needs: rollback-dev
+    needs: [quality, e2e, security, migration-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -165,8 +79,6 @@ jobs:
           service_account: amp-billboard-db@cs-poc-l0o7at4xalxqxcyxekiay2j.iam.gserviceaccount.com
       - name: Verify identity and migration history without writes
         shell: bash
-        env:
-          VERIFY_ROLLBACK: ${{ github.event.before == 'b00d18243ab21f1f475f7c3ff49aab446324087f' }}
         run: |
           bash scripts/with-dev-sql-proxy.sh node --input-type=module <<'JS'
           import assert from 'node:assert/strict'
@@ -201,16 +113,6 @@ jobs:
             for (const [index, entry] of applied.entries()) {
               assert.equal(entry.hash, migrations[index]?.hash, 'Migration hash mismatch')
               assert.equal(Number(entry.created_at), migrations[index]?.folderMillis, 'Migration timestamp mismatch')
-            }
-            if (process.env.VERIFY_ROLLBACK === 'true') {
-              const { rows: [rollback] } = await client.query(`
-                SELECT to_regclass('public.call_transcription_sessions') IS NULL
-                  AND to_regclass('public.call_transcription_events') IS NULL
-                  AND to_regclass('public.call_transcription_versions') IS NULL AS removed
-              `)
-              assert.equal(rollback.removed, true, 'Transcription tables still present')
-              assert.equal(applied.length, 34, 'Expected migration history through 0033')
-              console.log('Verified all three transcription tables absent after rollback')
             }
             await client.query('ROLLBACK')
             console.log(`Dev read-only verification passed: vector ${extensions[0].extversion}; ${applied.length} applied migrations; ${migrations.length - applied.length} pending (not applied).`)
