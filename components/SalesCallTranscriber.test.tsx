@@ -327,7 +327,8 @@ it('extracts each successful live transcript once, then runs the final pass', as
   vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const original = mocks.transcripts
-  const root = createRoot(document.createElement('div'))
+  const container = document.createElement('div')
+  const root = createRoot(container)
   const render = () =>
     act(async () =>
       root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
@@ -358,9 +359,12 @@ it('extracts each successful live transcript once, then runs the final pass', as
       transcript:
         'Caller: We need a digital billboard.\nCaller: Near the airport in Denver.',
     })
+    const status = container.querySelector('[aria-label="Call status"]')
+    expect(status?.textContent).toBe('Updating lead')
     finish()
     await render()
     tick()
+    expect(status?.textContent).toBe('Lead updated')
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     mocks.transcripts = [
       ...mocks.transcripts,
