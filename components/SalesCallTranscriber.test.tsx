@@ -6,6 +6,8 @@ import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
+  availability: 'available',
+  incomingCall: null as { parameters: { From: string } } | null,
   submit: vi.fn(),
   failExtraction: vi.fn(),
   finishExtraction: vi.fn(),
@@ -26,12 +28,15 @@ const mocks = vi.hoisted(() => ({
   ],
 }))
 vi.mock('next/dynamic', () => ({ default: () => () => null }))
+vi.mock('@/hooks/useWorkerStatus', () => ({
+  useWorkerStatus: () => ({ status: mocks.availability }),
+}))
 vi.mock('@/components/providers/TwilioProvider', () => ({
   useTwilioContext: () => ({
     status: 'Ready',
     callActive: mocks.callActive,
     twilioReady: true,
-    incomingCall: null,
+    incomingCall: mocks.incomingCall,
     onCallAccepted: mocks.start,
     onCallDisconnected: mocks.stop,
     microphoneStatus: 'connected',
@@ -143,6 +148,46 @@ import { useMockupStore } from '@/stores/mockupStore'
 import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
 import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
+import { useAutoLogout } from '@/hooks/useAutoLogout'
+
+it('shows worker availability with and without a formatted caller number', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const render = () =>
+    act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+  mocks.callActive = false
+  try {
+    mocks.availability = 'unavailable'
+    await render()
+    expect(container.textContent).toContain('Phone')
+    expect(
+      container
+        .querySelector('[aria-label="Away"]')
+        ?.classList.contains('bg-yellow-500'),
+    ).toBe(true)
+    mocks.incomingCall = { parameters: { From: '+12145550148' } }
+    mocks.availability = 'available'
+    await render()
+    expect(container.textContent).toContain('(214) 555-0148')
+    expect(
+      container
+        .querySelector('[aria-label="Available"]')
+        ?.classList.contains('bg-green-500'),
+    ).toBe(true)
+    mocks.incomingCall = { parameters: { From: '+442079460123' } }
+    await render()
+    expect(container.textContent).toContain('+442079460123')
+  } finally {
+    await act(async () => root.unmount())
+    mocks.callActive = true
+    mocks.availability = 'available'
+    mocks.incomingCall = null
+    vi.unstubAllGlobals()
+  }
+})
 
 it('prices a two-speaker call live and includes the late caller budget in the Nutshell draft', async () => {
   const real = await vi.importActual<
@@ -161,8 +206,10 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
       await vi.advanceTimersByTimeAsync(ms)
     })
   const channels: ((event: unknown) => void)[] = []
+  let dropRep!: () => void
   const call = createLiveCallTranscription({
-    connect: async ({ receive }) => {
+    connect: async ({ receive, speaker, disconnected }) => {
+      if (speaker === 'agent') dropRep = disconnected
       channels.push(receive)
       return () => undefined
     },
@@ -222,6 +269,7 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     await advance(300)
     expect(container.textContent).toContain('$2,500 - $9,500')
     complete(1, 'question', 'What is your monthly budget?')
+    act(dropRep)
     act(() =>
       channels[0]({
         type: 'conversation.item.input_audio_transcription.delta',
@@ -232,29 +280,82 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     mocks.callActive = false
     act(() => call.stop())
     await render()
-    await advance(851)
+    await advance(3500)
     expect(mocks.submit).toHaveBeenCalledTimes(1)
+    const button = (label: string) => {
+      const match = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === label,
+      )
+      if (!match) throw new Error(`Missing button: ${label}`)
+      return match
+    }
+    const submit = button('Nutshell')
+    await act(async () => submit.click())
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
+    expect(submit.disabled).toBe(true)
     complete(0, 'budget', budget)
     await advance(500)
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
     expect(mocks.submit).toHaveBeenCalledTimes(2)
     expect(mocks.submit).toHaveBeenLastCalledWith({
       transcript: expect.stringContaining(budget),
     })
+    await act(async () => {
+      mocks.failExtraction()
+    })
+    await advance(500)
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
+    expect(mocks.submit).toHaveBeenCalledTimes(3)
     act(() => {
       mocks.finishExtraction({ ...market, notes: budget })
     })
     await advance(2500)
-    expect(mocks.submit).toHaveBeenCalledTimes(2)
-    const submit = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent === 'Nutshell',
-    )!
-    await act(async () => submit.click())
+    expect(mocks.submit).toHaveBeenCalledTimes(3)
+    expect(
+      fetcher.mock.calls.filter(([url]) => url === '/api/nutshell/create-lead'),
+    ).toHaveLength(1)
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
       notes: budget,
-      transcript: expect.stringContaining(budget),
+      measuredLines: [true, true, true, true],
+      affectedSpeakers: ['Sales Rep'],
+      transcript: `Sales Rep: Which city are you interested in?\nCaller: I need a digital billboard in Dallas, Texas for three months.\nSales Rep: What is your monthly budget?\nCaller: ${budget}`,
       marketInquiries: [{ receipt: 'dallas' }],
     })
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        leadId: 42,
+        noteDelivery: { state: 'rejected' },
+      }),
+    )
+    await act(async () => submit.click())
+    expect(container.textContent).not.toMatch(/Copy note|Retry note|Check note/)
+    expect(vi.mocked(useAutoLogout).mock.lastCall?.[1]).toBe(false)
+    expect(call.getSnapshot().formatted).toBe('')
+    act(() =>
+      call.appendTurn({
+        id: 'filtered',
+        speaker: 'caller',
+        timestamp: Date.now(),
+        rawText: '###',
+      }),
+    )
+    await render()
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        leadId: 43,
+        noteDelivery: { state: 'unknown' },
+      }),
+    )
+    await act(async () => button('Nutshell').click())
+    expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
+      transcript: '',
+      allQuarantined: true,
+    })
+    expect(container.textContent).not.toMatch(/Copy note|Retry note|Check note/)
+    expect(fetcher.mock.calls.map(([url]) => url)).not.toContain(
+      '/api/nutshell/recover-note',
+    )
   } finally {
     await act(async () => root.unmount())
     container.remove()
@@ -270,7 +371,8 @@ it('extracts each successful live transcript once, then runs the final pass', as
   vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const original = mocks.transcripts
-  const root = createRoot(document.createElement('div'))
+  const container = document.createElement('div')
+  const root = createRoot(container)
   const render = () =>
     act(async () =>
       root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
@@ -301,9 +403,12 @@ it('extracts each successful live transcript once, then runs the final pass', as
       transcript:
         'Caller: We need a digital billboard.\nCaller: Near the airport in Denver.',
     })
+    const status = container.querySelector('[aria-label="Call status"]')
+    expect(status?.textContent).toBe('Updating lead')
     finish()
     await render()
     tick()
+    expect(status?.textContent).toBe('Lead updated')
     expect(mocks.submit).toHaveBeenCalledTimes(1)
     mocks.transcripts = [
       ...mocks.transcripts,

@@ -1,31 +1,52 @@
 import type { TranscriptItem } from '@/types/sales-call'
 import { liveSession, type Speaker } from './config'
-import { createProjection, type CaptureGap, type RawTurn } from './integrity'
+import {
+  createProjection,
+  speakerNames,
+  type CaptureGap,
+  type RawTurn,
+} from './integrity'
 import { connectRealtime, monitorEnergy } from './browser-transport'
+import { bufferAudio } from './browser-audio'
 import { trackTurns } from './browser-turns'
 
 type Sources = Partial<Record<Speaker, MediaStream | null | undefined>>
 type Options = {
+  buffer?: typeof bufferAudio
   connect?: typeof connectRealtime
   monitor?: typeof monitorEnergy
 }
 
+function liveTrack(stream: Sources[Speaker]) {
+  return stream?.getAudioTracks().find((track) => track.readyState !== 'ended')
+}
+
 export function createLiveCallTranscription({
+  buffer = bufferAudio,
   connect = connectRealtime,
   monitor = monitorEnergy,
 }: Options = {}) {
   const listeners = new Set<() => void>()
-  const channels = new Map<
-    AbortController,
-    { capture: AbortSignal; drain: () => void }
-  >()
+  const connected = new Set<Speaker>()
+  const senders = new Map<Speaker, Promise<void>>()
+  const channels = new Map<AbortController, { drain: () => void }>()
   const partials = new Map<string, RawTurn>()
   const gaps: CaptureGap[] = []
   let projection = createProjection()
   let finalized = projection.initial
   let generation = 0
+  let connectionId = 0
+  let sources: Sources | undefined
+  const retries = new Set<ReturnType<typeof setTimeout>>()
   let status = ''
   let isDraining = false
+
+  function connectionStatus() {
+    if (!sources || !connected.size) return status
+    return connected.size === Object.keys(sources).length
+      ? 'Transcribing call...'
+      : 'Connecting transcription...'
+  }
 
   function snapshot() {
     const visible: TranscriptItem[] = []
@@ -41,8 +62,20 @@ export function createLiveCallTranscription({
     Object.freeze(visible)
     return Object.freeze({
       ...finalized,
-      status,
+      status: connectionStatus(),
+      isCapturing: !!sources,
       isDraining,
+      affectedSpeakers: Object.freeze(
+        (['agent', 'caller'] as const)
+          .filter((speaker) =>
+            gaps.some(
+              (gap) =>
+                gap.speaker === speaker &&
+                gap.reason !== 'telemetry-unavailable',
+            ),
+          )
+          .map((speaker) => speakerNames[speaker]),
+      ),
       partials: visible,
       interimText: interim?.text ?? '',
       interimSpeaker: interim?.speaker ?? null,
@@ -65,73 +98,117 @@ export function createLiveCallTranscription({
     publish()
   }
   function clear() {
-    for (const [channel, { capture }] of channels) {
-      if (capture.aborted) channel.abort()
-    }
+    cancel()
     gaps.length = 0
     projection = createProjection()
     finalized = projection.initial
     partials.clear()
     publish()
   }
-  function stop() {
+  function stopRecovery() {
     generation++
+    sources = undefined
+    retries.forEach(clearTimeout)
+    retries.clear()
+  }
+  function stop() {
+    stopRecovery()
+    isDraining = channels.size > 0
     channels.forEach(({ drain }) => drain())
     isDraining = channels.size > 0
     status = ''
     publish()
   }
   function cancel() {
-    generation++
+    stopRecovery()
     for (const channel of channels.keys()) channel.abort()
+    senders.clear()
     partials.clear()
     status = ''
     publish()
   }
 
-  async function open(speaker: Speaker, stream: Sources[Speaker]) {
-    const track = stream
-      ?.getAudioTracks()
-      .find((track) => track.readyState !== 'ended')
-    if (!stream || !track) return gap(speaker, 'track-unavailable')
+  async function open(
+    speaker: Speaker,
+    { attempt = 0, backoff = 0, direct = false } = {},
+  ) {
+    const channelGeneration = generation
+    const stream = sources?.[speaker]
+    function retry(delay: number, connectionBackoff = 0) {
+      if (channelGeneration !== generation || !sources || !(speaker in sources))
+        return
+      const timer = setTimeout(() => {
+        retries.delete(timer)
+        void open(speaker, {
+          attempt: attempt + 1,
+          backoff: connectionBackoff,
+          direct,
+        })
+      }, delay)
+      retries.add(timer)
+    }
+    const track = liveTrack(stream)
+    if (!stream || !track) {
+      retry(250)
+      return gap(speaker, 'track-unavailable')
+    }
     const channel = new AbortController()
     const capture = new AbortController()
-    const channelGeneration = generation
+    const input = new AbortController()
+    input.signal.addEventListener('abort', () => {
+      connected.delete(speaker)
+    })
+    const sessionId = ++connectionId
     const { signal } = channel
-    const session = { capture: capture.signal, drain: () => channel.abort() }
-    channels.set(channel, session)
+    channels.set(channel, { drain })
     signal.addEventListener(
       'abort',
       () => {
         channels.delete(channel)
+        input.abort()
         capture.abort()
       },
       { once: true },
     )
     function disconnected() {
       if (signal.aborted) return
+      if (!input.signal.aborted) retry(0, Math.min(30000, 1000 * 2 ** attempt))
+      gap(speaker, 'channel-failed')
       channel.abort()
       if (channelGeneration === generation && !channels.size)
         status = 'Could not start transcription'
+      publish()
+    }
+    function replaceTrack() {
+      if (input.signal.aborted) return
+      drain()
       gap(speaker, 'channel-failed')
+      retry(0)
     }
-    const timeout = setTimeout(disconnected, 30000)
-    signal.addEventListener('abort', () => clearTimeout(timeout), {
-      once: true,
-    })
-    track.addEventListener?.('ended', () => session.drain(), {
-      signal,
-    })
-    let sample: ReturnType<typeof monitor>
-    try {
-      sample = monitor(stream, capture.signal)
-    } catch {
-      sample = () => undefined
-      gap(speaker, 'telemetry-unavailable')
+    track.addEventListener?.('ended', replaceTrack, { signal: input.signal })
+    let failedTurns = 0
+    function whileCapturing(callback: () => void, interval: number) {
+      const timer = setInterval(callback, interval)
+      input.signal.addEventListener('abort', () => clearInterval(timer), {
+        once: true,
+      })
     }
+    whileCapturing(() => {
+      if (failedTurns >= 3 || turns.stalled()) return replaceTrack()
+      const current = liveTrack(sources?.[speaker])
+      if (track.readyState === 'ended' || current?.id !== track.id)
+        replaceTrack()
+    }, 250)
+    let timestamp: number | undefined
+    let rms = 0
+    let sample: ReturnType<typeof monitor> = () => rms
     const turns = trackTurns({
-      sample,
-      gap: (reason) => gap(speaker, reason),
+      sample: () => sample(),
+      playbackTime: () => timestamp ?? Date.now(),
+      gap: (reason) => {
+        if (reason === 'transcription-failed') failedTurns++
+        gap(speaker, reason)
+      },
       commit: (eventId) => {
         try {
           send({ type: 'input_audio_buffer.commit', event_id: eventId })
@@ -140,7 +217,11 @@ export function createLiveCallTranscription({
         }
       },
       update({ id: item, window, rawText, state }) {
-        const id = `${channelGeneration}:${speaker}:${item}`
+        const id = `${sessionId}:${speaker}:${item}`
+        if (state === 'final' && rawText.trim()) {
+          failedTurns = 0
+          attempt = 0
+        }
         partials.delete(id)
         if (state !== 'partial')
           return appendTurn({
@@ -165,52 +246,136 @@ export function createLiveCallTranscription({
       },
       { once: true },
     )
-    function drain() {
+    function flush() {
       if (capture.signal.aborted) return
       capture.abort()
       turns.flush()
       if (signal.aborted || !turns.pending()) return channel.abort()
-      const deadline = setTimeout(() => channel.abort(), 2000)
+    }
+    function drain() {
+      if (input.signal.aborted) return
+      input.abort()
+      const deadline = setTimeout(() => {
+        if (!capture.signal.aborted) gap(speaker, 'turn-interrupted')
+        channel.abort()
+      }, 20000)
       signal.addEventListener('abort', () => clearTimeout(deadline), {
         once: true,
       })
+      audio.stop()
     }
+    let ready = false
+    function prepareAudio(source: MediaStream, original: MediaStreamTrack) {
+      try {
+        const buffered = direct
+          ? undefined
+          : buffer({
+              track: original,
+              signal: capture.signal,
+              drained: flush,
+              overflow: () => gap(speaker, 'turn-interrupted'),
+              failed() {
+                if (capture.signal.aborted) return
+                direct = true
+                disconnected()
+              },
+              level(block) {
+                rms = block.rms
+                timestamp = block.playedThrough
+                turns.tick(block.capturedFrom - block.playedThrough)
+              },
+            })
+        if (buffered) return buffered
+      } catch {
+        gap(speaker, 'channel-failed')
+      }
+      direct = true
+      try {
+        sample = monitor(source, capture.signal)
+      } catch {
+        sample = () => undefined
+        gap(speaker, 'telemetry-unavailable')
+      }
+      whileCapturing(() => {
+        if (ready) turns.tick()
+        else if (turns.setupSpeech()) gap(speaker, 'turn-interrupted')
+      }, 40)
+      return {
+        stream: source,
+        track: original,
+        stop: () => (ready ? flush() : disconnected()),
+        play: () => undefined,
+      }
+    }
+    const audio = prepareAudio(stream, track)
     let send: Awaited<ReturnType<typeof connect>>
-    try {
-      send = await connect({
-        speaker,
-        stream,
-        track,
-        signal,
-        captureSignal: capture.signal,
-        disconnected,
-        receive: (event) => {
-          if (signal.aborted) return
-          turns.receive(event)
-          if (capture.signal.aborted && !turns.pending()) channel.abort()
-        },
-      })
+    async function negotiate(wait: number) {
+      if (wait && !input.signal.aborted)
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resume, wait)
+          function resume() {
+            clearTimeout(timer)
+            input.signal.removeEventListener('abort', resume)
+            resolve()
+          }
+          input.signal.addEventListener('abort', resume)
+        })
       if (signal.aborted) return
-      clearTimeout(timeout)
-      send({ type: 'session.update', session: liveSession(speaker) })
-      session.drain = drain
-      const timer = setInterval(turns.tick, 40)
-      capture.signal.addEventListener('abort', () => clearInterval(timer), {
+      const peer = new AbortController()
+      const transport = AbortSignal.any([signal, peer.signal])
+      const timeout = setTimeout(lost, 30000)
+      transport.addEventListener('abort', () => clearTimeout(timeout), {
         once: true,
       })
-      status = 'Transcribing call...'
-      publish()
-    } catch {
-      disconnected()
+      function lost() {
+        if (transport.aborted) return
+        peer.abort()
+        if (direct || ready || input.signal.aborted) return disconnected()
+        void negotiate(Math.min(30000, 1000 * 2 ** attempt++))
+      }
+      try {
+        const transmit = await connect({
+          speaker,
+          stream: audio.stream,
+          track: audio.track,
+          signal: transport,
+          captureSignal: AbortSignal.any([capture.signal, peer.signal]),
+          disconnected: lost,
+          receive: (event) => {
+            if (transport.aborted) return
+            turns.receive(event)
+            if (capture.signal.aborted && !turns.pending()) channel.abort()
+          },
+        })
+        if (transport.aborted) return
+        send = transmit
+        send({ type: 'session.update', session: liveSession(speaker) })
+        ready = true
+        await audio.play()
+        transport.throwIfAborted()
+        clearTimeout(timeout)
+        if (!input.signal.aborted) connected.add(speaker)
+        publish()
+      } catch {
+        lost()
+      }
     }
+    const previous = senders.get(speaker)
+    const released = new Promise<void>((resolve) => {
+      capture.signal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    senders.set(speaker, previous ? previous.then(() => released) : released)
+    if (previous) await previous
+    await negotiate(backoff)
   }
 
-  async function start({ caller, agent: salesRep }: Sources) {
-    cancel()
-    status = 'Connecting transcription...'
+  async function start(streams: Sources) {
     clear()
+    sources = streams
+    status = 'Connecting transcription...'
+    publish()
     const current = generation
-    await Promise.all([open('caller', caller), open('agent', salesRep)])
+    await Promise.all([open('caller'), open('agent')])
     if (current === generation && !channels.size) {
       status = 'Could not start transcription'
       publish()

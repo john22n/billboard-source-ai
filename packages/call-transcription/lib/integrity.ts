@@ -22,7 +22,10 @@ export type CaptureGap = {
     | 'turn-interrupted'
     | 'all-quarantined'
 }
-type RawRecord = Omit<RawTurn, 'speaker'> & { speaker?: Speaker }
+type RawRecord = Omit<RawTurn, 'speaker'> & {
+  speaker?: Speaker
+  measured?: boolean
+}
 type Quarantine = RawRecord & { reason: Reason; fragment: string }
 
 function freezeItems<T extends object>(items: T[]) {
@@ -84,6 +87,7 @@ function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
       bareBrand.test(speech[position + offset]?.text ?? '')
     if (
       record.peakRms === undefined &&
+      !record.measured &&
       previousClause &&
       !previousClause.endsWith('?') &&
       !nameRequest.test(previousClause) &&
@@ -142,9 +146,11 @@ function filterTurns(
   }
 }
 
+export const speakerNames = { agent: 'Sales Rep', caller: 'Caller' } as const
+
 function formatSpeech(text: string, speaker?: Speaker) {
   if (!speaker) return text
-  return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
+  return `${speakerNames[speaker]}: ${text}`
 }
 
 export function createProjection() {
@@ -172,9 +178,11 @@ export function createProjection() {
     const filtered = filterTurns(prepared, quarantined)
     lecture = filtered.lecture
     const turns: TranscriptItem[] = []
+    const measuredLines: boolean[] = []
     filtered.lines.forEach((text, index) => {
       if (!text) return
       const record = records[index]
+      measuredLines.push(record.peakRms !== undefined)
       let turn = visible.get(record)
       if (turn?.text !== text) {
         const { id, timestamp, speaker } = record
@@ -188,6 +196,7 @@ export function createProjection() {
       .join('\n')
     return {
       turns: freezeItems(turns),
+      measuredLines: Object.freeze(measuredLines),
       formatted,
       extractionReady: formatted.length > 50,
       ...evidence([...records], quarantined, formatted, bytesToHex(digest)),
@@ -214,8 +223,17 @@ export function createProjection() {
   }
 }
 
-function cleanLines(raw: string, quarantined: Quarantine[]) {
-  const lines = raw.split(/\r?\n/).map((line, index): RawRecord => {
+function cleanLines(
+  raw: string,
+  quarantined: Quarantine[],
+  measuredLines?: readonly boolean[],
+) {
+  const rows = raw.split(/\r?\n/)
+  const aligned =
+    Array.isArray(measuredLines) &&
+    measuredLines.length === rows.length &&
+    measuredLines.every((value) => typeof value === 'boolean')
+  const lines = rows.map((line, index): RawRecord => {
     const label = line.match(/^\s*(Sales Rep|Caller):\s*/i)
     const speaker = label
       ? label[1].toLowerCase() === 'caller'
@@ -226,6 +244,7 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
       id: String(index),
       timestamp: 0,
       speaker,
+      measured: aligned && !!speaker && measuredLines[index],
       rawText: line.slice(label?.[0].length ?? 0),
     }
   })
@@ -237,8 +256,11 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
     .join('\n')
 }
 
-export function sanitizeCallTranscript(raw: string) {
-  return cleanLines(raw, [])
+export function sanitizeCallTranscript(
+  raw: string,
+  measuredLines?: readonly boolean[],
+) {
+  return cleanLines(raw, [], measuredLines)
 }
 
 export function recordedEvidence(rawText: string) {

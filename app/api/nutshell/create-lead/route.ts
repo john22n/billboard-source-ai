@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import { sanitizeCallTranscript } from '@/packages/call-transcription/server'
+import {
+  sanitizeCallTranscript,
+  speakerNames,
+} from '@/packages/call-transcription/server'
 import { nutshellRequest } from '@/lib/nutshell'
-import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
+import {
+  deliverInitialLeadNote,
+  noteDeliveryResponse,
+} from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
 import {
   imageReceiptData,
@@ -74,6 +80,9 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
+  measuredLines?: boolean[]
+  allQuarantined?: boolean
+  affectedSpeakers?: (typeof speakerNames)[keyof typeof speakerNames][]
 }
 
 function validationError(data: NutshellLeadRequest) {
@@ -385,7 +394,7 @@ function buildCustomFields(data: NutshellLeadRequest) {
   return fields
 }
 
-function buildNote(data: NutshellLeadRequest) {
+function buildNoteDetails(data: NutshellLeadRequest) {
   const parts: string[] = []
   if (data.accomplishDetails) parts.push(`Goals: ${data.accomplishDetails}`)
   if (data.targetAudience) parts.push(`Target Audience: ${data.targetAudience}`)
@@ -395,8 +404,26 @@ function buildNote(data: NutshellLeadRequest) {
     parts.push(`Years in Business: ${data.yearsInBusiness}`)
   if (data.website) parts.push('Has Website: Yes')
   if (data.sendOver?.length) parts.push(`Sending: ${data.sendOver.join(', ')}`)
+  return parts
+}
+
+function buildNote(data: NutshellLeadRequest, hadTranscript: boolean) {
+  const parts = buildNoteDetails(data)
+  const affected = Object.values(speakerNames).filter(
+    (label) =>
+      Array.isArray(data.affectedSpeakers) &&
+      data.affectedSpeakers.includes(label),
+  )
+  if (affected.length)
+    parts.push(
+      `[Incomplete transcript: ${affected.join(' and ')} audio may be missing.]`,
+    )
   if (data.transcript?.trim())
     parts.push('', '--- CALL TRANSCRIPT ---', '', data.transcript.trim())
+  else if (data.allQuarantined === true || hadTranscript)
+    parts.push(
+      '[Incomplete transcript: No usable dialogue remained after filtering.]',
+    )
   return parts
 }
 
@@ -530,11 +557,7 @@ async function createLeadAndPersist(options: {
     accountId,
     imageAttachmentFailed,
     imageAttachmentReceipt,
-    noteDelivery,
-    noteRecovery:
-      noteDelivery && noteDelivery.state !== 'verified' && recoverable
-        ? { leadId, text: noteText }
-        : undefined,
+    ...noteDeliveryResponse(leadId, noteText, noteDelivery, recoverable),
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
       : 'Lead created successfully in Nutshell',
@@ -588,7 +611,11 @@ export async function POST(req: NextRequest) {
     if (invalid) return invalid
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
-    data.transcript = sanitizeCallTranscript(data.transcript ?? '')
+    const originalTranscript = data.transcript ?? ''
+    data.transcript = sanitizeCallTranscript(
+      originalTranscript,
+      data.measuredLines,
+    )
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
@@ -631,7 +658,7 @@ export async function POST(req: NextRequest) {
     const tags = buildTags(data)
     const pipeline = await resolvePipeline(credentials)
     const customFields = buildCustomFields(data)
-    const noteParts = buildNote(data)
+    const noteParts = buildNote(data, !!originalTranscript.trim())
     const sourceId = await resolveSource(credentials)
     const { lead, description } = buildLeadPayload({
       data,

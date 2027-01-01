@@ -1,8 +1,15 @@
 'use client'
 
-import { useRef, useState, useEffect, useMemo, useCallback } from 'react'
+import {
+  useRef,
+  useState,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useCallback,
+} from 'react'
 import dynamic from 'next/dynamic'
-import { Mic, MicOff, type LucideIcon } from 'lucide-react'
+import { Mic, MicOff, X, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -39,6 +46,8 @@ import { useMockupStore } from '@/stores/mockupStore'
 import { ArtMockupWizard } from '@/components/mockup/ArtMockupWizard'
 import { useDashboardStore } from '@/stores/dashboardStore'
 import { useAvailableWorkers } from '@/hooks/useAvailableWorkers'
+import { useWorkerStatus } from '@/hooks/useWorkerStatus'
+import { STATUS_CONFIG } from '@/components/WorkerStatusToggle'
 
 type NutshellFormData = ReturnType<
   ReturnType<typeof useFormStore.getState>['getFormData']
@@ -135,84 +144,6 @@ function handleNutshellResponse(
   showErrorToast(result.error || 'Failed to create lead')
 }
 
-type StatusIndicatorsProps = {
-  isExtracting: boolean
-  isLoadingBillboard: boolean
-  billboardContext: string
-  extractionError: string | null | undefined
-  canRetry: boolean
-  overallConfidence: number
-  onRetry: () => void
-  onClearError: () => void
-}
-
-function StatusIndicators({
-  isExtracting,
-  isLoadingBillboard,
-  billboardContext,
-  extractionError,
-  canRetry,
-  overallConfidence,
-  onRetry,
-  onClearError,
-}: StatusIndicatorsProps) {
-  return (
-    <div className="flex flex-wrap gap-1 sm:gap-1.5">
-      {isExtracting && (
-        <div className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-blue-500/30 backdrop-blur-sm border border-blue-300/30 rounded text-[10px] sm:text-xs">
-          <span className="text-white font-medium">🤖 Extracting...</span>
-        </div>
-      )}
-      {isLoadingBillboard && (
-        <div className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-purple-500/30 backdrop-blur-sm border border-purple-300/30 rounded text-[10px] sm:text-xs">
-          <span className="text-white font-medium">📊 Loading pricing...</span>
-        </div>
-      )}
-      {billboardContext && !isLoadingBillboard && (
-        <div className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-green-500/30 backdrop-blur-sm border border-green-300/30 rounded text-[10px] sm:text-xs">
-          <span className="text-white font-medium">✓ Pricing loaded</span>
-        </div>
-      )}
-      {extractionError && (
-        <div className="flex-1 min-w-full px-1.5 sm:px-2 py-1 sm:py-1.5 bg-red-500/30 backdrop-blur-sm border border-red-300/30 rounded">
-          <div className="flex items-center justify-between gap-1.5 sm:gap-2">
-            <p className="text-white text-[10px] sm:text-xs font-medium truncate">
-              {extractionError}
-            </p>
-            <div className="flex gap-1 sm:gap-1.5 flex-shrink-0">
-              {canRetry && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={onRetry}
-                  className="h-5 sm:h-6 text-[10px] sm:text-xs px-1.5 sm:px-2"
-                >
-                  Retry
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={onClearError}
-                className="h-5 sm:h-6 text-[10px] sm:text-xs px-1.5 sm:px-2 text-white hover:bg-white/20"
-              >
-                ✕
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-      {overallConfidence > 0 && !isExtracting && !extractionError && (
-        <div className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-green-500/30 backdrop-blur-sm border border-green-300/30 rounded text-[10px] sm:text-xs">
-          <span className="text-white font-medium">
-            ✓ Confidence: {overallConfidence}%
-          </span>
-        </div>
-      )}
-    </div>
-  )
-}
-
 const GoogleMapPanel = dynamic(
   () =>
     import('@/components/sales-call/GoogleMapPanel').then(
@@ -244,7 +175,6 @@ const MICROPHONE_STATUS_STYLES: Record<
     label: string
     className: string
     icon: LucideIcon
-    iconClassName: string
     meterClassName: string
   }
 > = {
@@ -252,42 +182,36 @@ const MICROPHONE_STATUS_STYLES: Record<
     label: 'Mic standby',
     className: 'bg-white/10 border-white/20',
     icon: Mic,
-    iconClassName: '',
     meterClassName: 'hidden',
   },
   checking: {
     label: 'Checking mic…',
     className: 'bg-amber-500/30 border-amber-200/40',
     icon: Mic,
-    iconClassName: 'animate-pulse motion-reduce:animate-none',
     meterClassName: 'hidden',
   },
   connected: {
     label: 'Mic connected',
     className: 'bg-green-500/30 border-green-200/40',
     icon: Mic,
-    iconClassName: '',
     meterClassName: 'flex',
   },
   muted: {
     label: 'Mic muted',
     className: 'bg-amber-500/30 border-amber-200/40',
     icon: MicOff,
-    iconClassName: '',
     meterClassName: 'hidden',
   },
   warning: {
     label: 'Check mic audio',
     className: 'bg-amber-500/30 border-amber-200/40',
     icon: Mic,
-    iconClassName: '',
     meterClassName: 'flex',
   },
   disconnected: {
     label: 'Mic disconnected',
     className: 'bg-red-500/40 border-red-200/50',
     icon: MicOff,
-    iconClassName: '',
     meterClassName: 'hidden',
   },
 }
@@ -311,16 +235,13 @@ function MicrophoneIndicator({
       aria-live="polite"
       aria-label={description}
       title={description}
-      className={`h-7 sm:h-8 max-w-full px-2 sm:px-2.5 rounded-full backdrop-blur-sm border flex items-center gap-1.5 text-[10px] sm:text-xs font-medium ${config.className}`}
+      className={`flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2 text-xs font-medium ${config.className}`}
     >
-      <MicrophoneIcon
-        aria-hidden="true"
-        className={`size-3.5 shrink-0 ${config.iconClassName}`}
-      />
-      <span className="whitespace-nowrap">{config.label}</span>
+      <MicrophoneIcon aria-hidden="true" className="size-3.5 shrink-0" />
+      <span className="hidden whitespace-nowrap lg:inline">{config.label}</span>
       <span
         aria-hidden="true"
-        className={`${config.meterClassName} h-3 items-end gap-0.5 border-l border-white/30 pl-1.5`}
+        className={`${config.meterClassName} h-3 items-end gap-0.5 border-l border-white/30 pl-1.5 max-lg:hidden`}
       >
         {[1, 2, 3, 4].map((bar) => (
           <span
@@ -330,209 +251,165 @@ function MicrophoneIndicator({
           />
         ))}
       </span>
-      <span className="empty:hidden inline-block max-w-[90px] sm:max-w-[150px] truncate border-l border-white/30 pl-1.5 opacity-80">
-        {sourceLabel}
-      </span>
     </div>
   )
 }
 
-type CallHeaderProps = {
-  userEmail: TwilioState['userEmail']
-  status: TwilioState['status']
-  twilioReady: TwilioState['twilioReady']
-  incomingCall: TwilioState['incomingCall']
-  callActive: TwilioState['callActive']
-  microphoneStatus: TwilioState['microphoneStatus']
-  microphoneLevel: TwilioState['microphoneLevel']
-  microphoneLabel: TwilioState['microphoneLabel']
-  microphoneMessage: TwilioState['microphoneMessage']
-  callerPhone: string
-  isProcessing: boolean
-  onClearAll: () => void
-  onHangupCall: TwilioState['hangupCall']
-  onAcceptCall: TwilioState['acceptCall']
-  onRejectCall: TwilioState['rejectCall']
-  isExtracting: boolean
-  isLoadingBillboard: boolean
-  billboardContext: string
-  extractionError: string | null | undefined
-  canRetry: boolean
-  overallConfidence: number
-  onRetryExtraction: () => void
-  onClearError: () => void
+type CallHeaderProps = Pick<
+  TranscriberContentProps,
+  'twilio' | 'callerPhone' | 'extraction' | 'nutshell' | 'transcription'
+>
+
+function useLeadActivity({
+  transcription,
+  extraction,
+  nutshell,
+  twilio,
+}: CallHeaderProps) {
+  const loadingPricing = useFormStore(
+    (store) => store.primaryInquiry.status === 'pending',
+  )
+  if (transcription.isDraining) return 'Finishing notes'
+  if (transcription.status === 'Could not start transcription')
+    return transcription.status
+  if (extraction.isExtracting || loadingPricing) return 'Updating lead'
+  if (nutshell.isSubmittingNutshell) return 'Submitting lead'
+  if (nutshell.nutshellStatus === 'success') return 'Lead created'
+  if (!twilio.twilioReady) return twilio.status
+  if (extraction.extractionCount) return 'Lead updated'
+  return twilio.status
 }
 
-function IncomingCallNotice({
-  incomingCall,
-  onAcceptCall,
-  onRejectCall,
-}: Pick<CallHeaderProps, 'incomingCall' | 'onAcceptCall' | 'onRejectCall'>) {
-  if (!incomingCall) return null
-
-  return (
-    <div className="bg-green-500/30 border border-white/30 rounded px-2 sm:px-3 py-1.5 sm:py-2 animate-pulse">
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-1.5 sm:gap-2">
-        <p className="text-white text-xs sm:text-sm font-semibold">
-          📞 Incoming:{' '}
-          {incomingCall.customParameters?.get('callerFrom') ||
-            incomingCall.parameters.From}
-        </p>
-        <div className="flex gap-1.5 sm:gap-2">
-          <Button
-            onClick={onAcceptCall}
-            size="sm"
-            className="bg-green-600 hover:bg-green-700 h-6 sm:h-7 text-xs px-2 sm:px-3"
-          >
-            Accept
-          </Button>
-          <Button
-            onClick={onRejectCall}
-            size="sm"
-            variant="destructive"
-            className="h-6 sm:h-7 text-xs px-2 sm:px-3"
-          >
-            Reject
-          </Button>
-        </div>
-      </div>
-    </div>
-  )
+function useCallStatus(props: CallHeaderProps) {
+  const { twilio, extraction } = props
+  const { currentCall } = useAvailableWorkers()
+  const leadActivity = useLeadActivity(props)
+  const { incomingCall, callActive } = twilio
+  const routedCall = !callActive && currentCall
+  const ringing =
+    incomingCall || (routedCall && routedCall.status === 'ringing')
+  const error = !ringing && !extraction.isExtracting && extraction.error
+  let activity = leadActivity
+  if (routedCall) activity = 'On call'
+  if (error) activity = 'Extraction failed'
+  if (ringing) activity = 'Incoming call'
+  return { activity, error, currentCall }
 }
 
 function CallHeader(props: CallHeaderProps) {
-  const { currentCall } = useAvailableWorkers()
-  const {
-    userEmail,
-    status,
-    twilioReady,
-    incomingCall,
-    callActive,
-    microphoneStatus,
-    microphoneLevel,
-    microphoneLabel,
-    microphoneMessage,
-    callerPhone,
-    isProcessing,
-    onClearAll,
-    onHangupCall,
-    onAcceptCall,
-    onRejectCall,
-    isExtracting,
-    isLoadingBillboard,
-    billboardContext,
-    extractionError,
-    canRetry,
-    overallConfidence,
-    onRetryExtraction,
-    onClearError,
-  } = props
-  const routedCall = !incomingCall && !callActive && currentCall
-  const routedStatus = routedCall
-    ? routedCall.status === 'ringing'
-      ? 'Incoming call'
-      : 'On call'
-    : status
+  const { twilio, callerPhone, extraction, nutshell } = props
+  const { incomingCall, callActive, status } = twilio
+  const { activity, error, currentCall } = useCallStatus(props)
+  const availability = STATUS_CONFIG[useWorkerStatus().status]
+  const displayPhone = callerPhone.replace(
+    /^(?:\+?1)?(\d{3})(\d{3})(\d{4})$/,
+    '($1) $2-$3',
+  )
 
   return (
-    <CardHeader className="bg-gradient-to-r from-blue-600 via-indigo-600 to-primary text-white py-2 sm:py-3 px-3 sm:px-4 flex-shrink-0">
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-          <div className="min-w-0">
-            <CardTitle className="text-lg sm:text-xl font-bold tracking-tight truncate">
-              GPP3
-              {userEmail && (
-                <span className="text-[10px] sm:text-xs font-normal ml-2 opacity-75 hidden sm:inline">
-                  ({userEmail})
-                </span>
-              )}
-            </CardTitle>
-          </div>
-          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-            <div
-              className={`px-2 sm:px-3 py-1 sm:py-1.5 rounded-full bg-white/10 backdrop-blur-sm border border-white/20 flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-xs ${isProcessing ? 'animate-pulse' : ''}`}
-            >
-              {twilioReady && !callActive && !currentCall && (
-                <span
-                  className={`inline-block w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full flex-shrink-0 ${status === 'Ready to receive calls' ? 'bg-green-600 animate-pulse' : 'bg-red-600'}`}
-                ></span>
-              )}
-              {(callActive || currentCall?.status === 'answered') && (
-                <span className="inline-block w-1.5 h-1.5 sm:w-2 sm:h-2 bg-red-400 rounded-full animate-pulse flex-shrink-0"></span>
-              )}
-              <span
-                role="status"
-                aria-live="polite"
-                className="font-medium truncate max-w-[100px] sm:max-w-none"
-              >
-                {routedStatus}
-              </span>
-            </div>
-            <MicrophoneIndicator
-              status={microphoneStatus}
-              level={microphoneLevel}
-              label={microphoneLabel}
-              message={microphoneMessage}
-            />
-            <div className="flex flex-1 sm:flex-initial gap-1 sm:gap-2">
-              {callActive && (
-                <Button
-                  onClick={onHangupCall}
-                  size="sm"
-                  className="flex-1 sm:flex-initial bg-red-500 hover:bg-red-600 text-white font-semibold shadow-lg hover:shadow-xl transition-all duration-200 h-7 sm:h-8 text-[10px] sm:text-xs px-2 sm:px-3"
-                >
-                  Hang Up
-                </Button>
-              )}
-              <Button
-                onClick={onClearAll}
-                size="sm"
-                variant="secondary"
-                className="flex-1 sm:flex-initial bg-white/20 hover:bg-white/30 text-white border border-white/30 font-semibold backdrop-blur-sm h-7 sm:h-8 text-[10px] sm:text-xs px-2 sm:px-3"
-                disabled={callActive || !!currentCall}
-              >
-                Clear
-              </Button>
-            </div>
-          </div>
+    <CardHeader className="h-24 shrink-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[52px_44px] items-center gap-y-0 bg-[#153974] px-2 text-white sm:px-4 md:h-[62px] md:grid-cols-[auto_minmax(0,1fr)_auto] md:grid-rows-1 md:gap-x-5">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-4">
+        <CardTitle
+          title={twilio.userEmail}
+          className="hidden text-lg font-bold tracking-tight min-[375px]:block md:text-xl"
+        >
+          GPP3
+        </CardTitle>
+        <div
+          className="flex min-w-0 items-center gap-2 text-xs font-semibold tabular-nums md:w-36 md:text-sm"
+          title={status}
+        >
+          <span
+            role="img"
+            aria-label={availability.label}
+            title={availability.label}
+            className={`size-2 shrink-0 rounded-full ${availability.dot}`}
+          />
+          <span className="truncate" title={displayPhone}>
+            {displayPhone || 'Phone'}
+          </span>
         </div>
-        <IncomingCallNotice
-          incomingCall={incomingCall}
-          onAcceptCall={onAcceptCall}
-          onRejectCall={onRejectCall}
-        />
-        {callerPhone && !incomingCall && (
-          <div className="px-2 py-1 bg-blue-500/30 backdrop-blur-sm border border-blue-300/30 rounded text-[10px] sm:text-xs w-fit">
-            <span className="text-white font-medium">
-              📱 Caller: {callerPhone}
-            </span>
-          </div>
+      </div>
+      <div className="col-span-full row-start-2 flex h-full min-w-0 items-center gap-2 border-t border-white/25 md:col-span-1 md:col-start-2 md:row-start-1 md:h-8 md:border-t-0 md:border-l md:pl-5">
+        <span
+          role="status"
+          aria-label="Call status"
+          title={error || status}
+          className={`truncate text-sm font-medium ${error ? 'text-amber-200' : ''}`}
+        >
+          {activity}
+        </span>
+        {error && extraction.canRetry && (
+          <Button size="sm" variant="secondary" onClick={extraction.retry}>
+            Retry
+          </Button>
         )}
-        <StatusIndicators
-          isExtracting={isExtracting}
-          isLoadingBillboard={isLoadingBillboard}
-          billboardContext={billboardContext}
-          extractionError={extractionError}
-          canRetry={canRetry}
-          overallConfidence={overallConfidence}
-          onRetry={onRetryExtraction}
-          onClearError={onClearError}
+        {error && (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Dismiss extraction error"
+            onClick={extraction.clearError}
+          >
+            <X />
+          </Button>
+        )}
+      </div>
+      <div className="col-start-2 row-start-1 flex items-center gap-1 sm:gap-2 md:col-start-3">
+        <MicrophoneIndicator
+          status={twilio.microphoneStatus}
+          level={twilio.microphoneLevel}
+          label={twilio.microphoneLabel}
+          message={twilio.microphoneMessage}
         />
+        {incomingCall ? (
+          <>
+            <Button
+              onClick={twilio.acceptCall}
+              size="sm"
+              className="bg-emerald-700 px-2 text-xs text-white hover:bg-emerald-800"
+            >
+              Accept
+            </Button>
+            <Button
+              onClick={twilio.rejectCall}
+              size="sm"
+              variant="destructive"
+              className="px-2 text-xs"
+            >
+              Reject
+            </Button>
+          </>
+        ) : callActive ? (
+          <Button
+            onClick={twilio.hangupCall}
+            size="sm"
+            variant="destructive"
+            className="text-xs"
+          >
+            Hang Up
+          </Button>
+        ) : (
+          <Button
+            onClick={nutshell.clearAllWithValidation}
+            size="sm"
+            variant="outline"
+            className="border-white/40 bg-white/10 text-xs text-white hover:bg-white/20 hover:text-white"
+            disabled={!!currentCall}
+          >
+            Clear
+          </Button>
+        )}
       </div>
     </CardHeader>
   )
 }
 
-type TabbedBodyProps = {
+type TabbedBodyProps = LeadActionsProps & {
   resetTrigger: number
   callerPhone: string
   validationErrors: string[]
   transcripts: TranscriptionState['transcripts']
-  onNutshellSubmit: () => Promise<void>
-  isSubmittingNutshell: boolean
-  nutshellStatus: 'idle' | 'success' | 'error'
-  nutshellMessage: string
-  onClearAll: () => void
   currentMarketLocation: MarketLocation
   scrollRef: React.RefObject<HTMLDivElement | null>
   partialTranscripts: TranscriptionState['partialTranscripts']
@@ -540,7 +417,7 @@ type TabbedBodyProps = {
 }
 
 type LeadActionsProps = {
-  onNutshellSubmit: () => Promise<void>
+  onNutshellSubmit: () => void
   isSubmittingNutshell: boolean
   nutshellStatus: 'idle' | 'success' | 'error'
   nutshellMessage: string
@@ -1078,22 +955,48 @@ function useTranscriptExtraction(
 
   const retry = useCallback(() => {
     clearError()
-    if (extractionReady) extractFields(fullTranscript)
-  }, [clearError, extractFields, fullTranscript, extractionReady])
+    if (extractionReady && !isDraining)
+      extractFields(fullTranscript, callActive ? 'live' : 'retry')
+  }, [
+    clearError,
+    extractFields,
+    fullTranscript,
+    extractionReady,
+    isDraining,
+    callActive,
+  ])
   const resetFinalExtraction = useCallback(() => {
     hasDoneFinalExtractionRef.current = false
   }, [])
-  return { ...extraction, fullTranscript, retry, resetFinalExtraction }
+  return { ...extraction, retry, resetFinalExtraction }
 }
 
 function useNutshellSubmission(
-  fullTranscript: string,
+  {
+    formatted,
+    measuredLines,
+    affectedSpeakers,
+    captureGaps,
+    isCapturing,
+    isDraining,
+    extractionReady,
+  }: TranscriptionState,
+  { finalStatus, retry }: ReturnType<typeof useTranscriptExtraction>,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
-  const getFormData = useFormStore((s) => s.getFormData)
-  const ballpark = useFormStore((s) => s.ballpark)
-  const additionalContacts = useFormStore((s) => s.additionalContacts)
+  const draftEpoch = useFormStore((s) => s.draftEpoch)
+  const [queuedDraft, setQueuedDraft] = useState<number | null>(null)
+  const waitingForFields = extractionReady && finalStatus !== 'settled'
+  useEffect(() => {
+    if (
+      queuedDraft === draftEpoch &&
+      finalStatus === 'retry' &&
+      !isCapturing &&
+      !isDraining
+    )
+      retry()
+  }, [queuedDraft, draftEpoch, finalStatus, isCapturing, isDraining, retry])
   const [isSubmittingNutshell, setIsSubmittingNutshell] = useState(false)
   const [nutshellStatus, setNutshellStatus] = useState<
     'idle' | 'success' | 'error'
@@ -1118,29 +1021,51 @@ function useNutshellSubmission(
     }, 10000)
     return () => clearTimeout(timer)
   }, [nutshellStatus])
-  const submit = useCallback(async () => {
+  const submit = useCallback(() => {
+    if (isSubmittingNutshell) return
     dismissToasts()
+    if (isCapturing) {
+      showErrorToast(
+        'Wait for the call and transcription to finish before submitting to Nutshell.',
+      )
+      return
+    }
     setIsSubmittingNutshell(true)
     setNutshellStatus('idle')
     setNutshellMessage('')
     setValidationErrors([])
+    setQueuedDraft(draftEpoch)
+  }, [draftEpoch, isCapturing, isSubmittingNutshell])
+  const send = useEffectEvent(async (draft: number) => {
+    setQueuedDraft(null)
+    const { getFormData, ballpark, additionalContacts, draftEpoch } =
+      useFormStore.getState()
+    if (draft !== draftEpoch || isCapturing) {
+      setIsSubmittingNutshell(false)
+      return
+    }
     const formData = getFormData()
-    const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
-    const payload = buildNutshellPayload(
-      formData,
-      ballpark,
-      fullTranscript,
-      additionalContacts,
-    )
+    const nutshellLeadRequest = {
+      ...buildNutshellPayload(
+        formData,
+        ballpark,
+        formatted,
+        additionalContacts,
+      ),
+      measuredLines,
+      affectedSpeakers,
+      allQuarantined: captureGaps?.some(
+        (gap) => gap.reason === 'all-quarantined',
+      ),
+    }
     try {
       const response = await fetch('/api/nutshell/create-lead', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(nutshellLeadRequest),
       })
       const result: NutshellResult = await response.json()
-      const stillCurrent = useFormStore.getState().draftEpoch === draft
       if (response.ok && useMockupStore.getState().epoch === mockupEpoch) {
         useMockupStore
           .getState()
@@ -1149,7 +1074,7 @@ function useNutshellSubmission(
             formData.entityName,
             !!result.imageAttachmentFailed,
             result.imageAttachmentReceipt,
-            payload.mockupImage,
+            nutshellLeadRequest.mockupImage,
           )
       }
       handleNutshellResponse(response, result, {
@@ -1157,10 +1082,11 @@ function useNutshellSubmission(
         updateSubmissionMessage: setNutshellMessage,
         setValidationErrors,
         clearAll: () => {
-          if (stillCurrent) clearAll()
+          if (useFormStore.getState().draftEpoch !== draft) return
+          clearAll()
+          onSuccess()
         },
       })
-      if (response.ok && stillCurrent) onSuccess()
     } catch {
       setNutshellStatus('error')
       setNutshellMessage('Connection failed')
@@ -1168,14 +1094,24 @@ function useNutshellSubmission(
     } finally {
       setIsSubmittingNutshell(false)
     }
-  }, [
-    getFormData,
-    ballpark,
-    fullTranscript,
-    additionalContacts,
-    clearAll,
-    onSuccess,
-  ])
+  })
+  useEffect(() => {
+    if (queuedDraft === null) return
+    if (queuedDraft === draftEpoch && !isCapturing) {
+      if (isDraining) return
+      if (waitingForFields) {
+        const timer = setTimeout(() => void send(queuedDraft), 20000)
+        return () => clearTimeout(timer)
+      }
+    }
+    let cancelled = false
+    queueMicrotask(() => {
+      if (!cancelled) void send(queuedDraft)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [queuedDraft, draftEpoch, isCapturing, isDraining, waitingForFields])
   return {
     isSubmittingNutshell,
     nutshellStatus,
@@ -1266,22 +1202,12 @@ function useMarketLocation() {
   )
 }
 
-function isTranscriberProcessing(isExtracting: boolean, status: string) {
-  if (isExtracting) return true
-  return ['Fetching', 'Connecting', 'Starting', 'Initializing'].some((text) =>
-    status.includes(text),
-  )
-}
-
 type TranscriberContentProps = {
   twilio: ReturnType<typeof useTwilioContext>
   transcription: ReturnType<typeof useOpenAITranscription>
   extraction: ReturnType<typeof useTranscriptExtraction>
   nutshell: ReturnType<typeof useNutshellSubmission>
   callerPhone: string
-  isProcessing: boolean
-  isLoadingBillboard: boolean
-  billboardContext: string
   resetTrigger: number
   currentMarketLocation: ReturnType<typeof useMarketLocation>
   scrollRef: React.RefObject<HTMLDivElement | null>
@@ -1293,9 +1219,6 @@ function TranscriberContent({
   extraction,
   nutshell,
   callerPhone,
-  isProcessing,
-  isLoadingBillboard,
-  billboardContext,
   resetTrigger,
   currentMarketLocation,
   scrollRef,
@@ -1306,29 +1229,11 @@ function TranscriberContent({
       <div className="max-w-[1800px] w-full h-full flex flex-col px-2 sm:px-0">
         <Card className="shadow-lg border-0 flex flex-col gap-0 h-full overflow-hidden">
           <CallHeader
-            userEmail={twilio.userEmail}
-            status={twilio.status}
-            twilioReady={twilio.twilioReady}
-            incomingCall={twilio.incomingCall}
-            callActive={twilio.callActive}
-            microphoneStatus={twilio.microphoneStatus}
-            microphoneLevel={twilio.microphoneLevel}
-            microphoneLabel={twilio.microphoneLabel}
-            microphoneMessage={twilio.microphoneMessage}
+            twilio={twilio}
+            transcription={transcription}
+            extraction={extraction}
+            nutshell={nutshell}
             callerPhone={callerPhone}
-            isProcessing={isProcessing}
-            onClearAll={nutshell.clearAllWithValidation}
-            onHangupCall={twilio.hangupCall}
-            onAcceptCall={twilio.acceptCall}
-            onRejectCall={twilio.rejectCall}
-            isExtracting={extraction.isExtracting}
-            isLoadingBillboard={isLoadingBillboard}
-            billboardContext={billboardContext}
-            extractionError={extraction.error}
-            canRetry={extraction.canRetry}
-            overallConfidence={extraction.overallConfidence}
-            onRetryExtraction={extraction.retry}
-            onClearError={extraction.clearError}
           />
           <TabbedBody
             resetTrigger={resetTrigger}
@@ -1358,7 +1263,6 @@ export default function SalesCallTranscriber({
 }) {
   useMockupSession()
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const primary = useFormStore((s) => s.primaryInquiry)
   const [resetTrigger, setResetTrigger] = useState(0)
   const twilio = useTwilioContext()
   const transcription = useOpenAITranscription({
@@ -1384,7 +1288,8 @@ export default function SalesCallTranscriber({
     transcription,
   )
   const nutshell = useNutshellSubmission(
-    extraction.fullTranscript,
+    transcription,
+    extraction,
     clearAll,
     callSession.markSubmitted,
   )
@@ -1393,10 +1298,6 @@ export default function SalesCallTranscriber({
     callSession.hasActiveCall ||
       callSession.hasPendingSubmission ||
       nutshell.isSubmittingNutshell,
-  )
-  const isProcessing = isTranscriberProcessing(
-    extraction.isExtracting,
-    twilio.status,
   )
   const currentMarketLocation = useMarketLocation()
 
@@ -1407,9 +1308,6 @@ export default function SalesCallTranscriber({
       extraction={extraction}
       nutshell={nutshell}
       callerPhone={callerPhone}
-      isProcessing={isProcessing}
-      isLoadingBillboard={primary.status === 'pending'}
-      billboardContext={primary.context ?? ''}
       resetTrigger={resetTrigger}
       currentMarketLocation={currentMarketLocation}
       scrollRef={scrollRef}

@@ -26,12 +26,16 @@ export function trackAudioWindows(
   sample: () => number | undefined,
   commit: (eventId: string) => void,
   unavailable: () => void,
+  playbackTime: () => number,
 ) {
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
+  const awaitingResponseSince = new WeakMap<AudioWindow, number>()
+  const speechWindows = new WeakSet<AudioWindow>()
   const isSpeech = createSpeechDetector()
   let sequence = 0
-  let windowStartedAt = Date.now()
+  let windowStartedAt = playbackTime()
+  let captureOffset = 0
   let speechStartedAt: number | undefined
   let lastVoiceAt: number | undefined
   let peakRms: number | undefined
@@ -52,15 +56,15 @@ export function trackAudioWindows(
     }
     peakRms = Math.max(peakRms ?? 0, value)
     if (isSpeech(value)) {
-      speechStartedAt ??= Date.now()
-      lastVoiceAt = Date.now()
+      speechStartedAt ??= playbackTime() + captureOffset
+      lastVoiceAt = playbackTime()
     }
   }
 
   function current(): AudioWindow {
-    const now = Date.now()
-    return {
-      timestamp: speechStartedAt ?? now,
+    const now = playbackTime()
+    const window = {
+      timestamp: speechStartedAt ?? now + captureOffset,
       peakRms: missingSamples ? undefined : peakRms,
       windowMs: now - windowStartedAt,
       trailingSilenceMs:
@@ -68,17 +72,20 @@ export function trackAudioWindows(
           ? undefined
           : now - lastVoiceAt,
     }
+    if (lastVoiceAt !== undefined) speechWindows.add(window)
+    return window
   }
 
   function reset() {
-    windowStartedAt = Date.now()
+    windowStartedAt = playbackTime()
     speechStartedAt = lastVoiceAt = peakRms = undefined
     missingSamples = false
   }
 
-  function tick() {
+  function tick(offset = 0) {
+    captureOffset = offset
     measure()
-    const now = Date.now()
+    const now = playbackTime()
     const elapsed = now - windowStartedAt
     const pauseMs = elapsed >= 10000 ? 400 : 1000
     const paused = lastVoiceAt !== undefined && now - lastVoiceAt >= pauseMs
@@ -88,7 +95,9 @@ export function trackAudioWindows(
 
   function commitWindow() {
     const eventId = `commit-${++sequence}`
-    pending.set(eventId, current())
+    const window = current()
+    awaitingResponseSince.set(window, Date.now())
+    pending.set(eventId, window)
     reset()
     commit(eventId)
   }
@@ -104,8 +113,12 @@ export function trackAudioWindows(
   function reject(
     error?: { event_id?: string | null; code?: string | null } | null,
   ) {
-    if (error?.event_id) pending.delete(error.event_id)
-    else if (error?.code === 'input_audio_buffer_commit_empty') takePending()
+    if (error?.event_id) {
+      const window = pending.get(error.event_id)
+      pending.delete(error.event_id)
+      return window
+    }
+    if (error?.code === 'input_audio_buffer_commit_empty') return takePending()
   }
 
   function acknowledge(id: string) {
@@ -126,6 +139,19 @@ export function trackAudioWindows(
 
   return {
     tick,
+    heardSpeech: (window: AudioWindow) => speechWindows.has(window),
+    setupSpeech() {
+      measure()
+      const heardSpeech = speechStartedAt !== undefined
+      reset()
+      return heardSpeech
+    },
+    stalled() {
+      const cutoff = Date.now() - 20000
+      return [...pending.values(), ...acknowledged.values()].some(
+        (window) => (awaitingResponseSince.get(window) ?? Infinity) <= cutoff,
+      )
+    },
     flush() {
       capturing = false
       if (speechStartedAt !== undefined || missingSamples) commitWindow()
@@ -135,12 +161,12 @@ export function trackAudioWindows(
     complete,
     speechStarted() {
       reset()
-      speechStartedAt = Date.now()
+      speechStartedAt = playbackTime() + captureOffset
     },
     partial(id: string) {
       const window = acknowledged.get(id) ?? pending.values().next().value
       if (window) return window
-      speechStartedAt ??= Date.now()
+      speechStartedAt ??= playbackTime() + captureOffset
       return current()
     },
     hasUnfinishedAudio: () =>

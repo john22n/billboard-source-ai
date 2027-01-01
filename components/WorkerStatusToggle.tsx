@@ -9,7 +9,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 
-const STATUS_CONFIG: Record<
+export const STATUS_CONFIG: Record<
   WorkerActivity,
   { label: string; short: string; dot: string; blink: string }
 > = {

@@ -149,6 +149,7 @@ function transcriptFixture(leadId: unknown = 42) {
     unavailable: false,
     changed: false,
     rejectNote: false,
+    onWrite: vi.fn(),
     written: false,
     fields: {} as Record<string, string>,
   }
@@ -169,6 +170,7 @@ function transcriptFixture(leadId: unknown = 42) {
         if (source.rejectNote)
           return Response.json({ error: { message: 'Rejected' } })
         source.written = true
+        source.onWrite()
       }
       const results: Record<string, unknown> = {
         findUsers: [{ id: 1, emails: ['rep@example.test'] }],
@@ -493,6 +495,67 @@ test.each([
   },
 )
 
+test('keeps missing audio warnings outside the verified dialogue and skips capture without speech', async () => {
+  const source = transcriptFixture()
+  const response = await submitTranscript('', {
+    affectedSpeakers: ['Sales Rep', 'Caller'],
+  })
+  expect((await response.json()).noteDelivery.state).toBe('verified')
+  expect(source.text).toContain('Sales Rep and Caller audio may be missing')
+  expect(source.text).not.toContain('--- CALL TRANSCRIPT ---')
+  expect(
+    (await pool.query('SELECT transcript_capture FROM nutshell_leads')).rows[0]
+      .transcript_capture,
+  ).toBeNull()
+})
+
+test.each(['', 'Caller: ###'])(
+  'warns when filtering leaves no dialogue: %s',
+  async (transcript) => {
+    const source = transcriptFixture()
+    await submitTranscript(transcript, { allQuarantined: !transcript })
+    expect(source.text).toContain('No usable dialogue remained after filtering')
+    expect(source.text).not.toContain('--- CALL TRANSCRIPT ---')
+    expect(
+      (await pool.query('SELECT transcript_capture FROM nutshell_leads'))
+        .rows[0].transcript_capture,
+    ).toBeNull()
+  },
+)
+
+test('retains audible repetitions while filtering prompt echoes and unmeasured repetition', async () => {
+  const source = transcriptFixture()
+  const spoken =
+    'Sales Rep: Our company is called Billboard Source. Billboard Source. Billboard Source.'
+  await submitTranscript(
+    [
+      spoken,
+      'Caller: ###',
+      'Caller: Billboard Source.',
+      'Caller: Billboard Source.',
+    ].join('\n'),
+    {
+      measuredLines: [true, true, false, false],
+    },
+  )
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
+test('verifies every alternating turn even with a capture warning', async () => {
+  const source = transcriptFixture()
+  const spoken = Array.from(
+    { length: 56 },
+    (_, i) =>
+      `Caller: What about board ${i}?\nSales Rep: It costs $${500 + i}.`,
+  ).join('\n')
+  const response = await submitTranscript(spoken, {
+    affectedSpeakers: ['Sales Rep'],
+  })
+  expect((await response.json()).noteDelivery.state).toBe('verified')
+  expect(source.text).toContain('Sales Rep audio may be missing')
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
 test('keeps a spoken budget separate from Ballpark without copying the conversation', async () => {
   const source = transcriptFixture()
   await submitTranscript(
@@ -731,7 +794,19 @@ test('does not capture without a transcript, platform provenance, or cron author
   })
 })
 
-test('automatically captures after note recovery, but not before delivery is verified', async () => {
+test('automatically reconciles a lost response without duplicating the note', async () => {
+  const source = transcriptFixture()
+  source.onWrite.mockImplementationOnce(() => {
+    throw new Error('Lost note response')
+  })
+  const result = await (await submitTranscript()).json()
+  expect(result.noteDelivery.state).toBe('unknown')
+  for (const task of background.tasks) await task()
+  expect(source.onWrite).toHaveBeenCalledTimes(1)
+  expect((await savedEvidence().read(42)).notes).toHaveLength(1)
+})
+
+test('automatically retries a rejected note and captures it without a second dashboard request', async () => {
   const source = transcriptFixture()
   source.rejectNote = true
   const result = await (await submitTranscript()).json()
@@ -741,16 +816,12 @@ test('automatically captures after note recovery, but not before delivery is ver
   })
   expect((await savedEvidence().read(42)).notes).toEqual([])
   source.rejectNote = false
-  const response = await recover(
-    new Request('http://localhost/api/nutshell/recover-note', {
-      method: 'POST',
-      body: JSON.stringify(result.noteRecovery),
-    }),
-  )
-  expect(await response.json()).toMatchObject({
-    noteDelivery: { state: 'verified' },
-  })
-  for (const task of background.tasks.splice(0)) await task()
+  const original = source.text
+  vi.mocked(fetch).mockRejectedValueOnce(new Error('Temporary listing failure'))
+  for (const task of background.tasks) await task()
+  expect(source.written).toBe(true)
+  expect(source.onWrite).toHaveBeenCalledTimes(1)
+  expect(source.text).toBe(original)
   const evidence = await savedEvidence().read(42)
   expect(evidence.notes).toHaveLength(1)
   expect(
@@ -984,15 +1055,19 @@ test('returns 409 and does not schedule capture when note_delivery changes concu
   expect(stored.state).toBe('attempting')
 })
 
-test('omits noteRecovery when local persistence fails after the preflight', async () => {
+test('delivers the full note automatically when local storage returns after preflight', async () => {
   const log = vi.spyOn(console, 'error')
+  const writes: string[] = []
   try {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
-        const { method } = JSON.parse(String(init?.body))
+        const { method, params } = JSON.parse(String(init?.body))
         if (method === 'newLead') actor.dbUnavailable = true
+        if (method === 'newNote') writes.push(params.note)
         const results: Record<string, unknown> = {
+          newNote: { id: 77 },
+          getLead: { id: 42, notes: writes.map((note) => ({ id: 77, note })) },
           findUsers: [{ id: 1, emails: ['rep@example.test'] }],
           searchUniversal: { accounts: [{ id: 2, name: 'Alpine Dental' }] },
           newContact: { id: 3 },
@@ -1013,6 +1088,8 @@ test('omits noteRecovery when local persistence fails after the preflight', asyn
           entityName: 'Alpine Dental',
           phone: '3035550100',
           email: 'client@example.test',
+          accomplishDetails: 'Denver',
+          hasMediaExperience: null,
           transcript: 'Caller: $4,000 if available.',
           ...draft,
         }),
@@ -1023,6 +1100,12 @@ test('omits noteRecovery when local persistence fails after the preflight', asyn
     expect(body.leadId).toBe(42)
     expect(body.noteDelivery?.state).toBe('unknown')
     expect(body.noteRecovery).toBeUndefined()
+    expect(body.manualNote).toBeUndefined()
+    actor.dbUnavailable = false
+    for (const task of background.tasks) await task()
+    expect(writes).toEqual([
+      'Goals: Denver\n\n--- CALL TRANSCRIPT ---\n\nCaller: $4,000 if available.',
+    ])
     expect(body.captureGap).toBe(true)
     expect(log).toHaveBeenCalledWith('Lead intake capture failed', {
       nutshellLeadId: 42,
