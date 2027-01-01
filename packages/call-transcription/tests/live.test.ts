@@ -677,6 +677,62 @@ it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
   },
 )
 
+it('reports readiness only once both requested speakers are connected', async () => {
+  const pending = Promise.withResolvers<() => void>()
+  const call = harness({
+    connect: async ({ speaker }) =>
+      speaker === 'agent' ? pending.promise : () => undefined,
+  })
+  const start = call.start({ caller: stream, agent: stream })
+  await vi.advanceTimersByTimeAsync(600)
+  expect(call.getSnapshot().status).toBe('Connecting transcription...')
+  pending.resolve(() => undefined)
+  await start
+  expect(call.getSnapshot().status).toBe('Transcribing call...')
+  call.cancel()
+})
+
+it('finishes buffered speech after a quick hangup within the original deadline', async () => {
+  const pending = Promise.withResolvers<() => void>()
+  const send = vi.fn()
+  const startTime = Date.now()
+  const call = harness({
+    connect: () => pending.promise,
+    buffer: ({ level, drained, track }) => ({
+      stream,
+      track,
+      stop: vi.fn(),
+      async play() {
+        if (track.id === 'mic')
+          level({
+            rms: 0.1,
+            capturedFrom: startTime,
+            playedThrough: startTime + 40,
+          })
+        drained()
+      },
+    }),
+  })
+  const mic = {
+    getAudioTracks: () => [{ id: 'mic' }],
+  } as unknown as MediaStream
+  const start = call.start({ agent: mic, caller: stream })
+  call.stop()
+  expect(call.getSnapshot().isDraining).toBe(true)
+  await vi.advanceTimersByTimeAsync(4000)
+  pending.resolve(send)
+  await start
+  expect(call.getSnapshot().affectedSpeakers).toEqual([])
+  expect(send).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: 'input_audio_buffer.commit' }),
+  )
+  await vi.advanceTimersByTimeAsync(15999)
+  expect(call.getSnapshot().isDraining).toBe(true)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(call.getSnapshot().isDraining).toBe(false)
+  expect(call.getSnapshot().affectedSpeakers).toEqual(['Sales Rep'])
+})
+
 it('flags the speaker still connecting at hangup but not on cancellation', async () => {
   const pending = Promise.withResolvers<() => void>()
   const call = harness({

@@ -42,14 +42,24 @@ type TurnUpdate = {
 
 type Options = {
   sample: () => number | undefined
+  playbackTime: () => number
   commit: (eventId: string) => void
   gap: (reason: CaptureGap['reason']) => void
   update: (turn: TurnUpdate) => void
 }
 
-export function trackTurns({ sample, commit, gap, update }: Options) {
-  const audio = trackAudioWindows(sample, commit, () =>
-    gap('telemetry-unavailable'),
+export function trackTurns({
+  sample,
+  playbackTime,
+  commit,
+  gap,
+  update,
+}: Options) {
+  const audio = trackAudioWindows(
+    sample,
+    commit,
+    () => gap('telemetry-unavailable'),
+    playbackTime,
   )
   const completed = new Set<string>()
   const deltas = new Map<string, string>()
