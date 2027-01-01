@@ -93,8 +93,16 @@ async function deliverLeadNote(
   try {
     if (previous) {
       if (previous.contentHash !== result.contentHash) return result
-      if (await reconcileLeadNote(leadId, text, credentials, result))
-        return result
+      const matches = await reconcileLeadNote(
+        leadId,
+        text,
+        credentials,
+        result,
+      ).catch(() => {
+        if (previous.state === 'rejected') result.state = 'rejected'
+        return null
+      })
+      if (matches !== 0) return result
     }
     if (!allowWrite) return result
     await createAndVerifyNote(leadId, text, credentials, result)

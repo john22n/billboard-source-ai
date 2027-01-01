@@ -523,6 +523,24 @@ test.each(['', 'Caller: ###'])(
   },
 )
 
+test('retains audible repetitions while filtering prompt echoes and unmeasured repetition', async () => {
+  const source = transcriptFixture()
+  const spoken =
+    'Sales Rep: Our company is called Billboard Source. Billboard Source. Billboard Source.'
+  await submitTranscript(
+    [
+      spoken,
+      'Caller: ###',
+      'Caller: Billboard Source.',
+      'Caller: Billboard Source.',
+    ].join('\n'),
+    {
+      measuredLines: [true, true, false, false],
+    },
+  )
+  expect(source.text.split('--- CALL TRANSCRIPT ---')[1]?.trim()).toBe(spoken)
+})
+
 test('verifies every alternating turn even with a capture warning', async () => {
   const source = transcriptFixture()
   const spoken = Array.from(
@@ -799,8 +817,10 @@ test('automatically retries a rejected note and captures it without a second das
   expect((await savedEvidence().read(42)).notes).toEqual([])
   source.rejectNote = false
   const original = source.text
+  vi.mocked(fetch).mockRejectedValueOnce(new Error('Temporary listing failure'))
   for (const task of background.tasks) await task()
   expect(source.written).toBe(true)
+  expect(source.onWrite).toHaveBeenCalledTimes(1)
   expect(source.text).toBe(original)
   const evidence = await savedEvidence().read(42)
   expect(evidence.notes).toHaveLength(1)

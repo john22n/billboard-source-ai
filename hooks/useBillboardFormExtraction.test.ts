@@ -93,6 +93,21 @@ it.each(['stream', 'validation'])(
   },
 )
 
+it('keeps a failed final extraction retryable after dismissing its alert', () => {
+  act(() => pending.onError(new Error('Live extraction failed')))
+  act(() => {
+    extraction.extractFields(
+      'Our final budget is five thousand dollars.',
+      'final',
+    )
+    vi.advanceTimersByTime(500)
+  })
+  act(() => pending.onError(new Error('Final extraction failed')))
+  act(() => extraction.clearError())
+  expect(extraction.error).toBeNull()
+  expect(extraction.finalStatus).toBe('retry')
+})
+
 it('ignores a late completion from a call that was reset', () => {
   loading = false
   act(() => extraction.reset())

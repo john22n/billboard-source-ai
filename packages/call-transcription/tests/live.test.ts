@@ -302,7 +302,7 @@ it('commits the last words on hangup and closes on the final without waiting for
   expect(call.channels[0].signal.aborted).toBe(true)
   expect(call.getSnapshot().formatted).toBe('Caller: My number is 555-1234.')
   expect(call.getSnapshot().captureGaps).toEqual([])
-  call.sample(0, 10000)
+  call.sample(0, 20000)
   expect(call.channels[1].signal.aborted).toBe(true)
   expect(call.getSnapshot().captureGaps).toEqual([
     { speaker: 'agent', reason: 'turn-interrupted' },
@@ -321,7 +321,7 @@ it('keeps both speakers when acknowledged and streaming turns finish late after 
   call.emit(0, 'input_audio_buffer.committed', 'question')
   call.sample(0, 1500)
   call.emit(1, delta, 'answer', 'For how')
-  call.sample(0, 1500)
+  call.sample(0, 7000)
   call.emit(0, completed, 'question', 'What are the rates?')
   call.emit(1, completed, 'answer', 'For how many days?')
   expect(call.getSnapshot().formatted).toBe(
