@@ -696,25 +696,27 @@ it('finishes buffered speech after a quick hangup within the original deadline',
   const pending = Promise.withResolvers<() => void>()
   const send = vi.fn()
   const startTime = Date.now()
-  const options = {
+  const call = harness({
     connect: () => pending.promise,
-    buffer: ({
-      level,
-      drained,
-    }: {
-      level: (rms: number, timestamp: number) => void
-      drained: () => void
-    }) => ({
+    buffer: ({ level, drained, track }) => ({
       stream,
+      track,
       stop: vi.fn(),
-      play() {
-        level(0.1, startTime)
+      async play() {
+        if (track.id === 'mic')
+          level({
+            rms: 0.1,
+            capturedFrom: startTime,
+            playedThrough: startTime + 40,
+          })
         drained()
       },
     }),
-  }
-  const call = harness(options)
-  const start = call.start({ agent: stream })
+  })
+  const mic = {
+    getAudioTracks: () => [{ id: 'mic' }],
+  } as unknown as MediaStream
+  const start = call.start({ agent: mic, caller: stream })
   call.stop()
   expect(call.getSnapshot().isDraining).toBe(true)
   await vi.advanceTimersByTimeAsync(4000)

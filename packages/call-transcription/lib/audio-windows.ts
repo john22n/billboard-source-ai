@@ -26,6 +26,7 @@ export function trackAudioWindows(
   sample: () => number | undefined,
   commit: (eventId: string) => void,
   unavailable: () => void,
+  playbackTime: () => number,
 ) {
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
@@ -33,7 +34,8 @@ export function trackAudioWindows(
   const speechWindows = new WeakSet<AudioWindow>()
   const isSpeech = createSpeechDetector()
   let sequence = 0
-  let windowStartedAt = Date.now()
+  let windowStartedAt = playbackTime()
+  let captureOffset = 0
   let speechStartedAt: number | undefined
   let lastVoiceAt: number | undefined
   let peakRms: number | undefined
@@ -54,15 +56,15 @@ export function trackAudioWindows(
     }
     peakRms = Math.max(peakRms ?? 0, value)
     if (isSpeech(value)) {
-      speechStartedAt ??= Date.now()
-      lastVoiceAt = Date.now()
+      speechStartedAt ??= playbackTime() + captureOffset
+      lastVoiceAt = playbackTime()
     }
   }
 
   function current(): AudioWindow {
-    const now = Date.now()
+    const now = playbackTime()
     const window = {
-      timestamp: speechStartedAt ?? now,
+      timestamp: speechStartedAt ?? now + captureOffset,
       peakRms: missingSamples ? undefined : peakRms,
       windowMs: now - windowStartedAt,
       trailingSilenceMs:
@@ -75,14 +77,15 @@ export function trackAudioWindows(
   }
 
   function reset() {
-    windowStartedAt = Date.now()
+    windowStartedAt = playbackTime()
     speechStartedAt = lastVoiceAt = peakRms = undefined
     missingSamples = false
   }
 
-  function tick() {
+  function tick(offset = 0) {
+    captureOffset = offset
     measure()
-    const now = Date.now()
+    const now = playbackTime()
     const elapsed = now - windowStartedAt
     const pauseMs = elapsed >= 10000 ? 400 : 1000
     const paused = lastVoiceAt !== undefined && now - lastVoiceAt >= pauseMs
@@ -158,12 +161,12 @@ export function trackAudioWindows(
     complete,
     speechStarted() {
       reset()
-      speechStartedAt = Date.now()
+      speechStartedAt = playbackTime() + captureOffset
     },
     partial(id: string) {
       const window = acknowledged.get(id) ?? pending.values().next().value
       if (window) return window
-      speechStartedAt ??= Date.now()
+      speechStartedAt ??= playbackTime() + captureOffset
       return current()
     },
     hasUnfinishedAudio: () =>
