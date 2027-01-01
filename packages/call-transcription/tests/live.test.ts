@@ -677,6 +677,21 @@ it.each([completed, 'conversation.item.input_audio_transcription.failed'])(
   },
 )
 
+it('reports readiness only once both requested speakers are connected', async () => {
+  const pending = Promise.withResolvers<() => void>()
+  const call = harness({
+    connect: async ({ speaker }) =>
+      speaker === 'agent' ? pending.promise : () => undefined,
+  })
+  const start = call.start({ caller: stream, agent: stream })
+  await vi.advanceTimersByTimeAsync(600)
+  expect(call.getSnapshot().status).toBe('Connecting transcription...')
+  pending.resolve(() => undefined)
+  await start
+  expect(call.getSnapshot().status).toBe('Transcribing call...')
+  call.cancel()
+})
+
 it('flags the speaker still connecting at hangup but not on cancellation', async () => {
   const pending = Promise.withResolvers<() => void>()
   const call = harness({
