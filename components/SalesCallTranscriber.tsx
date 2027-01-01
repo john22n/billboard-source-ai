@@ -46,6 +46,8 @@ import { useMockupStore } from '@/stores/mockupStore'
 import { ArtMockupWizard } from '@/components/mockup/ArtMockupWizard'
 import { useDashboardStore } from '@/stores/dashboardStore'
 import { useAvailableWorkers } from '@/hooks/useAvailableWorkers'
+import { useWorkerStatus } from '@/hooks/useWorkerStatus'
+import { STATUS_CONFIG } from '@/components/WorkerStatusToggle'
 
 type NutshellFormData = ReturnType<
   ReturnType<typeof useFormStore.getState>['getFormData']
@@ -298,11 +300,11 @@ function CallHeader(props: CallHeaderProps) {
   const { twilio, callerPhone, extraction, nutshell } = props
   const { incomingCall, callActive, status } = twilio
   const { activity, error, currentCall } = useCallStatus(props)
-  const connected =
-    status === 'Ready to receive calls' ||
-    callActive ||
-    currentCall ||
-    incomingCall
+  const availability = STATUS_CONFIG[useWorkerStatus().status]
+  const displayPhone = callerPhone.replace(
+    /^(?:\+?1)?(\d{3})(\d{3})(\d{4})$/,
+    '($1) $2-$3',
+  )
 
   return (
     <CardHeader className="h-24 shrink-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[52px_44px] items-center gap-y-0 bg-[#153974] px-2 text-white sm:px-4 md:h-[62px] md:grid-cols-[auto_minmax(0,1fr)_auto] md:grid-rows-1 md:gap-x-5">
@@ -318,11 +320,13 @@ function CallHeader(props: CallHeaderProps) {
           title={status}
         >
           <span
-            aria-hidden="true"
-            className={`size-2 shrink-0 rounded-full ${connected ? 'bg-emerald-300' : 'bg-amber-300'}`}
+            role="img"
+            aria-label={availability.label}
+            title={availability.label}
+            className={`size-2 shrink-0 rounded-full ${availability.dot}`}
           />
-          <span className="truncate" title={callerPhone}>
-            {callerPhone || 'Phone'}
+          <span className="truncate" title={displayPhone}>
+            {displayPhone || 'Phone'}
           </span>
         </div>
       </div>
