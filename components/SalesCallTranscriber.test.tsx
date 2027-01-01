@@ -6,6 +6,8 @@ import { createLiveCallTranscription } from '@/packages/call-transcription/live'
 
 const mocks = vi.hoisted(() => ({
   callActive: true,
+  availability: 'available',
+  incomingCall: null as { parameters: { From: string } } | null,
   submit: vi.fn(),
   failExtraction: vi.fn(),
   finishExtraction: vi.fn(),
@@ -26,12 +28,15 @@ const mocks = vi.hoisted(() => ({
   ],
 }))
 vi.mock('next/dynamic', () => ({ default: () => () => null }))
+vi.mock('@/hooks/useWorkerStatus', () => ({
+  useWorkerStatus: () => ({ status: mocks.availability }),
+}))
 vi.mock('@/components/providers/TwilioProvider', () => ({
   useTwilioContext: () => ({
     status: 'Ready',
     callActive: mocks.callActive,
     twilioReady: true,
-    incomingCall: null,
+    incomingCall: mocks.incomingCall,
     onCallAccepted: mocks.start,
     onCallDisconnected: mocks.stop,
     microphoneStatus: 'connected',
@@ -144,6 +149,45 @@ import * as toasts from '@/lib/error-handling'
 import { marketPricing } from '@/lib/market-pricing'
 import { useOpenAITranscription } from '@/hooks/useOpenAITranscription'
 import { useAutoLogout } from '@/hooks/useAutoLogout'
+
+it('shows worker availability with and without a formatted caller number', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const render = () =>
+    act(async () =>
+      root.render(<SalesCallTranscriber sessionIssuedAt={Date.now() / 1000} />),
+    )
+  mocks.callActive = false
+  try {
+    mocks.availability = 'unavailable'
+    await render()
+    expect(container.textContent).toContain('Phone')
+    expect(
+      container
+        .querySelector('[aria-label="Away"]')
+        ?.classList.contains('bg-yellow-500'),
+    ).toBe(true)
+    mocks.incomingCall = { parameters: { From: '+12145550148' } }
+    mocks.availability = 'available'
+    await render()
+    expect(container.textContent).toContain('(214) 555-0148')
+    expect(
+      container
+        .querySelector('[aria-label="Available"]')
+        ?.classList.contains('bg-green-500'),
+    ).toBe(true)
+    mocks.incomingCall = { parameters: { From: '+442079460123' } }
+    await render()
+    expect(container.textContent).toContain('+442079460123')
+  } finally {
+    await act(async () => root.unmount())
+    mocks.callActive = true
+    mocks.availability = 'available'
+    mocks.incomingCall = null
+    vi.unstubAllGlobals()
+  }
+})
 
 it('prices a two-speaker call live and includes the late caller budget in the Nutshell draft', async () => {
   const real = await vi.importActual<
