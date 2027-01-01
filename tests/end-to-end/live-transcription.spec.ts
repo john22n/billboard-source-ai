@@ -2,6 +2,12 @@ import { SignJWT } from 'jose'
 import { expect, test, type Page } from 'playwright/test'
 import { billboardLeadSchema } from '../../lib/schemas'
 import { baseUrl, jwtSecret, userId } from './environment'
+import {
+  greeting,
+  market,
+  correction,
+  interruptedDialogue,
+} from '../transcript-fixtures'
 
 test('cell dialogue survives reload and hangup without changing confirmed intake or leaking into the next call', async ({
   page,
@@ -54,9 +60,7 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
       },
     }),
   )
-  const greeting = 'Welcome to Billboard Source. What market do you need?'
-  const market = 'Dallas, Texas for three months. My name is Robin.'
-  const correction = 'Actually my budget is $7,500.'
+  const liveMarket = 'Dallas, Texas for three months. My name is Robin.'
   let revision = 1
   await context.route('**/api/call-transcription?*', async (route) => {
     const query = new URL(route.request().url()).searchParams
@@ -68,7 +72,7 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
     if (sessionId !== 'WRone') return route.fulfill({ status: 503 })
     if (query.get('after') === String(revision))
       return route.fulfill({ status: 204 })
-    const text = [greeting, market, 'Yes.']
+    const text = [greeting, revision >= 3 ? market : liveMarket, 'Yes.']
     if (revision >= 3) text.push(correction)
     return route.fulfill({
       json: {
@@ -81,12 +85,13 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
               ? 'finalizing'
               : 'complete',
         completedVersion: revision >= 3 ? 1 : null,
+        orderingUncertain: revision === 4,
         captureGaps: [],
         turns: text.map((text, index) => ({
           text,
           id: String(index),
-          speaker: index ? 'caller' : 'agent',
-          timestamp: 1800000000000 + index * 1000,
+          speaker: index % 2 ? 'caller' : 'agent',
+          timestamp: revision === 4 ? null : 1800000000000 + index * 1000,
           isFinal: true,
         })),
       },
@@ -138,8 +143,8 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
   await other.getByRole('button', { name: 'Transcript', exact: true }).click()
   await expect(other.getByText(greeting)).toHaveCount(1)
   await expect(other.getByText('Yes.', { exact: true })).toBeVisible()
-  await expect(other.getByText('Caller', { exact: true })).toHaveCount(2)
-  await expect(other.getByText('Sales Rep', { exact: true })).toHaveCount(1)
+  await expect(other.getByText('Caller', { exact: true })).toHaveCount(1)
+  await expect(other.getByText('Sales Rep', { exact: true })).toHaveCount(2)
   await test.info().attach('live-dialogue', {
     body: await other.screenshot({ animations: 'disabled' }),
     contentType: 'image/png',
@@ -161,6 +166,18 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
     await expect(name).toHaveValue('Robyn')
     const dialogue = other.getByRole('tabpanel', { name: 'Transcript' })
     await expect(dialogue.getByText(correction)).toHaveCount(1)
+    const rendered = dialogue
+      .getByText(/^(Sales Rep|Caller)$/)
+      .or(dialogue.getByRole('paragraph'))
+    await expect(rendered).toHaveText(interruptedDialogue.split(/\n|: /))
+    const complete = other
+      .getByRole('status')
+      .filter({ hasText: 'Transcript complete' })
+    await expect(complete).toHaveText('Transcript complete')
+    await test.info().attach('normal', {
+      body: await other.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
     await test.info().attach('live-pricing', {
       body: await page.screenshot({ animations: 'disabled' }),
       contentType: 'image/png',
@@ -169,11 +186,21 @@ async function submitLiveLead(page: Page, status: 'complete' | 'finalizing') {
     await page.waitForRequest((request) =>
       request.url().includes('/api/call-transcription?sessionId=WRone&after=4'),
     )
+    await expect(complete).toHaveText(
+      'Transcript complete · Speaker order is approximate',
+    )
+    await expect(dialogue).not.toContainText('Speaker order is approximate')
+    await expect(dialogue).not.toContainText(/\d+:\d+:\d+/)
+    await expect(dialogue.getByText(correction)).toHaveCount(1)
+    await test.info().attach('uncertain', {
+      body: await other.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
     expect(
       extractions.filter((text) => text.includes(correction)),
     ).toHaveLength(1)
     expect(extractions[0]).toBe(
-      `Sales Rep: ${greeting}\nCaller: ${market}\nCaller: Yes.`,
+      `Sales Rep: ${greeting}\nCaller: ${liveMarket}\nSales Rep: Yes.`,
     )
   }
   await page.route('**/api/nutshell/create-lead', (route) =>

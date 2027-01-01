@@ -155,10 +155,15 @@ async function deliverNote(job: NoteJob, submission: Submission, key: string) {
     nutshell_lead_id: leadId,
     delivery_version: version,
   } = job
-  const evidence: { formatted: string; captureGaps: unknown[] } = JSON.parse(
-    decrypt(job.encrypted_evidence, `${id}:version:${version}`),
-  )
-  const parts = [...submission.details, '', '--- CALL TRANSCRIPT ---', '']
+  const evidence: {
+    formatted: string
+    captureGaps: unknown[]
+    orderingUncertain?: boolean
+  } = JSON.parse(decrypt(job.encrypted_evidence, `${id}:version:${version}`))
+  const parts = [...submission.details, '']
+  if (evidence.orderingUncertain)
+    parts.push('[Speaker order is approximate]', '')
+  parts.push('--- CALL TRANSCRIPT ---', '')
   if (evidence.captureGaps.length) parts.push('[Transcript incomplete]')
   if (evidence.formatted) parts.push(evidence.formatted)
   else parts.push('[No speech captured]')

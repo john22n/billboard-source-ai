@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import twilio from 'twilio'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { startTwilioTranscription } from '@/packages/call-transcription/server'
+import { mediaSentences } from '@/tests/transcript-fixtures'
 import { GET as finalize } from '../cron/finalize-transcriptions/route'
 import { POST as disconnect } from '../taskrouter/client-status/route'
 import { POST } from './events/route'
@@ -119,7 +120,7 @@ async function runWorker() {
   expect(response.status).toBe(200)
 }
 
-async function call(id: string) {
+async function call(id: string, mediaStartTime: Date | null = start) {
   const legSid = `CA${id}`
   await startTwilioTranscription({
     legSid,
@@ -138,7 +139,7 @@ async function call(id: string) {
     accountSid: 'ACtest',
     serviceSid: 'GAservice',
     status: 'completed',
-    mediaStartTime: start,
+    mediaStartTime,
     channel: { participants },
   }))
   provider.list.mockResolvedValue([])
@@ -147,17 +148,23 @@ async function call(id: string) {
     kind: string,
     track = 'both_tracks',
     text = '',
+    timing?: { start: number; duration?: number; connected?: boolean },
+    callbackSeconds = sequence,
   ) {
     const response = await POST(
       signed(`/api/call-transcription/events?sessionId=${id}`, {
         CallSid: legSid,
         TranscriptionSid: `GT${legSid}`,
         SequenceId: String(sequence),
-        Timestamp: new Date(+start + sequence * 1000).toISOString(),
+        Timestamp: new Date(+start + callbackSeconds * 1000).toISOString(),
         TranscriptionEvent: `transcription-${kind}`,
         Track: track,
         Final: String(text !== 'draft'),
         TranscriptionData: JSON.stringify({ transcript: text }),
+        TranscriptionProviderData: JSON.stringify({
+          ProviderConnectTime: timing?.connected === false ? undefined : start,
+          ProviderData: timing,
+        }),
       }),
     )
     expect(response.status).toBe(204)
@@ -186,6 +193,245 @@ async function call(id: string) {
     },
   }
 }
+
+it.each([
+  [1, ['Welcome', 'I am', 'Sam']],
+  [4, ['I am', 'Sam', 'Welcome']],
+  [2, ['I am', 'Welcome', 'Sam']],
+] as const)(
+  'orders overlapping speech with a greeting at %ss independently of delivery',
+  async (greeting, expected) => {
+    for (const order of [
+      [2, 3, 4, 5, 5],
+      [5, 3, 2, 3, 4],
+    ]) {
+      const { send, read, hangup } = await call(`WRorder${greeting}${order[0]}`)
+      await send(1, 'started')
+      const events = [
+        ['draft', 2],
+        ['I am', 2],
+        ['Sam', 3],
+        ['Welcome', greeting],
+      ] as const
+      for (const sequence of order) {
+        const [text, offset] = events[sequence - 2]
+        await send(
+          sequence,
+          'content',
+          sequence === 5 ? 'inbound_track' : 'outbound_track',
+          text,
+          { start: offset, duration: 1.5 },
+        )
+      }
+      const live = await read()
+      expect(live.turns.map(({ text }: { text: string }) => text)).toEqual(
+        expected,
+      )
+      expect(live).toMatchObject({
+        orderingUncertain: false,
+        turns: expected.map((text) => ({
+          text,
+          timing: { source: 'provider', endMs: expect.any(Number) },
+        })),
+      })
+      await send(6, 'stopped')
+      await hangup()
+      await send(8, 'content', 'outbound_track', 'Thanks', { start: 7 })
+      await send(7, 'content', 'inbound_track', 'Call back', { start: 6 })
+      await runWorker()
+      const final = await read()
+      expect(final).toMatchObject({
+        status: 'complete',
+        orderingUncertain: false,
+        turns: [...live.turns, { text: 'Call back' }, { text: 'Thanks' }],
+      })
+      expect(await read()).toEqual(final)
+    }
+  },
+)
+
+it('keeps inconsistent and unanchored speech separate without reporting lost audio', async () => {
+  const { send, read, hangup } = await call('WRunknown')
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'First', { start: 9 })
+  await send(3, 'content', 'inbound_track', 'Yes', {
+    start: 0,
+    connected: false,
+  })
+  await send(4, 'content', 'outbound_track', 'Second', { start: 2 })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    status: 'complete',
+    captureGaps: [],
+    orderingUncertain: true,
+    turns: [
+      { text: 'First', timing: { startMs: +start + 9000, endMs: null } },
+      { text: 'Yes', timing: { clock: null, startMs: 0 } },
+      { text: 'Second', timing: { startMs: +start + 2000 } },
+    ],
+  })
+})
+
+it('retains untimed and many-to-one stream identities without copying raw text', async () => {
+  const { send, read, hangup } = await call('WRsources')
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Welcome.', 1, 2],
+      [1, 'Good morning.', 2, 4],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'WELCOME')
+  await send(3, 'content', 'inbound_track', 'GOOD', { start: 2, duration: 1 })
+  await send(4, 'content', 'inbound_track', 'MORNING', {
+    start: 3,
+    duration: 1,
+  })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  const snapshot = await read()
+  expect(snapshot.turns).toMatchObject([
+    {
+      id: 'GX0',
+      utteranceId: 'GTCAWRsources:2',
+      streamTiming: { startMs: null },
+    },
+    {
+      id: 'GX1',
+      streamMatches: [
+        {
+          id: 'GTCAWRsources:3',
+          timing: { startMs: +start + 2000, endMs: +start + 3000 },
+        },
+        {
+          id: 'GTCAWRsources:4',
+          timing: { startMs: +start + 3000, endMs: +start + 4000 },
+        },
+      ],
+    },
+  ])
+  expect(JSON.stringify(snapshot)).not.toMatch(/WELCOME|GOOD|MORNING/)
+})
+
+it('orders a stream-only greeting against a matched relative sentence on shared UTC', async () => {
+  const { send, read, hangup } = await call('WRshared', null)
+  provider.list.mockResolvedValue(mediaSentences([[2, 'Maria', 0, 1]]))
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Maria', { start: 2 })
+  await send(3, 'content', 'inbound_track', 'Hello', { start: 1 })
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    { text: 'Hello' },
+    { text: 'Maria', timestamp: null },
+  ])
+})
+
+it('keeps distant untimed acknowledgements separate without repeating a long final', async () => {
+  const { send, read, hangup } = await call('WRdistant')
+  const phrase = 'Please send the proposal to my office in Denver.'
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Yes', 1, 2],
+      [2, phrase, 2, 25],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'Yes', undefined, 30)
+  await send(3, 'content', 'outbound_track', phrase, undefined, 31)
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    orderingUncertain: true,
+    turns: [
+      { text: 'Yes' },
+      { text: phrase },
+      { text: 'Yes', timestamp: null },
+    ],
+  })
+})
+
+it('keeps adjacent caller fragments separate while the rep is still talking', async () => {
+  const { send, read, hangup } = await call('WRtalkover')
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [1, 'Hello', 0, 3],
+      [2, 'Near', 1, 2],
+      [2, 'Denver', 2, 4],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'inbound_track', 'Hello')
+  await send(3, 'content', 'outbound_track', 'Near Denver')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    { text: 'Hello' },
+    { text: 'Near' },
+    { text: 'Denver' },
+  ])
+})
+
+it('retains media and stream intervals without anchoring relative offsets to callbacks', async () => {
+  const { send, read, hangup } = await call('WRrelative', null)
+  const greeting = {
+    sid: 'GXrep',
+    sentenceIndex: 1,
+    mediaChannel: 1,
+    transcript: 'Hello',
+    startTime: '00:00:01.150',
+    endTime: '2s',
+  }
+  provider.list.mockResolvedValue([
+    greeting,
+    {
+      sid: 'GXcaller',
+      sentenceIndex: 0,
+      mediaChannel: 2,
+      transcript: 'Maria',
+      startTime: '1.5',
+      endTime: '3',
+    },
+    greeting,
+  ])
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Maria', { start: 2, duration: 1 })
+  await send(3, 'content', 'inbound_track', 'Hello', { start: 1, duration: 1 })
+  await send(4, 'content', 'outbound_track', 'Here', { start: 4 })
+  await send(5, 'stopped')
+  await hangup()
+  await runWorker()
+  expect(await read()).toMatchObject({
+    status: 'complete',
+    captureGaps: [],
+    orderingUncertain: true,
+    turns: [
+      {
+        id: 'GXrep',
+        text: 'Hello',
+        timestamp: null,
+        timing: { clock: 'media', startMs: 1150, endMs: 2000 },
+        streamTiming: {
+          clock: 'utc',
+          startMs: +start + 1000,
+          endMs: +start + 2000,
+        },
+      },
+      {
+        id: 'GXcaller',
+        text: 'Maria',
+        timing: { clock: 'media', startMs: 1500, endMs: 3000 },
+      },
+      { text: 'Here', timestamp: +start + 4000 },
+    ],
+  })
+})
 
 it('waits for disconnect and reconciles overlapping, repeated and late finals exactly once', async () => {
   const { send, read, hangup } = await call('WRsales')
@@ -248,15 +494,20 @@ it('waits for disconnect and reconciles overlapping, repeated and late finals ex
   await send(11, 'content', 'inbound_track', 'I will confirm today')
   await hangup()
   await runWorker()
-  expect(await read()).toMatchObject({
+  const matched = await read()
+  expect(matched).toMatchObject({
     status: 'complete',
-    completedVersion: 1,
+    completedVersion: 2,
     turns: snapshot.turns,
   })
+  expect(matched.turns.at(-1).utteranceId).toBe('GTCAWRsales:11')
+  await send(11, 'content', 'inbound_track', 'I will confirm today')
+  await runWorker()
+  expect(await read()).toEqual(matched)
   await send(13, 'content', 'outbound_track', 'Thank you')
   await runWorker()
   const updated = await read()
-  expect(updated.completedVersion).toBe(2)
+  expect(updated.completedVersion).toBe(3)
   expect(updated.turns.at(-1)).toMatchObject({
     speaker: 'caller',
     text: 'Thank you',
@@ -268,6 +519,35 @@ it('does not let anonymous requests advance the queue', async () => {
     (await finalize(new Request(`${origin}/api/cron/finalize-transcriptions`)))
       .status,
   ).toBe(401)
+})
+
+it('joins only touching intervals in one utterance without crossing gaps, overlaps or independent finals', async () => {
+  const { send, hangup, read } = await call('WRboundaries')
+  provider.list.mockResolvedValue(
+    mediaSentences([
+      [2, 'Near', 0, 1],
+      [2, 'Denver,', 1, 2],
+      [2, 'not', 2, 3],
+      [2, 'Boulder.', 4, 5],
+      [2, 'Yes.', 4.5, 6],
+      [2, 'Yes.', 6, 7],
+    ]),
+  )
+  await send(1, 'started')
+  await send(2, 'content', 'outbound_track', 'Near Denver, not Boulder. Yes.')
+  await send(3, 'content', 'outbound_track', 'Yes.')
+  await send(4, 'stopped')
+  await hangup()
+  await runWorker()
+  expect((await read()).turns).toMatchObject([
+    {
+      text: 'Near Denver, not',
+      timing: { startMs: +start, endMs: +start + 3000 },
+    },
+    { text: 'Boulder.' },
+    { text: 'Yes.' },
+    { text: 'Yes.' },
+  ])
 })
 
 it('does not duplicate a split sentence when a later final is available only in the stream', async () => {
@@ -287,9 +567,19 @@ it('does not duplicate a split sentence when a later final is available only in 
   await send(4, 'stopped')
   await hangup()
   await runWorker()
-  expect(
-    (await read()).turns.map(({ text }: { text: string }) => text),
-  ).toEqual(['Good morning.', 'Who is calling?', 'Hello?'])
+  expect((await read()).turns).toMatchObject([
+    {
+      text: 'Good morning.',
+      utteranceId: 'GTCAWRsplit:2',
+      timing: { source: 'media', startMs: +start },
+    },
+    {
+      text: 'Who is calling?',
+      utteranceId: 'GTCAWRsplit:2',
+      timing: { source: 'media', startMs: +start + 1000 },
+    },
+    { text: 'Hello?' },
+  ])
 })
 
 it('recovers a lost disconnect after confirming the leg ended with Twilio', async () => {

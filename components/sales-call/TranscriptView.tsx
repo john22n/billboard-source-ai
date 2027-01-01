@@ -49,9 +49,11 @@ export const TranscriptView = forwardRef<HTMLDivElement, TranscriptViewProps>(
                   >
                     {styles.label}
                   </span>
-                  <span className="text-xs text-slate-400">
-                    {new Date(t.timestamp).toLocaleTimeString()}
-                  </span>
+                  {Number.isFinite(t.timestamp) && (
+                    <span className="text-xs text-slate-400">
+                      {new Date(t.timestamp).toLocaleTimeString()}
+                    </span>
+                  )}
                 </div>
                 <div
                   className={`rounded-lg p-3 shadow-sm border ${styles.bubble}`}

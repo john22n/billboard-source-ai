@@ -1,9 +1,15 @@
 import twilio from 'twilio'
 import { getPgPool } from '@/db'
 import { serverConfig } from '@/lib/config'
-import { decrypt, evidenceKey, parseEvent } from './twilio-evidence'
+import {
+  decrypt,
+  evidenceKey,
+  parseEvent,
+  readContent,
+  type SpeechTiming,
+} from './twilio-evidence'
 import type { Speaker } from './config'
-import type { CaptureGap } from './integrity'
+import type { CaptureGap, FinalFragment } from './integrity'
 
 type Bridge = {
   reservationSid: string
@@ -155,7 +161,8 @@ export type Evidence = {
   kind: string
   track: string
   encrypted_text: string | null
-  spoken_at: Date
+  speech_at: Date | null
+  occurred_at: Date
 }
 
 function status(rows: Evidence[]) {
@@ -173,7 +180,7 @@ export async function readEvidence(sessionId: string, ownerId: string) {
   const { rows } = await pool.query<Evidence>(
     `SELECT s.inbound_speaker,s.start_failed,s.transcription_sid,s.revision,s.next_attempt_at,s.completed_version,
     CASE WHEN row_number() OVER (ORDER BY e.sequence_id)=1 THEN v.encrypted_evidence END AS encrypted_evidence, v.capture_gaps,
-    e.sequence_id,e.kind,e.track,e.encrypted_text,coalesce(e.speech_at,e.occurred_at) AS spoken_at
+    e.sequence_id,e.kind,e.track,e.encrypted_text,e.speech_at,e.occurred_at
     FROM call_transcription_sessions s LEFT JOIN call_transcription_events e
     ON e.session_id=s.session_id AND e.account_sid=s.account_sid AND e.transcription_sid=s.transcription_sid
     LEFT JOIN call_transcription_versions v ON v.session_id=s.session_id AND v.version=s.completed_version
@@ -185,35 +192,125 @@ export async function readEvidence(sessionId: string, ownerId: string) {
   return rows
 }
 
-export function streamedTurns(sessionId: string, rows: Evidence[]) {
-  const last = new Map<string, number>()
-  return rows
-    .flatMap((row) => {
-      if (!row.encrypted_text) return []
-      const id = `${row.transcription_sid}:${row.sequence_id}`
-      const inbound = row.inbound_speaker
-      const outbound: Speaker = inbound === 'agent' ? 'caller' : 'agent'
-      const timestamp = Math.max(
-        last.get(row.track) ?? 0,
-        row.spoken_at.getTime(),
-      )
-      last.set(row.track, timestamp)
-      return [
-        {
-          id,
-          sequenceId: row.sequence_id,
-          track: row.track,
-          speaker: row.track === 'inbound_track' ? inbound : outbound,
-          text: decrypt(row.encrypted_text, `${sessionId}:${id}:${row.track}`),
-          timestamp,
-          isFinal: true as const,
-        },
-      ]
-    })
-    .sort((a, b) => a.timestamp - b.timestamp || a.sequenceId - b.sequenceId)
+export type TwilioTurn = FinalFragment & {
+  sequenceId: number
+  track: string
+  streamTiming?: SpeechTiming
+  streamMatches?: { id: string; sequenceId: number; timing: SpeechTiming }[]
+  isFinal: true
 }
 
-export type TwilioTurn = ReturnType<typeof streamedTurns>[number]
+export function streamedTurns(
+  sessionId: string,
+  rows: Evidence[],
+): TwilioTurn[] {
+  return rows.flatMap((row) => {
+    if (!row.encrypted_text) return []
+    const id = `${row.transcription_sid}:${row.sequence_id}`
+    const inbound = row.inbound_speaker
+    const outbound: Speaker = inbound === 'agent' ? 'caller' : 'agent'
+    const content = readContent(
+      row.encrypted_text,
+      `${sessionId}:${id}:${row.track}`,
+      row.speech_at,
+    )
+    return [
+      {
+        id,
+        sequenceId: row.sequence_id,
+        track: row.track,
+        speaker: row.track === 'inbound_track' ? inbound : outbound,
+        ...content,
+        timestamp: row.speech_at?.getTime() ?? null,
+        isFinal: true as const,
+      },
+    ]
+  })
+}
+
+function mustPrecede(track: TwilioTurn[], index: number, other: TwilioTurn) {
+  for (; index < track.length; index++) {
+    const difference = turnDifference(track[index], other)
+    if (difference !== null) return difference < 0
+  }
+  return false
+}
+
+function startDifference(x?: SpeechTiming, y?: SpeechTiming) {
+  if (
+    !x?.clock ||
+    x.clock !== y?.clock ||
+    x.startMs === null ||
+    y.startMs === null
+  )
+    return null
+  return x.startMs - y.startMs
+}
+
+function utcTiming(turn: TwilioTurn) {
+  if (turn.timing?.clock === 'utc' && turn.timing.startMs !== null)
+    return turn.timing
+  return turn.streamTiming ?? turn.streamMatches?.[0].timing
+}
+
+function turnDifference(left: TwilioTurn, right: TwilioTurn) {
+  return (
+    startDifference(left.timing, right.timing) ??
+    startDifference(utcTiming(left), utcTiming(right))
+  )
+}
+
+function compareHeads(a: TwilioTurn[], i: number, b: TwilioTurn[], j: number) {
+  const left = a[i],
+    right = b[j]
+  const difference = turnDifference(left, right)
+  if (difference === null) {
+    left.orderingUncertain = right.orderingUncertain = true
+    if (mustPrecede(a, i + 1, right)) return -1
+    if (mustPrecede(b, j + 1, left)) return 1
+  }
+  return (
+    difference ||
+    left.sequenceId - right.sequenceId ||
+    left.id.localeCompare(right.id)
+  )
+}
+
+export function mergeSpeech(a: TwilioTurn[], b: TwilioTurn[]) {
+  const turns: TwilioTurn[] = []
+  let i = 0,
+    j = 0
+  while (i < a.length && j < b.length) {
+    turns.push(compareHeads(a, i, b, j) < 0 ? a[i++] : b[j++])
+  }
+  return turns.concat(a.slice(i), b.slice(j))
+}
+
+export function orderSpeech(raw: TwilioTurn[]) {
+  const turns = mergeSpeech(
+    raw.filter((t) => t.track === 'inbound_track'),
+    raw.filter((t) => t.track === 'outbound_track'),
+  )
+  const last = new Map<string, { turn: TwilioTurn; start: number }>()
+  for (const turn of turns) {
+    const timing = turn.timing
+    if (!timing?.clock || timing.startMs === null) {
+      turn.orderingUncertain = true
+      continue
+    }
+    const previous = last.get(timing.clock)
+    if (previous && previous.start > timing.startMs) {
+      previous.turn.orderingUncertain = turn.orderingUncertain = true
+    } else last.set(timing.clock, { turn, start: timing.startMs })
+    if (last.size > 1) turn.orderingUncertain = true
+    if (timing.endMs !== null && timing.endMs < timing.startMs)
+      turn.orderingUncertain = true
+  }
+  return {
+    turns,
+    orderingUncertain: turns.some((turn) => turn.orderingUncertain),
+  }
+}
 
 export function previousEvidence(sessionId: string, row: Evidence) {
   if (!row.encrypted_evidence) return null
@@ -222,7 +319,11 @@ export function previousEvidence(sessionId: string, row: Evidence) {
       row.encrypted_evidence,
       `${sessionId}:version:${row.completed_version}`,
     ),
-  ) as { turns: TwilioTurn[]; captureGaps: CaptureGap[] }
+  ) as {
+    turns: TwilioTurn[]
+    captureGaps: CaptureGap[]
+    orderingUncertain?: boolean
+  }
 }
 
 export async function readTwilioSnapshot(
@@ -235,12 +336,14 @@ export async function readTwilioSnapshot(
   const { revision, completed_version } = rows[0]
   if (String(revision) === after) return 'unchanged'
   const previous = previousEvidence(sessionId, rows[0])
+  const speech = previous ?? orderSpeech(streamedTurns(sessionId, rows))
   return {
     sessionId,
     revision,
     status: status(rows),
     completedVersion: completed_version,
     captureGaps: previous?.captureGaps ?? [],
-    turns: previous?.turns ?? streamedTurns(sessionId, rows),
+    turns: speech.turns,
+    orderingUncertain: speech.orderingUncertain ?? speech.turns.length > 1,
   }
 }

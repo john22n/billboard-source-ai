@@ -1,12 +1,17 @@
 import type { TranscriptItem } from '@/types/sales-call'
 import type { createLiveCallTranscription } from './browser'
-import { createProjection, type CaptureGap } from './integrity'
+import {
+  createProjection,
+  projectedEvidence,
+  type CaptureGap,
+} from './integrity'
 
 export type Snapshot = ReturnType<
   ReturnType<typeof createLiveCallTranscription>['getSnapshot']
 > & {
   sessionId?: string
   completedVersion?: number | null
+  orderingUncertain?: boolean
   revoked?: boolean
 }
 
@@ -25,21 +30,34 @@ type Revision = {
   revision: number
   status: keyof typeof labels
   completedVersion?: number | null
+  orderingUncertain?: boolean
   captureGaps?: CaptureGap[]
   turns: Required<TranscriptItem>[]
 }
 
+function transcriptStatus(data: Revision, gaps: CaptureGap[]) {
+  const status =
+    gaps.length && data.status === 'complete'
+      ? labels.incomplete
+      : labels[data.status]
+  return data.orderingUncertain
+    ? `${status} · Speaker order is approximate`
+    : status
+}
+
 function project(data: Revision): Snapshot {
   const finals = data.turns.filter((turn) => turn.isFinal)
-  const projection = createProjection(
-    finals.map(({ id, timestamp, speaker, text }) => ({
-      id,
-      timestamp,
-      speaker,
-      rawText: text,
-    })),
-  )
-  const evidence = projection.initial
+  const evidence =
+    data.completedVersion != null
+      ? projectedEvidence(finals)
+      : createProjection(
+          finals.map(({ id, timestamp, speaker, text }) => ({
+            id,
+            timestamp,
+            speaker,
+            rawText: text,
+          })),
+        ).initial
   const partials = data.turns.filter((turn) => !turn.isFinal)
   const interim = partials.at(-1)
   const captureGaps = [...evidence.captureGaps, ...(data.captureGaps ?? [])]
@@ -47,14 +65,12 @@ function project(data: Revision): Snapshot {
     ...evidence,
     sessionId: data.sessionId,
     completedVersion: data.completedVersion ?? null,
+    orderingUncertain: data.orderingUncertain,
     partials,
     interimText: interim?.text ?? '',
     interimSpeaker: interim?.speaker ?? null,
     isDraining: ['stopped', 'finalizing'].includes(data.status),
-    status:
-      captureGaps.length && data.status === 'complete'
-        ? labels.incomplete
-        : labels[data.status],
+    status: transcriptStatus(data, captureGaps),
     captureGaps,
   })
 }

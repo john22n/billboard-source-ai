@@ -4,6 +4,7 @@ import type { TranscriptItem } from '@/types/sales-call'
 import type { AudioWindow } from './audio-windows'
 import { bareBrand, speechRmsFloor, type Speaker } from './config'
 import { cleanSpeech, partialText, sentences, type Reason } from './speech'
+import type { SpeechTiming } from './twilio-evidence'
 
 export type RawTurn = AudioWindow & {
   id: string
@@ -22,7 +23,10 @@ export type CaptureGap = {
     | 'turn-interrupted'
     | 'all-quarantined'
 }
-type RawRecord = Omit<RawTurn, 'speaker'> & { speaker?: Speaker }
+type RawRecord = Omit<RawTurn, 'speaker' | 'timestamp'> & {
+  speaker?: Speaker
+  timestamp: number | null
+}
 type Quarantine = RawRecord & { reason: Reason; fragment: string }
 
 function freezeItems<T extends object>(items: T[]) {
@@ -52,7 +56,7 @@ function evidence<T extends Pick<Quarantine, 'id' | 'reason' | 'fragment'>>(
   }
 }
 
-function silentStub(text: string, { peakRms, trailingSilenceMs }: AudioWindow) {
+function silentStub(text: string, { peakRms, trailingSilenceMs }: RawRecord) {
   return (
     trailingSilenceMs === undefined &&
     peakRms !== undefined &&
@@ -96,7 +100,7 @@ function removeRepetitions(speech: Fragment[], quarantined: Quarantine[]) {
   })
 }
 
-function prepare(record: RawRecord) {
+function prepare(record: RawRecord, verbatim = false) {
   const fragments: Fragment[] = []
   const rejected: Quarantine[] = []
   if (record.interrupted)
@@ -106,7 +110,7 @@ function prepare(record: RawRecord) {
       fragment: record.rawText,
     })
   else
-    for (const text of sentences(record.rawText)) {
+    for (const text of sentences(record.rawText, verbatim)) {
       if (silentStub(text, record))
         rejected.push({ ...record, reason: 'silence', fragment: text })
       else fragments.push({ text, index: 0, record, speaker: record.speaker })
@@ -147,30 +151,116 @@ function formatSpeech(text: string, speaker?: Speaker) {
   return `${speaker === 'agent' ? 'Sales Rep' : 'Caller'}: ${text}`
 }
 
-export function finalEvidence<
-  T extends { id: string; speaker: Speaker; text: string; timestamp: number },
->(raw: T[], gaps: CaptureGap[]) {
-  const records = raw.map(({ text, ...turn }) => ({ ...turn, rawText: text }))
-  const quarantined: Quarantine[] = []
-  const { lines } = filterTurns(records.map(prepare), quarantined)
-  const turns = raw.flatMap((turn, index) =>
-    lines[index] ? [{ ...turn, text: lines[index] }] : [],
+export type FinalFragment = {
+  id: string
+  speaker: Speaker
+  text: string
+  timestamp: number | null
+  utteranceId?: string
+  orderingUncertain?: boolean
+  timing: SpeechTiming
+}
+
+function hasInterval(timing: SpeechTiming, earliestStart = 0) {
+  return (
+    !!timing?.clock &&
+    timing.startMs !== null &&
+    timing.startMs >= earliestStart &&
+    timing.endMs !== null &&
+    timing.startMs < timing.endMs
   )
+}
+
+function continuous(
+  left: FinalFragment,
+  right: FinalFragment,
+  otherEnd: number,
+) {
+  if (!left.utteranceId || left.utteranceId !== right.utteranceId) return false
+  if (
+    left.speaker !== right.speaker ||
+    left.orderingUncertain ||
+    right.orderingUncertain
+  )
+    return false
+  const a = left.timing
+  const b = right.timing
+  return (
+    hasInterval(a, otherEnd) &&
+    hasInterval(b) &&
+    a.clock === b.clock &&
+    a.endMs === b.startMs
+  )
+}
+
+type ProjectedTurn = Pick<
+  FinalFragment,
+  'id' | 'speaker' | 'text' | 'timestamp'
+>
+
+function rawRecord<T extends ProjectedTurn>({ text, ...turn }: T) {
+  return { ...turn, rawText: text }
+}
+
+export function projectedEvidence<T extends ProjectedTurn>(
+  turns: T[],
+  records: RawRecord[] = turns.map(rawRecord),
+  quarantined: Quarantine[] = [],
+) {
   const formatted = turns
     .map((turn) => formatSpeech(turn.text, turn.speaker))
     .join('\n')
-  const source = evidence(records, quarantined, formatted)
+  return {
+    ...evidence(records, quarantined, formatted),
+    turns: freezeItems(turns),
+    formatted,
+    extractionReady: formatted.length > 50,
+  }
+}
+
+export function finalEvidence<T extends FinalFragment>(
+  raw: T[],
+  gaps: CaptureGap[],
+) {
+  const records = raw.map(rawRecord)
+  const quarantined: Quarantine[] = []
+  const { lines } = filterTurns(
+    records.map((record) => prepare(record, true)),
+    quarantined,
+  )
+  const turns: T[] = []
+  const speakerEnds = {
+    agent: new Map<string, number>(),
+    caller: new Map<string, number>(),
+  }
+  function trackOverlap(turn: T) {
+    const { clock, endMs } = turn.timing ?? {}
+    if (!clock) return 0
+    const ends = speakerEnds[turn.speaker]
+    if (endMs !== null) ends.set(clock, Math.max(ends.get(clock) ?? 0, endMs))
+    const other = turn.speaker === 'agent' ? 'caller' : 'agent'
+    return speakerEnds[other].get(clock) ?? 0
+  }
+  raw.forEach((turn, index) => {
+    const otherEnd = trackOverlap(turn)
+    const text = lines[index]
+    if (!text) return
+    const previous = turns.at(-1)
+    if (previous && lines[index - 1] && continuous(previous, turn, otherEnd)) {
+      previous.text += ` ${text}`
+      previous.timing = { ...previous.timing, endMs: turn.timing.endMs }
+    } else turns.push({ ...turn, text })
+  })
+  const source = projectedEvidence(turns, records, quarantined)
   return {
     ...source,
-    turns,
-    formatted,
     captureGaps: [...gaps, ...source.captureGaps],
   }
 }
 
 export function createProjection(ordered: RawTurn[] = []) {
   const records = ordered.map((turn) => Object.freeze(turn))
-  const prepared = records.map(prepare)
+  const prepared = records.map((record) => prepare(record))
   const visible = new Map<RawTurn, TranscriptItem>()
   const prefixes = [sha256.create().update(encoder.encode('['))]
   let lecture: RawRecord | undefined
@@ -250,7 +340,10 @@ function cleanLines(raw: string, quarantined: Quarantine[]) {
       rawText: line.slice(label?.[0].length ?? 0),
     }
   })
-  return filterTurns(lines.map(prepare), quarantined)
+  return filterTurns(
+    lines.map((record) => prepare(record)),
+    quarantined,
+  )
     .lines.map(
       (text, index) => text && formatSpeech(text, lines[index].speaker),
     )

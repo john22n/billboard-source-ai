@@ -3,7 +3,13 @@ import { z } from 'zod'
 import { serverConfig } from '@/lib/config'
 import type { Speaker } from './config'
 import { finalEvidence, type CaptureGap } from './integrity'
-import { streamedTurns, type Evidence, type TwilioTurn } from './twilio'
+import {
+  mergeSpeech,
+  orderSpeech,
+  streamedTurns,
+  type Evidence,
+  type TwilioTurn,
+} from './twilio'
 
 const channel = z.object({
   participants: z.array(
@@ -21,19 +27,19 @@ const sentence = z.object({
   sid: z.string().min(1),
   mediaChannel: z.number().int(),
   sentenceIndex: z.number().int().nonnegative(),
-  startTime: z.string().nullable(),
+  startTime: z.string().nullish(),
+  endTime: z.string().nullish(),
   transcript: z.string(),
 })
 
-function offset(value: string | null) {
-  if (!value) return 0
+function offset(value: string | null | undefined, origin: number | undefined) {
+  if (!value || !/^(?:\d+:){0,2}\d+(?:\.\d+)?s?$/.test(value)) return null
   const seconds = value
     .replace(/s$/, '')
     .split(':')
     .reduce((total, part) => total * 60 + Number(part), 0)
-  if (!Number.isFinite(seconds) || seconds < 0)
-    throw new Error('Invalid sentence timing')
-  return Math.round(seconds * 1000)
+  const ms = (origin ?? 0) + Math.round(seconds * 1000)
+  return Number.isSafeInteger(ms) ? ms : null
 }
 
 export async function persistedTranscript(row: Evidence) {
@@ -60,7 +66,7 @@ export async function persistedTranscript(row: Evidence) {
       participant.role === 'agent' ? 'agent' : 'caller',
     )
   if (new Set(speakers.values()).size !== participants.length) return null
-  const start = result.mediaStartTime?.getTime() ?? row.spoken_at.getTime()
+  const start = result.mediaStartTime?.getTime()
   const sentences = z
     .array(sentence)
     .parse(await transcript.sentences.list({ pageSize: 1000 }))
@@ -71,27 +77,33 @@ export async function persistedTranscript(row: Evidence) {
 function providerTurns(
   sentences: z.infer<typeof sentence>[],
   speakers: Map<number, Speaker>,
-  start: number,
+  start: number | undefined,
   inbound: Speaker,
 ) {
-  const last = new Map<Speaker, number>()
+  const seen = new Set<string>()
   return sentences
-    .sort((a, b) => a.sentenceIndex - b.sentenceIndex)
+    .sort(
+      (a, b) => a.sentenceIndex - b.sentenceIndex || a.sid.localeCompare(b.sid),
+    )
+    .filter(({ sid }) => !seen.has(sid) && seen.add(sid))
     .map((item): TwilioTurn => {
       const speaker = speakers.get(item.mediaChannel)
       if (!speaker) throw new Error('Unbound transcript participant')
-      const timestamp = Math.max(
-        last.get(speaker) ?? 0,
-        start + offset(item.startTime),
-      )
-      last.set(speaker, timestamp)
+      const startMs = offset(item.startTime, start)
+      const endMs = offset(item.endTime, start)
       return {
         id: item.sid,
         sequenceId: item.sentenceIndex,
         speaker,
         text: item.transcript,
         track: speaker === inbound ? 'inbound_track' : 'outbound_track',
-        timestamp,
+        timing: {
+          source: 'media',
+          clock: start === undefined ? 'media' : 'utc',
+          startMs,
+          endMs,
+        },
+        timestamp: start === undefined ? null : startMs,
         isFinal: true,
       }
     })
@@ -140,34 +152,95 @@ function matchingSpan(live: string[], saved: string[], i: number, j: number) {
       left += ' ' + live[++i]
     else return null
   }
-  return { i, j }
+  return { i, j, phrase: left }
 }
 
-function align(live: TwilioTurn[], saved: TwilioTurn[]) {
+function matchedTurn(
+  saved: TwilioTurn,
+  streams: TwilioTurn[],
+  split: boolean,
+  index: number,
+): TwilioTurn {
+  if (streams.length > 1)
+    return {
+      ...saved,
+      streamMatches: streams.map(({ id, sequenceId, timing }) => ({
+        id,
+        sequenceId,
+        timing,
+      })),
+    }
+  const [stream] = streams
+  if (index > 0) return { ...saved, utteranceId: stream.id }
+  const turn = { ...saved, utteranceId: stream.id, streamTiming: stream.timing }
+  if (!split && saved.timing?.startMs == null && stream.timestamp !== null) {
+    turn.timing = stream.timing
+    turn.timestamp = stream.timestamp
+  }
+  return turn
+}
+
+function withinMatchWindow(
+  stream: TwilioTurn,
+  saved: TwilioTurn,
+  callback: number | undefined,
+  phrase: string,
+) {
+  if (saved.timestamp === null) return true
+  if (stream.timestamp !== null)
+    return Math.abs(stream.timestamp - saved.timestamp) <= 5000
+  if (callback === undefined) return true
+  if (saved.timestamp > callback + 5000) return false
+  const shortPhrase = phrase.split(' ', 3).length <= 2
+  return (
+    !shortPhrase || callback <= (saved.timing?.endMs ?? saved.timestamp) + 5000
+  )
+}
+
+function align(
+  live: TwilioTurn[],
+  saved: TwilioTurn[],
+  callbacks: Map<number, number>,
+) {
   const streamWords = live.map(words),
     savedWords = saved.map(words)
-  const extras: TwilioTurn[] = []
+  const turns: TwilioTurn[] = []
   const unmatched = new Set(saved)
-  const anchors = new Map<number, number>()
+  const anchors = new Map<number, number | null>()
   let next = 0
+  let pending = 0
   for (let i = 0; i < live.length; i++) {
     let match = null
     for (let j = next; j < saved.length && !match; j++) {
-      if (Math.abs(live[i].timestamp - saved[j].timestamp) > 5000) continue
       const span = matchingSpan(streamWords, savedWords, i, j)
       if (!span) continue
-      saved.slice(j, span.j + 1).forEach((turn) => unmatched.delete(turn))
+      if (
+        !withinMatchWindow(
+          live[i],
+          saved[j],
+          callbacks.get(live[i].sequenceId),
+          span.phrase,
+        )
+      )
+        continue
+      turns.push(...mergeSpeech(saved.slice(next, j), live.slice(pending, i)))
+      const streams = live.slice(i, span.i + 1)
+      saved.slice(j, span.j + 1).forEach((turn, index) => {
+        unmatched.delete(turn)
+        turns.push(matchedTurn(turn, streams, span.j > j, index))
+      })
       anchors.set(live[i].sequenceId, saved[j].timestamp)
       anchors.set(live[span.i].sequenceId, saved[span.j].timestamp)
       match = span
     }
-    if (!match) extras.push(live[i])
-    else {
+    if (match) {
       i = match.i
+      pending = i + 1
       next = match.j + 1
     }
   }
-  return { turns: [...saved, ...extras], unmatched, anchors }
+  turns.push(...mergeSpeech(saved.slice(next), live.slice(pending)))
+  return { turns, unmatched, anchors }
 }
 
 function unavailableTracks(
@@ -200,11 +273,20 @@ function missingEvents(rows: Evidence[], channels: ReturnType<typeof align>[]) {
     const before = rows[i - 1],
       after = rows[i]
     let missing = after.sequence_id - before.sequence_id - 1
-    const from = anchors.get(before.sequence_id) ?? before.spoken_at.getTime()
-    const to = anchors.get(after.sequence_id) ?? after.spoken_at.getTime()
+    const from =
+      anchors.get(before.sequence_id) ??
+      before.speech_at?.getTime() ??
+      before.occurred_at.getTime()
+    const to =
+      anchors.get(after.sequence_id) ??
+      after.speech_at?.getTime() ??
+      after.occurred_at.getTime()
     while (missing-- > 0) {
       const index = candidates.findIndex(
-        (turn) => turn.timestamp > from && turn.timestamp < to,
+        (turn) =>
+          turn.timestamp !== null &&
+          turn.timestamp > from &&
+          turn.timestamp < to,
       )
       if (index < 0) return true
       candidates.splice(index, 1)
@@ -238,20 +320,19 @@ export function reconcile(
   saved: Persisted,
 ) {
   const live = streamedTurns(sessionId, rows)
+  const callbacks = new Map(
+    rows.map((row) => [row.sequence_id, row.occurred_at?.getTime()]),
+  )
   const channels = (['agent', 'caller'] as const).map((speaker) =>
     align(
       live.filter((turn) => turn.speaker === speaker),
       saved?.turns.filter((turn) => turn.speaker === speaker) ?? [],
+      callbacks,
     ),
   )
-  const turns = channels
-    .flatMap((c) => c.turns)
-    .sort(
-      (a, b) =>
-        a.timestamp - b.timestamp ||
-        a.sequenceId - b.sequenceId ||
-        a.id.localeCompare(b.id),
-    )
+  const { turns, orderingUncertain } = orderSpeech(
+    channels.flatMap((c) => c.turns),
+  )
   const gaps = gapsFor(rows, saved, channels)
-  return finalEvidence(turns, gaps)
+  return { ...finalEvidence(turns, gaps), orderingUncertain }
 }
