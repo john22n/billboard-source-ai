@@ -1,6 +1,5 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 import { recordCallAnswer } from '@/lib/taskrouter-call-state'
-import { disconnectTwilioTranscription } from '@/packages/call-transcription/server'
 
 export async function POST(req: Request) {
   if (!(await isValidTwilioWebhook(req)))
@@ -24,12 +23,6 @@ export async function POST(req: Request) {
     ) {
       await recordCallAnswer(req, formData, 'browser')
     }
-
-    if (formData.get('CallStatus') === 'completed')
-      await disconnectTwilioTranscription(
-        url.searchParams.get('taskSid'),
-        formData,
-      )
 
     return new Response(null, { status: 204 })
   } catch {

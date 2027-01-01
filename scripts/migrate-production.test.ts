@@ -84,7 +84,6 @@ beforeAll(async () => {
   }
   await source.query(`DROP FUNCTION email_attribution_at(timestamptz);
     DROP VIEW email_manifest_observations;
-    DROP TABLE call_transcription_versions,call_transcription_events,call_transcription_sessions;
     DROP TABLE historical_lead_runs;
     DROP TABLE call_assessments,lead_email_versions,lead_note_versions,lead_document_attachments,lead_documents,lead_capture_runs,lead_records;
     DROP TABLE lead_tracking_history,lead_tracking_inbox,lead_tracking_state;

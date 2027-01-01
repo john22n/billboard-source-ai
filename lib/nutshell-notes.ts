@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { after } from 'next/server'
 import type { NoteDelivery } from '@/types/note-delivery'
 import {
   claimLeadNoteRetry,
@@ -12,11 +14,22 @@ import { nutshellRequest } from './nutshell'
 export const noteHash = (text: string) =>
   createHash('sha256').update(text).digest('hex')
 
+export function noteDeliveryResponse(
+  leadId: number,
+  text: string,
+  noteDelivery: NoteDelivery | undefined,
+  recoverable: boolean,
+) {
+  if (!recoverable || !noteDelivery || noteDelivery.state === 'verified')
+    return { noteDelivery }
+  return { noteDelivery, noteRecovery: { leadId, text } }
+}
+
 async function reconcileLeadNote(
   leadId: number,
   text: string,
   credentials: string,
-  result: NoteDelivery & { conflict?: boolean },
+  result: NoteDelivery,
 ) {
   const response = await nutshellRequest('getLead', { leadId }, credentials)
   const lead = response.result
@@ -33,8 +46,7 @@ async function reconcileLeadNote(
   if (matches.length === 1) {
     result.noteId = matches[0].id
     result.state = 'verified'
-  } else if (lead.notes.length && result.conflict === false)
-    result.conflict = true
+  }
   return matches.length
 }
 
@@ -53,6 +65,10 @@ async function createAndVerifyNote(
     credentials,
   )
   if (response.error) {
+    console.error('Nutshell rejected lead note', {
+      leadId,
+      code: Number.isInteger(response.error.code) ? response.error.code : null,
+    })
     result.state = 'rejected'
     return
   }
@@ -61,17 +77,15 @@ async function createAndVerifyNote(
   await reconcileLeadNote(leadId, text, credentials, result)
 }
 
-export async function deliverLeadNote(
+async function deliverLeadNote(
   leadId: number,
   text: string,
   credentials: string,
   previous?: NoteDelivery,
   allowWrite = false,
-  mode: 'standard' | 'live' = 'standard',
-): Promise<NoteDelivery & { conflict?: boolean }> {
-  const result: NoteDelivery & { conflict?: boolean } = {
+): Promise<NoteDelivery> {
+  const result: NoteDelivery = {
     state: 'unknown',
-    conflict: mode === 'live' ? false : undefined,
     noteId: previous?.noteId ?? null,
     contentHash: noteHash(text),
     checkedAt: new Date().toISOString(),
@@ -79,11 +93,8 @@ export async function deliverLeadNote(
   try {
     if (previous) {
       if (previous.contentHash !== result.contentHash) return result
-      if (previous.state === 'rejected') result.state = 'rejected'
       if (await reconcileLeadNote(leadId, text, credentials, result))
         return result
-      result.state = 'unknown'
-      if (result.conflict) return result
     }
     if (!allowWrite) return result
     await createAndVerifyNote(leadId, text, credentials, result)
@@ -91,12 +102,51 @@ export async function deliverLeadNote(
   return result
 }
 
-export async function deliverInitialLeadNote(options: {
-  lead: Parameters<typeof upsertNutshellLead>[0]
+type InitialNote = {
+  lead: Parameters<typeof upsertNutshellLead>[0] & { createdByUserId: string }
   text: string
   credentials: string
   hasTranscript: boolean
-}): Promise<{ noteDelivery?: NoteDelivery; recoverable: boolean }> {
+}
+
+export async function deliverInitialLeadNote(options: InitialNote) {
+  const initial = await attemptInitialNote(options)
+  if (!initial.noteDelivery || initial.noteDelivery.state === 'verified')
+    return initial
+  const { lead, text, credentials } = options
+  const leadId = lead.nutshellLeadId
+  async function retryDelivery() {
+    let persisted = initial.recoverable
+    for (const wait of [500, 2000]) {
+      await delay(wait)
+      if (!persisted) {
+        const retry = await attemptInitialNote(options)
+        persisted = retry.recoverable
+        if (retry.noteDelivery?.state === 'verified') return
+        continue
+      }
+      const result = await recoverLeadNote({
+        leadId,
+        userId: lead.createdByUserId,
+        text,
+        credentials,
+      }).catch(() => null)
+      if (result?.status === 'ok' && result.noteDelivery.state === 'verified')
+        return
+    }
+    console.error('Nutshell note delivery unresolved', { leadId })
+  }
+  try {
+    after(retryDelivery)
+  } catch {
+    await retryDelivery()
+  }
+  return initial
+}
+
+async function attemptInitialNote(
+  options: InitialNote,
+): Promise<{ noteDelivery?: NoteDelivery; recoverable: boolean }> {
   const { lead, text, credentials, hasTranscript } = options
   let noteDelivery: NoteDelivery | undefined = text
     ? {

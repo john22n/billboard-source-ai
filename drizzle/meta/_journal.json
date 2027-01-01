@@ -239,34 +239,6 @@
       "when": 1798415665578,
       "tag": "0033_historical_lead_runs",
       "breakpoints": true
-    },
-    {
-      "idx": 34,
-      "version": "7",
-      "when": 1798651669399,
-      "tag": "0034_call_transcription",
-      "breakpoints": true
-    },
-    {
-      "idx": 35,
-      "version": "7",
-      "when": 1798653168860,
-      "tag": "0035_finalize_transcriptions",
-      "breakpoints": true
-    },
-    {
-      "idx": 36,
-      "version": "7",
-      "when": 1798656219839,
-      "tag": "0036_deliver_transcripts",
-      "breakpoints": true
-    },
-    {
-      "idx": 37,
-      "version": "7",
-      "when": 1798658396420,
-      "tag": "0037_recover_transcript_delivery",
-      "breakpoints": true
     }
   ]
 }

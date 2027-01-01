@@ -117,7 +117,6 @@ describe('call status shared by the cell and site', () => {
       call_offer: {
         workerSid: 'WK-rep',
         reservationSid: 'WR-offer',
-        transcriptionSession: 'WR-offer',
         status: 'ringing',
         channel: null,
       },
@@ -267,7 +266,6 @@ describe('call status shared by the cell and site', () => {
     expect(answered.currentCall).toMatchObject({
       status: 'answered',
       channel: 'cell',
-      transcriptionSession: 'WR-offer',
       callerFrom: '+13035550123',
     })
 
