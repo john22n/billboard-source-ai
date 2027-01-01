@@ -3,7 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { createLiveCallTranscription } from '@/packages/call-transcription/live'
-import { useLiveTranscription } from './useLiveTranscription'
+import { useOpenAITranscription } from './useOpenAITranscription'
 
 vi.mock('@/packages/call-transcription/live', { spy: true })
 
@@ -13,7 +13,7 @@ it('subscribes to the same controller across renders and stops it on unmount', a
   let transcript = ''
   const statusChanged = vi.fn()
   function Harness() {
-    transcript = useLiveTranscription({
+    transcript = useOpenAITranscription({
       onStatusChange: (status) => statusChanged(status),
     }).formatted
     return null
@@ -40,40 +40,6 @@ it('subscribes to the same controller across renders and stops it on unmount', a
     await act(async () => root.unmount())
     expect(controller.getSnapshot().status).toBe('')
   } finally {
-    vi.unstubAllGlobals()
-  }
-})
-
-it('never obtains audio or requests an OpenAI token for a pinned Twilio session even if unavailable', async () => {
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const request = vi.fn().mockResolvedValue(new Response(null, { status: 503 }))
-  vi.stubGlobal('fetch', request)
-  const root = createRoot(document.createElement('div'))
-  let start!: ReturnType<typeof useLiveTranscription>['startTranscription']
-  function Harness() {
-    start = useLiveTranscription().startTranscription
-    return null
-  }
-  const stream = vi.fn(() => ({
-    getAudioTracks: () => [{ readyState: 'live' }],
-  }))
-  try {
-    await act(async () => root.render(createElement(Harness)))
-    await act(async () =>
-      start({
-        parameters: { CallSid: 'CAbrowser' },
-        customParameters: new Map([['transcriptionSession', 'WRaccepted']]),
-        getRemoteStream: stream,
-        getLocalStream: stream,
-      } as unknown as Parameters<typeof start>[0]),
-    )
-    expect(request).not.toHaveBeenCalledWith(
-      expect.stringContaining('/api/token'),
-      expect.anything(),
-    )
-    expect(stream).not.toHaveBeenCalled()
-  } finally {
-    await act(async () => root.unmount())
     vi.unstubAllGlobals()
   }
 })

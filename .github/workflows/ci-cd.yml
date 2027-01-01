@@ -44,8 +44,6 @@ jobs:
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
       - run: pnpm exec drizzle-kit check
       - run: pnpm test:db
-      - name: Replay signed Twilio callbacks on disposable PostgreSQL
-        run: TEST_VOICE_POSTGRES=1 pg_virtualenv pnpm exec vitest run app/api/taskrouter/client-status/transcription.test.ts
       - name: Verify PostgreSQL runtime with a non-owner role
         run: pnpm test:db:runtime
       - name: Rehearse guarded production import on disposable databases

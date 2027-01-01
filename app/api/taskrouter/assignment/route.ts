@@ -72,25 +72,6 @@ function simultaneousRingResponse(
   })
 }
 
-function callInvitation(
-  destination: string,
-  reservationSid: string,
-  cellPhone: string | null,
-  parentCallSid?: string,
-) {
-  const mode = cellPhone && parentCallSid ? 'simultaneous' : 'conference'
-  if (
-    mode !== 'conference' ||
-    !parentCallSid ||
-    !destination.startsWith('client:') ||
-    !serverConfig.twilio.liveTranscriptionEnabled
-  )
-    return { mode, to: destination, transcriptionSession: undefined }
-  const uri = new URL(destination)
-  uri.searchParams.set('transcriptionSession', reservationSid)
-  return { mode, to: uri.toString(), transcriptionSession: reservationSid }
-}
-
 export async function POST(req: Request) {
   if (!(await isValidTwilioWebhook(req))) {
     return new Response('Forbidden', { status: 403 })
@@ -149,12 +130,6 @@ export async function POST(req: Request) {
     }
 
     const cellPhone = await getUserCellPhoneByEmail(workerAttrs.email)
-    const { mode, to, transcriptionSession } = callInvitation(
-      workerAttrs.contact_uri || `client:${workerAttrs.email}`,
-      reservationSid,
-      cellPhone,
-      taskAttrs.call_sid,
-    )
 
     {
       const attemptedWorkers = Array.isArray(taskAttrs.excluded_workers)
@@ -178,8 +153,7 @@ export async function POST(req: Request) {
           reservationSid,
           status: 'ringing',
           channel: null,
-          mode,
-          transcriptionSession,
+          mode: cellPhone && taskAttrs.call_sid ? 'simultaneous' : 'conference',
         },
         direct_fallback_offered:
           taskAttrs.direct_fallback_offered === true || isDirectFallback,
@@ -226,7 +200,7 @@ export async function POST(req: Request) {
 
     const instruction = {
       instruction: 'conference',
-      to,
+      to: workerAttrs.contact_uri || `client:${workerAttrs.email}`,
       from: taskAttrs.from || serverConfig.twilio.mainNumber || '+18338547126',
       post_work_activity_sid: availableActivitySid,
       timeout: 15,

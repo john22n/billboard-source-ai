@@ -91,12 +91,12 @@ function boilerplate(text: string, next: string): Reason | undefined {
   if (promotion.test(text)) return 'lecture'
 }
 
-export function sentences(raw: string, verbatim = false) {
-  const parts = raw
+export function sentences(raw: string) {
+  return raw
     .trim()
     .split(/(?<!\b[A-Z]\.[A-Z]\.[A-Z]\.)(?<=[.!?])\s+|\r?\n+/i)
     .filter(Boolean)
-  return verbatim ? parts : parts.map(repair)
+    .map(repair)
 }
 
 type Sentence = {

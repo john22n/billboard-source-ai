@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { hasSavedMarketInquiry } from '@/lib/dal'
-import { sanitizeCallTranscript } from '@/packages/call-transcription/server'
 import {
-  linkSubmission,
-  releaseSubmission,
-  reserveSubmission,
-} from '@/packages/call-transcription/delivery'
+  sanitizeCallTranscript,
+  speakerNames,
+} from '@/packages/call-transcription/server'
 import { nutshellRequest } from '@/lib/nutshell'
-import { deliverInitialLeadNote } from '@/lib/nutshell-notes'
+import {
+  deliverInitialLeadNote,
+  noteDeliveryResponse,
+} from '@/lib/nutshell-notes'
 import { submittedIntake } from '@/lib/submitted-intake'
 import {
   imageReceiptData,
@@ -36,7 +37,6 @@ interface ContactInfo {
 }
 
 interface NutshellLeadRequest {
-  transcriptionSessionId?: string
   mockupImage?: MockupImage
   name: string
   position: string
@@ -80,6 +80,8 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
+  allQuarantined?: boolean
+  affectedSpeakers?: (typeof speakerNames)[keyof typeof speakerNames][]
 }
 
 function validationError(data: NutshellLeadRequest) {
@@ -391,7 +393,7 @@ function buildCustomFields(data: NutshellLeadRequest) {
   return fields
 }
 
-function buildNote(data: NutshellLeadRequest) {
+function buildNoteDetails(data: NutshellLeadRequest) {
   const parts: string[] = []
   if (data.accomplishDetails) parts.push(`Goals: ${data.accomplishDetails}`)
   if (data.targetAudience) parts.push(`Target Audience: ${data.targetAudience}`)
@@ -401,8 +403,26 @@ function buildNote(data: NutshellLeadRequest) {
     parts.push(`Years in Business: ${data.yearsInBusiness}`)
   if (data.website) parts.push('Has Website: Yes')
   if (data.sendOver?.length) parts.push(`Sending: ${data.sendOver.join(', ')}`)
+  return parts
+}
+
+function buildNote(data: NutshellLeadRequest, hadTranscript: boolean) {
+  const parts = buildNoteDetails(data)
+  const affected = Object.values(speakerNames).filter(
+    (label) =>
+      Array.isArray(data.affectedSpeakers) &&
+      data.affectedSpeakers.includes(label),
+  )
+  if (affected.length)
+    parts.push(
+      `[Incomplete transcript: ${affected.join(' and ')} audio may be missing.]`,
+    )
   if (data.transcript?.trim())
     parts.push('', '--- CALL TRANSCRIPT ---', '', data.transcript.trim())
+  else if (data.allQuarantined === true || hadTranscript)
+    parts.push(
+      '[Incomplete transcript: No usable dialogue remained after filtering.]',
+    )
   return parts
 }
 
@@ -454,8 +474,7 @@ function buildLeadPayload(options: {
   return { lead, description }
 }
 
-type PreparedLead = {
-  transcriptionSessionId?: string
+async function createLeadAndPersist(options: {
   capture: NonNullable<Awaited<ReturnType<typeof submittedIntake>>>
   lead: Record<string, unknown>
   description: string
@@ -467,16 +486,21 @@ type PreparedLead = {
   contactIds: number[]
   accountId: number | null
   mockupImage?: MockupImage
-}
-
-async function createLeadAndPersist(options: PreparedLead) {
-  const { lead, credentials } = options
+}) {
+  const {
+    lead,
+    description,
+    noteParts,
+    credentials,
+    userEmail,
+    session,
+    contactIds,
+    accountId,
+  } = options
   const result = await nutshellRequest('newLead', { lead }, credentials).catch(
     () => null,
   )
   if (result?.error) {
-    if (options.transcriptionSessionId)
-      await releaseSubmission(options.transcriptionSessionId)
     return NextResponse.json(
       { error: result.error.message || 'Failed to create lead in Nutshell' },
       { status: 400 },
@@ -486,91 +510,57 @@ async function createLeadAndPersist(options: PreparedLead) {
   if (!leadId) {
     return NextResponse.json(
       {
-        error: options.transcriptionSessionId
-          ? 'Creation could not be confirmed. This call is held for review.'
-          : 'Creation could not be confirmed. Check Nutshell before resubmitting.',
+        error:
+          'Creation could not be confirmed. Check Nutshell before resubmitting.',
       },
       { status: 502 },
     )
   }
-  return persistCreatedLead(options, leadId)
-}
-
-async function persistCreatedLead(options: PreparedLead, leadId: number) {
-  const {
-    description,
-    noteParts,
+  const noteText = noteParts.join('\n')
+  const { noteDelivery, recoverable } = await deliverInitialLeadNote({
+    lead: {
+      ...options.capture,
+      nutshellLeadId: leadId,
+      description,
+      status: 0,
+      assigneeEmail: userEmail,
+      createdByUserId: session.userId,
+      nutshellCreatedAt: new Date(),
+      platformCreatedAt: new Date(),
+    },
+    text: noteText,
     credentials,
-    userEmail,
-    session,
-    contactIds,
-    accountId,
-  } = options
-  const noteText = options.transcriptionSessionId ? '' : noteParts.join('\n')
-  const lead = {
-    ...options.capture,
-    nutshellLeadId: leadId,
-    description,
-    status: 0,
-    assigneeEmail: userEmail,
-    createdByUserId: session.userId,
-    nutshellCreatedAt: new Date(),
-    platformCreatedAt: new Date(),
+    hasTranscript: options.hasTranscript,
+  })
+  let imageAttachmentFailed = false
+  let imageAttachmentReceipt: string | undefined
+  if (options.mockupImage) {
+    try {
+      imageAttachmentReceipt = await signArtifact(
+        session,
+        'attachment',
+        imageReceiptData(options.mockupImage),
+        options.mockupImage.advertiser,
+        `${leadId}:${options.mockupImage.id}`,
+      )
+      await attachMockup(leadId, options.mockupImage, credentials)
+    } catch {
+      imageAttachmentFailed = true
+    }
   }
-  const { noteDelivery, recoverable } = options.transcriptionSessionId
-    ? await linkSubmission(options.transcriptionSessionId, {
-        email: userEmail,
-        details: noteParts,
-        lead,
-      })
-    : await deliverInitialLeadNote({
-        lead,
-        text: noteText,
-        credentials,
-        hasTranscript: options.hasTranscript,
-      })
-  const { imageAttachmentFailed, imageAttachmentReceipt } =
-    await attachLeadImage(options, leadId)
   return NextResponse.json({
     success: true,
-    transcriptDelivery: options.transcriptionSessionId ? 'pending' : undefined,
     captureGap: !recoverable,
     leadId,
     contactIds,
     accountId,
     imageAttachmentFailed,
     imageAttachmentReceipt,
-    noteDelivery,
-    noteRecovery:
-      noteDelivery && noteDelivery.state !== 'verified' && recoverable
-        ? { leadId, text: noteText }
-        : undefined,
+    ...noteDeliveryResponse(leadId, noteText, noteDelivery, recoverable),
     message: imageAttachmentFailed
       ? 'Lead created; one or more images could not be attached'
       : 'Lead created successfully in Nutshell',
   })
-}
-
-async function attachLeadImage(
-  { mockupImage, session, credentials }: PreparedLead,
-  leadId: number,
-) {
-  let imageAttachmentReceipt: string | undefined
-  try {
-    if (mockupImage) {
-      imageAttachmentReceipt = await signArtifact(
-        session,
-        'attachment',
-        imageReceiptData(mockupImage),
-        mockupImage.advertiser,
-        `${leadId}:${mockupImage.id}`,
-      )
-      await attachMockup(leadId, mockupImage, credentials)
-    }
-    return { imageAttachmentReceipt, imageAttachmentFailed: false }
-  } catch {
-    return { imageAttachmentReceipt, imageAttachmentFailed: true }
-  }
 }
 
 async function preflightIntake(
@@ -609,54 +599,7 @@ async function preflightIntake(
   }
 }
 
-async function preflightMockup(
-  data: NutshellLeadRequest,
-  session: MockupSession,
-) {
-  if (!data.mockupImage) return
-  const image = imageSchema.safeParse(data.mockupImage)
-  if (!image.success || !sameAdvertiser(data.entityName, image.data.advertiser))
-    return NextResponse.json(
-      {
-        error:
-          'The selected mockup belongs to a different advertiser. Restart the Art Mockup Wizard before submitting.',
-      },
-      { status: 400 },
-    )
-  try {
-    await verifyImage(session, image.data)
-  } catch {
-    return NextResponse.json(
-      {
-        error:
-          'This mockup is no longer valid for this session. Download it, then restart the wizard.',
-      },
-      { status: 400 },
-    )
-  }
-}
-
-async function preflightCall(
-  id: string | undefined,
-  session: MockupSession & { email: string },
-  details: string[],
-) {
-  if (id === undefined) return
-  const claim = await reserveSubmission(id, session.userId, {
-    email: session.email,
-    details,
-  })
-  if (claim === 'forbidden')
-    return NextResponse.json({ error: 'Call unavailable' }, { status: 403 })
-  if (claim === 'duplicate')
-    return NextResponse.json(
-      { error: 'Call already submitted' },
-      { status: 409 },
-    )
-}
-
 export async function POST(req: NextRequest) {
-  let preparingSession: string | undefined
   try {
     const session = await getSession()
     if (!session)
@@ -665,12 +608,35 @@ export async function POST(req: NextRequest) {
     const data: NutshellLeadRequest = await req.json()
     const invalid = validationError(data)
     if (invalid) return invalid
-    if (data.transcriptionSessionId !== undefined) data.transcript = ''
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
-    data.transcript = sanitizeCallTranscript(data.transcript ?? '')
-    const mockupError = await preflightMockup(data, session)
-    if (mockupError) return mockupError
+    const originalTranscript = data.transcript ?? ''
+    data.transcript = sanitizeCallTranscript(originalTranscript)
+    if (data.mockupImage) {
+      const image = imageSchema.safeParse(data.mockupImage)
+      if (
+        !image.success ||
+        !sameAdvertiser(data.entityName, image.data.advertiser)
+      )
+        return NextResponse.json(
+          {
+            error:
+              'The selected mockup belongs to a different advertiser. Restart the Art Mockup Wizard before submitting.',
+          },
+          { status: 400 },
+        )
+      try {
+        await verifyImage(session, image.data)
+      } catch {
+        return NextResponse.json(
+          {
+            error:
+              'This mockup is no longer valid for this session. Download it, then restart the wizard.',
+          },
+          { status: 400 },
+        )
+      }
+    }
 
     let apiKey: string
     try {
@@ -680,14 +646,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(configErrorResponseBody(error), { status: 500 })
     }
     const credentials = Buffer.from(`${userEmail}:${apiKey}`).toString('base64')
-    const noteParts = buildNote(data)
-    const callError = await preflightCall(
-      data.transcriptionSessionId,
-      session,
-      noteParts,
-    )
-    if (callError) return callError
-    preparingSession = data.transcriptionSessionId
     const user = await resolveNutshellUser(userEmail, credentials)
     if (user.error) return user.error
 
@@ -696,6 +654,7 @@ export async function POST(req: NextRequest) {
     const tags = buildTags(data)
     const pipeline = await resolvePipeline(credentials)
     const customFields = buildCustomFields(data)
+    const noteParts = buildNote(data, !!originalTranscript.trim())
     const sourceId = await resolveSource(credentials)
     const { lead, description } = buildLeadPayload({
       data,
@@ -707,9 +666,7 @@ export async function POST(req: NextRequest) {
       sourceId,
       customFields,
     })
-    preparingSession = undefined
     return await createLeadAndPersist({
-      transcriptionSessionId: data.transcriptionSessionId,
       capture,
       lead,
       description,
@@ -728,10 +685,5 @@ export async function POST(req: NextRequest) {
       { error: 'Failed to create lead in Nutshell' },
       { status: 500 },
     )
-  } finally {
-    if (preparingSession)
-      await releaseSubmission(preparingSession).catch(() =>
-        console.error('Could not release submission'),
-      )
   }
 }

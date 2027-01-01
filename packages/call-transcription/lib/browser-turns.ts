@@ -54,13 +54,20 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
   const completed = new Set<string>()
   const deltas = new Map<string, string>()
 
+  function reportMissingSpeech(window?: AudioWindow) {
+    if (window && audio.heardSpeech(window)) gap('transcription-failed')
+  }
+
   function complete(id: string, transcript?: string) {
     completed.add(id)
     const rawText = transcript ?? deltas.get(id) ?? ''
     deltas.delete(id)
+    const window = audio.complete(id)
+    if (transcript === undefined) gap('transcription-failed')
+    else if (!rawText.trim()) reportMissingSpeech(window)
     update({
       id,
-      window: audio.complete(id),
+      window,
       rawText,
       state: transcript === undefined ? 'interrupted' : 'final',
     })
@@ -76,7 +83,7 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
     const { data: event } = realtimeEvent.safeParse(message)
     if (!event) return
     if (event.type === 'error') {
-      audio.reject(event.error)
+      reportMissingSpeech(audio.reject(event.error))
       return gap('realtime-error')
     }
     const id = event.item_id
@@ -89,7 +96,6 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
       case 'conversation.item.input_audio_transcription.delta':
         return partial(id, event.delta)
       case 'conversation.item.input_audio_transcription.failed':
-        gap('transcription-failed')
         return complete(id)
       case 'conversation.item.input_audio_transcription.completed':
         return complete(id, event.transcript)
@@ -105,6 +111,8 @@ export function trackTurns({ sample, commit, gap, update }: Options) {
 
   return {
     tick: audio.tick,
+    setupSpeech: audio.setupSpeech,
+    stalled: audio.stalled,
     receive,
     finish,
     flush: audio.flush,

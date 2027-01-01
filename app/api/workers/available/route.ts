@@ -98,38 +98,6 @@ function rosterWorker(
   }
 }
 
-function currentSession(
-  offer: NonNullable<ReturnType<typeof readCallOffer>>,
-  ambiguous: boolean,
-) {
-  if (offer.status !== 'answered' || !offer.transcriptionSession) return
-  if (ambiguous || offer.transcriptionSession !== offer.reservationSid) {
-    console.error('Ambiguous current call; withholding transcription')
-    return
-  }
-  return offer.transcriptionSession
-}
-
-function callsByWorker(tasks: { sid: string; attributes: string }[]) {
-  const calls = new Map<string, CurrentCall>()
-  for (const task of tasks) {
-    try {
-      const attributes = JSON.parse(task.attributes || '{}')
-      const offer = readCallOffer(attributes)
-      if (!offer || typeof attributes.call_sid !== 'string') continue
-      calls.set(offer.workerSid, {
-        taskSid: task.sid,
-        callSid: attributes.call_sid,
-        callerFrom: typeof attributes.from === 'string' ? attributes.from : '',
-        status: offer.status,
-        channel: offer.channel,
-        transcriptionSession: currentSession(offer, calls.has(offer.workerSid)),
-      })
-    } catch {}
-  }
-  return calls
-}
-
 async function fetchWorkers(): Promise<WorkerSnapshot> {
   if (cachedWorkers && cachedWorkers.expiresAt > Date.now()) {
     return cachedWorkers.snapshot
@@ -164,7 +132,22 @@ async function fetchWorkers(): Promise<WorkerSnapshot> {
       }),
     ])
 
-    const calls = callsByWorker(tasks)
+    const calls = new Map<string, CurrentCall>()
+    for (const task of tasks) {
+      try {
+        const attributes = JSON.parse(task.attributes || '{}')
+        const offer = readCallOffer(attributes)
+        if (!offer || typeof attributes.call_sid !== 'string') continue
+        calls.set(offer.workerSid, {
+          taskSid: task.sid,
+          callSid: attributes.call_sid,
+          callerFrom:
+            typeof attributes.from === 'string' ? attributes.from : '',
+          status: offer.status,
+          channel: offer.channel,
+        })
+      } catch {}
+    }
 
     const roster = {
       emails: new Set(users.map((entry) => entry.email.toLowerCase())),
@@ -194,11 +177,7 @@ async function fetchWorkers(): Promise<WorkerSnapshot> {
 
     for (const worker of twilioWorkers) {
       const call = calls.get(worker.sid)
-      if (call)
-        calls.set(workerEmail(worker).toLowerCase(), {
-          ...call,
-          transcriptionSession: undefined,
-        })
+      if (call) calls.set(workerEmail(worker).toLowerCase(), call)
     }
     const snapshot = { workers, calls }
     cachedWorkers = { snapshot, expiresAt: Date.now() + CACHE_TTL_MS }

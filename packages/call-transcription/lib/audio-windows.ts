@@ -29,6 +29,8 @@ export function trackAudioWindows(
 ) {
   const pending = new Map<string, AudioWindow>()
   const acknowledged = new Map<string, AudioWindow>()
+  const awaitingResponseSince = new WeakMap<AudioWindow, number>()
+  const speechWindows = new WeakSet<AudioWindow>()
   const isSpeech = createSpeechDetector()
   let sequence = 0
   let windowStartedAt = Date.now()
@@ -59,7 +61,7 @@ export function trackAudioWindows(
 
   function current(): AudioWindow {
     const now = Date.now()
-    return {
+    const window = {
       timestamp: speechStartedAt ?? now,
       peakRms: missingSamples ? undefined : peakRms,
       windowMs: now - windowStartedAt,
@@ -68,6 +70,8 @@ export function trackAudioWindows(
           ? undefined
           : now - lastVoiceAt,
     }
+    if (lastVoiceAt !== undefined) speechWindows.add(window)
+    return window
   }
 
   function reset() {
@@ -88,7 +92,9 @@ export function trackAudioWindows(
 
   function commitWindow() {
     const eventId = `commit-${++sequence}`
-    pending.set(eventId, current())
+    const window = current()
+    awaitingResponseSince.set(window, Date.now())
+    pending.set(eventId, window)
     reset()
     commit(eventId)
   }
@@ -104,8 +110,12 @@ export function trackAudioWindows(
   function reject(
     error?: { event_id?: string | null; code?: string | null } | null,
   ) {
-    if (error?.event_id) pending.delete(error.event_id)
-    else if (error?.code === 'input_audio_buffer_commit_empty') takePending()
+    if (error?.event_id) {
+      const window = pending.get(error.event_id)
+      pending.delete(error.event_id)
+      return window
+    }
+    if (error?.code === 'input_audio_buffer_commit_empty') return takePending()
   }
 
   function acknowledge(id: string) {
@@ -126,6 +136,19 @@ export function trackAudioWindows(
 
   return {
     tick,
+    heardSpeech: (window: AudioWindow) => speechWindows.has(window),
+    setupSpeech() {
+      measure()
+      const heardSpeech = speechStartedAt !== undefined
+      reset()
+      return heardSpeech
+    },
+    stalled() {
+      const cutoff = Date.now() - 20000
+      return [...pending.values(), ...acknowledged.values()].some(
+        (window) => (awaitingResponseSince.get(window) ?? Infinity) <= cutoff,
+      )
+    },
     flush() {
       capturing = false
       if (speechStartedAt !== undefined || missingSamples) commitWindow()

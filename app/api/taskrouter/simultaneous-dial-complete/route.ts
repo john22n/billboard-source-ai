@@ -1,7 +1,6 @@
 import { isValidTwilioWebhook } from '@/lib/twilio-webhook'
 
 import twilio from 'twilio'
-import { z } from 'zod'
 import {
   recordAcceptedAttempt,
   recordMissedAttempt,
@@ -12,10 +11,6 @@ import {
   computeMissedAttemptRouting,
 } from '@/lib/taskrouter-retry-routing'
 import { serverConfig } from '@/lib/config'
-import {
-  disconnectTwilioTranscription,
-  startTwilioTranscription,
-} from '@/packages/call-transcription/server'
 
 const HANGUP_TWIML =
   '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
@@ -207,35 +202,6 @@ async function fetchAndCompleteMissedTask(
   }
 }
 
-async function closeBridgedDial(query: URLSearchParams, form: FormData) {
-  const taskSid = query.get('taskSid')
-  const workerSid = query.get('workerSid')
-  const reservationSid = query.get('reservationSid')
-  const legSid = z.string().min(1).safeParse(form.get('DialCallSid')).data
-  const parentCallSid = z.string().min(1).safeParse(form.get('CallSid')).data
-  if (
-    !taskSid ||
-    !workerSid ||
-    !reservationSid ||
-    query.get('transcriptionSession') !== reservationSid ||
-    form.get('AccountSid') !== serverConfig.twilio.accountSid
-  )
-    return
-  if (legSid === parentCallSid || !legSid || !parentCallSid) return
-  await startTwilioTranscription(
-    {
-      taskSid,
-      workerSid,
-      reservationSid,
-      legSid,
-      parentCallSid,
-      inboundSpeaker: 'agent',
-    },
-    'ended',
-  )
-  await disconnectTwilioTranscription(taskSid, form, reservationSid)
-}
-
 export async function POST(req: Request) {
   if (!(await isValidTwilioWebhook(req)))
     return new Response('Forbidden', { status: 403 })
@@ -269,9 +235,6 @@ export async function POST(req: Request) {
     ] as const)
 
     if (dialBridged) {
-      await closeBridgedDial(url.searchParams, formData).catch(() =>
-        console.error('Bridged dial finalization unavailable'),
-      )
       await handleGenuineAnswer({
         client,
         workspaceSid,
