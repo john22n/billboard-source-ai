@@ -692,6 +692,45 @@ it('reports readiness only once both requested speakers are connected', async ()
   call.cancel()
 })
 
+it('finishes buffered speech after a quick hangup within the original deadline', async () => {
+  const pending = Promise.withResolvers<() => void>()
+  const send = vi.fn()
+  const startTime = Date.now()
+  const options = {
+    connect: () => pending.promise,
+    buffer: ({
+      level,
+      drained,
+    }: {
+      level: (rms: number, timestamp: number) => void
+      drained: () => void
+    }) => ({
+      stream,
+      stop: vi.fn(),
+      play() {
+        level(0.1, startTime)
+        drained()
+      },
+    }),
+  }
+  const call = harness(options)
+  const start = call.start({ agent: stream })
+  call.stop()
+  expect(call.getSnapshot().isDraining).toBe(true)
+  await vi.advanceTimersByTimeAsync(4000)
+  pending.resolve(send)
+  await start
+  expect(call.getSnapshot().affectedSpeakers).toEqual([])
+  expect(send).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: 'input_audio_buffer.commit' }),
+  )
+  await vi.advanceTimersByTimeAsync(15999)
+  expect(call.getSnapshot().isDraining).toBe(true)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(call.getSnapshot().isDraining).toBe(false)
+  expect(call.getSnapshot().affectedSpeakers).toEqual(['Sales Rep'])
+})
+
 it('flags the speaker still connecting at hangup but not on cancellation', async () => {
   const pending = Promise.withResolvers<() => void>()
   const call = harness({
