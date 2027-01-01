@@ -8,14 +8,15 @@ import { useFormStore } from '@/stores/formStore'
 
 type ExtractedLead = z.infer<typeof billboardLeadSchema>
 type Phase = 'live' | 'final' | 'retry'
+type ExtractionPhase = Phase | 'scheduled' | 'final-failed'
 
-function finalExtractionStatus(
-  phase: Phase | 'scheduled',
-  extracting: boolean,
-  error: string | null,
-) {
+function afterFailure(phase: ExtractionPhase): ExtractionPhase {
+  return phase === 'final' ? 'final-failed' : phase
+}
+
+function finalExtractionStatus(phase: ExtractionPhase, extracting: boolean) {
   if (phase === 'live' || phase === 'scheduled' || extracting) return 'pending'
-  if (phase === 'final' && error) return 'retry'
+  if (phase === 'final-failed') return 'retry'
   return 'settled'
 }
 
@@ -68,6 +69,7 @@ export function useBillboardFormExtraction() {
   const [extractionError, setExtractionError] = useState<string | null>(null)
   const [retryCount, setRetryCount] = useState(0)
   const [isExtracting, setIsExtracting] = useState(false)
+  const [phase, setPhase] = useState<ExtractionPhase>('live')
 
   const [completedFormData, setCompletedFormData] =
     useState<ExtractedLead | null>(null)
@@ -79,6 +81,7 @@ export function useBillboardFormExtraction() {
   const reportExtractionFailure = useCallback(() => {
     if (callSession.signal.aborted) return
     lastSubmittedTranscript.current = null
+    setPhase(afterFailure)
     setIsExtracting(false)
     setExtractionError('Could not extract lead details. Please try again.')
   }, [callSession])
@@ -101,7 +104,6 @@ export function useBillboardFormExtraction() {
     setRetryCount(0)
   }, [])
 
-  const [phase, setPhase] = useState<Phase | 'scheduled'>('live')
   const { schedule, cancelPending } = useExtractionTimer(submit)
   const resetStore = useFormStore((s) => s.reset)
   const MAX_EXTRACTION_RETRIES = 3
@@ -173,7 +175,7 @@ export function useBillboardFormExtraction() {
     error: extractionError,
     overallConfidence: completedFormData?.confidence.overall ?? 0,
     clearError,
-    finalStatus: finalExtractionStatus(phase, isExtracting, extractionError),
+    finalStatus: finalExtractionStatus(phase, isExtracting),
     cancelPending,
     extractFields,
     reset,
