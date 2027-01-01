@@ -248,8 +248,10 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     const submit = button('Nutshell')
     await act(async () => submit.click())
     expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
+    expect(submit.disabled).toBe(true)
     complete(0, 'budget', budget)
     await advance(500)
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
     expect(mocks.submit).toHaveBeenCalledTimes(2)
     expect(mocks.submit).toHaveBeenLastCalledWith({
       transcript: expect.stringContaining(budget),
@@ -259,7 +261,9 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     })
     await advance(2500)
     expect(mocks.submit).toHaveBeenCalledTimes(2)
-    await act(async () => submit.click())
+    expect(
+      fetcher.mock.calls.filter(([url]) => url === '/api/nutshell/create-lead'),
+    ).toHaveLength(1)
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
       notes: budget,
