@@ -1,6 +1,13 @@
 'use client'
 
-import { useRef, useState, useEffect, useMemo, useCallback } from 'react'
+import {
+  useRef,
+  useState,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useCallback,
+} from 'react'
 import dynamic from 'next/dynamic'
 import { Mic, MicOff, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -535,7 +542,7 @@ type TabbedBodyProps = LeadActionsProps & {
 }
 
 type LeadActionsProps = {
-  onNutshellSubmit: () => Promise<void>
+  onNutshellSubmit: () => void
   isSubmittingNutshell: boolean
   nutshellStatus: 'idle' | 'success' | 'error'
   nutshellMessage: string
@@ -1073,8 +1080,16 @@ function useTranscriptExtraction(
 
   const retry = useCallback(() => {
     clearError()
-    if (extractionReady) extractFields(fullTranscript)
-  }, [clearError, extractFields, fullTranscript, extractionReady])
+    if (extractionReady && !isDraining)
+      extractFields(fullTranscript, callActive ? 'live' : 'retry')
+  }, [
+    clearError,
+    extractFields,
+    fullTranscript,
+    extractionReady,
+    isDraining,
+    callActive,
+  ])
   const resetFinalExtraction = useCallback(() => {
     hasDoneFinalExtractionRef.current = false
   }, [])
@@ -1084,17 +1099,29 @@ function useTranscriptExtraction(
 function useNutshellSubmission(
   {
     formatted,
+    measuredLines,
     affectedSpeakers,
     captureGaps,
     isCapturing,
     isDraining,
+    extractionReady,
   }: TranscriptionState,
+  { finalStatus, retry }: ReturnType<typeof useTranscriptExtraction>,
   clearAll: () => void,
   onSuccess: () => void,
 ) {
-  const getFormData = useFormStore((s) => s.getFormData)
-  const ballpark = useFormStore((s) => s.ballpark)
-  const additionalContacts = useFormStore((s) => s.additionalContacts)
+  const draftEpoch = useFormStore((s) => s.draftEpoch)
+  const [queuedDraft, setQueuedDraft] = useState<number | null>(null)
+  const waitingForFields = extractionReady && finalStatus !== 'settled'
+  useEffect(() => {
+    if (
+      queuedDraft === draftEpoch &&
+      finalStatus === 'retry' &&
+      !isCapturing &&
+      !isDraining
+    )
+      retry()
+  }, [queuedDraft, draftEpoch, finalStatus, isCapturing, isDraining, retry])
   const [isSubmittingNutshell, setIsSubmittingNutshell] = useState(false)
   const [nutshellStatus, setNutshellStatus] = useState<
     'idle' | 'success' | 'error'
@@ -1119,9 +1146,10 @@ function useNutshellSubmission(
     }, 10000)
     return () => clearTimeout(timer)
   }, [nutshellStatus])
-  const submit = useCallback(async () => {
+  const submit = useCallback(() => {
+    if (isSubmittingNutshell) return
     dismissToasts()
-    if (isCapturing || isDraining) {
+    if (isCapturing) {
       showErrorToast(
         'Wait for the call and transcription to finish before submitting to Nutshell.',
       )
@@ -1131,8 +1159,17 @@ function useNutshellSubmission(
     setNutshellStatus('idle')
     setNutshellMessage('')
     setValidationErrors([])
+    setQueuedDraft(draftEpoch)
+  }, [draftEpoch, isCapturing, isSubmittingNutshell])
+  const send = useEffectEvent(async (draft: number) => {
+    setQueuedDraft(null)
+    const { getFormData, ballpark, additionalContacts, draftEpoch } =
+      useFormStore.getState()
+    if (draft !== draftEpoch || isCapturing) {
+      setIsSubmittingNutshell(false)
+      return
+    }
     const formData = getFormData()
-    const draft = useFormStore.getState().draftEpoch
     const mockupEpoch = useMockupStore.getState().epoch
     const nutshellLeadRequest = {
       ...buildNutshellPayload(
@@ -1141,6 +1178,7 @@ function useNutshellSubmission(
         formatted,
         additionalContacts,
       ),
+      measuredLines,
       affectedSpeakers,
       allQuarantined: captureGaps?.some(
         (gap) => gap.reason === 'all-quarantined',
@@ -1181,18 +1219,24 @@ function useNutshellSubmission(
     } finally {
       setIsSubmittingNutshell(false)
     }
-  }, [
-    getFormData,
-    ballpark,
-    formatted,
-    affectedSpeakers,
-    captureGaps,
-    isCapturing,
-    isDraining,
-    additionalContacts,
-    clearAll,
-    onSuccess,
-  ])
+  })
+  useEffect(() => {
+    if (queuedDraft === null) return
+    if (queuedDraft === draftEpoch && !isCapturing) {
+      if (isDraining) return
+      if (waitingForFields) {
+        const timer = setTimeout(() => void send(queuedDraft), 20000)
+        return () => clearTimeout(timer)
+      }
+    }
+    let cancelled = false
+    queueMicrotask(() => {
+      if (!cancelled) void send(queuedDraft)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [queuedDraft, draftEpoch, isCapturing, isDraining, waitingForFields])
   return {
     isSubmittingNutshell,
     nutshellStatus,
@@ -1402,6 +1446,7 @@ export default function SalesCallTranscriber({
   )
   const nutshell = useNutshellSubmission(
     transcription,
+    extraction,
     clearAll,
     callSession.markSubmitted,
   )

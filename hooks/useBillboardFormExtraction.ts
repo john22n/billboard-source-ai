@@ -2,17 +2,22 @@
 
 import { experimental_useObject as useObject } from '@ai-sdk/react'
 import { billboardLeadSchema } from '@/lib/schemas'
-import {
-  useCallback,
-  useRef,
-  useState,
-  useEffect,
-  useLayoutEffect,
-} from 'react'
+import { useCallback, useRef, useState, useLayoutEffect } from 'react'
 import type { z } from 'zod'
 import { useFormStore } from '@/stores/formStore'
 
 type ExtractedLead = z.infer<typeof billboardLeadSchema>
+type Phase = 'live' | 'final' | 'retry'
+
+function finalExtractionStatus(
+  phase: Phase | 'scheduled',
+  extracting: boolean,
+  error: string | null,
+) {
+  if (phase === 'live' || phase === 'scheduled' || extracting) return 'pending'
+  if (phase === 'final' && error) return 'retry'
+  return 'settled'
+}
 
 function useExtractionTimer(submit: (input: { transcript: string }) => void) {
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
@@ -39,6 +44,23 @@ function useExtractionTimer(submit: (input: { transcript: string }) => void) {
   return { schedule, cancelPending }
 }
 
+function useExtractionStream(
+  signal: AbortSignal,
+  onError: () => void,
+  onComplete: (lead: ExtractedLead) => void,
+) {
+  return useObject({
+    api: '/api/extract-billboard-fields',
+    schema: billboardLeadSchema,
+    onError,
+    onFinish: ({ object }) => {
+      if (signal.aborted) return
+      if (!object) return onError()
+      onComplete(object)
+    },
+  })
+}
+
 export function useBillboardFormExtraction() {
   const lastSubmittedTranscript = useRef<string | null>(null)
   const [callSession, setCallSession] = useState(() => new AbortController())
@@ -52,10 +74,7 @@ export function useBillboardFormExtraction() {
 
   const [extractionCount, setExtractionCount] = useState(0)
 
-  const MAX_EXTRACTION_RETRIES = 3
-
   const updateFromAI = useFormStore((s) => s.updateFromAI)
-  const resetStore = useFormStore((s) => s.reset)
 
   const reportExtractionFailure = useCallback(() => {
     if (callSession.signal.aborted) return
@@ -64,38 +83,32 @@ export function useBillboardFormExtraction() {
     setExtractionError('Could not extract lead details. Please try again.')
   }, [callSession])
 
-  const { object, submit, stop } = useObject({
-    api: '/api/extract-billboard-fields',
-    schema: billboardLeadSchema,
-    onError: reportExtractionFailure,
-    onFinish: ({ object: finalObject }) => {
-      if (!finalObject) return reportExtractionFailure()
-      if (callSession.signal.aborted) return
+  const { object, submit, stop } = useExtractionStream(
+    callSession.signal,
+    reportExtractionFailure,
+    (finalObject) => {
+      updateFromAI(finalObject)
       setIsExtracting(false)
       setExtractionError(null)
       setRetryCount(0)
       setCompletedFormData(finalObject)
       setExtractionCount((count) => count + 1)
     },
-  })
+  )
 
+  const clearError = useCallback(() => {
+    setExtractionError(null)
+    setRetryCount(0)
+  }, [])
+
+  const [phase, setPhase] = useState<Phase | 'scheduled'>('live')
   const { schedule, cancelPending } = useExtractionTimer(submit)
-
-  useEffect(() => {
-    if (completedFormData) updateFromAI(completedFormData)
-  }, [completedFormData, extractionCount, updateFromAI])
+  const resetStore = useFormStore((s) => s.reset)
+  const MAX_EXTRACTION_RETRIES = 3
 
   const extractFields = useCallback(
-    (newTranscript: string, phase: 'live' | 'final' = 'live') => {
-      if (isExtracting) {
-        console.log('⏳ Extraction already in progress, skipping...')
-        return false
-      }
-
-      if (!newTranscript || newTranscript.trim().length < 10) {
-        console.log('⚠️ Transcript too short, skipping extraction')
-        return false
-      }
+    (newTranscript: string, phase: Phase = 'live') => {
+      if (isExtracting || newTranscript.trim().length < 10) return false
 
       if (phase === 'live' && retryCount >= MAX_EXTRACTION_RETRIES) {
         console.error('🚫 Max retries reached, stopping extraction')
@@ -111,10 +124,11 @@ export function useBillboardFormExtraction() {
         return false
 
       stop()
-
+      setPhase('scheduled')
       schedule(
         newTranscript,
         () => {
+          setPhase(phase)
           setIsExtracting(true)
           lastSubmittedTranscript.current = newTranscript
           setRetryCount((prev) => prev + 1)
@@ -133,11 +147,6 @@ export function useBillboardFormExtraction() {
     ],
   )
 
-  const clearError = useCallback(() => {
-    setExtractionError(null)
-    setRetryCount(0)
-  }, [])
-
   const cleanup = useCallback(() => {
     cancelPending()
     stop()
@@ -147,26 +156,26 @@ export function useBillboardFormExtraction() {
     callSession.abort()
     lastSubmittedTranscript.current = null
     setCallSession(new AbortController())
-    cleanup()
-    setExtractionError(null)
-    setRetryCount(0)
+    clearError()
     setIsExtracting(false)
     setCompletedFormData(null)
     setExtractionCount(0)
-
+    cleanup()
+    setPhase('live')
     resetStore()
-  }, [callSession, cleanup, resetStore])
+  }, [callSession, clearError, cleanup, resetStore])
 
   return {
     formData: completedFormData,
     streamingFormData: isExtracting ? object : completedFormData,
     extractionCount,
     isExtracting,
-    cancelPending,
-    extractFields,
     error: extractionError,
     overallConfidence: completedFormData?.confidence.overall ?? 0,
     clearError,
+    finalStatus: finalExtractionStatus(phase, isExtracting, extractionError),
+    cancelPending,
+    extractFields,
     reset,
     cleanup,
     canRetry: retryCount < MAX_EXTRACTION_RETRIES,

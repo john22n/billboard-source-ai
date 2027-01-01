@@ -80,6 +80,7 @@ interface NutshellLeadRequest {
   ballpark: string
 
   transcript: string
+  measuredLines?: boolean[]
   allQuarantined?: boolean
   affectedSpeakers?: (typeof speakerNames)[keyof typeof speakerNames][]
 }
@@ -611,7 +612,10 @@ export async function POST(req: NextRequest) {
     const capture = await preflightIntake(data, session)
     if (capture instanceof NextResponse) return capture
     const originalTranscript = data.transcript ?? ''
-    data.transcript = sanitizeCallTranscript(originalTranscript)
+    data.transcript = sanitizeCallTranscript(
+      originalTranscript,
+      data.measuredLines,
+    )
     if (data.mockupImage) {
       const image = imageSchema.safeParse(data.mockupImage)
       if (
