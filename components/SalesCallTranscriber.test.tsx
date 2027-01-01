@@ -256,17 +256,24 @@ it('prices a two-speaker call live and includes the late caller budget in the Nu
     expect(mocks.submit).toHaveBeenLastCalledWith({
       transcript: expect.stringContaining(budget),
     })
+    await act(async () => {
+      mocks.failExtraction()
+    })
+    await advance(500)
+    expect(fetcher.mock.lastCall?.[0]).not.toBe('/api/nutshell/create-lead')
+    expect(mocks.submit).toHaveBeenCalledTimes(3)
     act(() => {
       mocks.finishExtraction({ ...market, notes: budget })
     })
     await advance(2500)
-    expect(mocks.submit).toHaveBeenCalledTimes(2)
+    expect(mocks.submit).toHaveBeenCalledTimes(3)
     expect(
       fetcher.mock.calls.filter(([url]) => url === '/api/nutshell/create-lead'),
     ).toHaveLength(1)
     expect(fetcher.mock.lastCall?.[0]).toBe('/api/nutshell/create-lead')
     expect(JSON.parse(fetcher.mock.lastCall?.[1].body)).toMatchObject({
       notes: budget,
+      measuredLines: [true, true, true, true],
       affectedSpeakers: ['Sales Rep'],
       transcript: `Sales Rep: Which city are you interested in?\nCaller: I need a digital billboard in Dallas, Texas for three months.\nSales Rep: What is your monthly budget?\nCaller: ${budget}`,
       marketInquiries: [{ receipt: 'dallas' }],
